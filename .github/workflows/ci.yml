@@ -153,7 +153,7 @@ jobs:
             INCLUDE_LOCAL_MODELS=false
             PRELOAD_ML_MODELS=false
           cache-from: type=gha,scope=omh-standalone-slim
-          cache-to: type=gha,scope=omh-standalone-slim,mode=max
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-standalone-slim,mode=max' || '' }}
       - name: Build cp-only image
         uses: docker/build-push-action@v6
         with:
@@ -162,13 +162,12 @@ jobs:
           target: cp-only
           load: true
           tags: omh-cp:ci
-          cache-from: |
-            type=gha,scope=omh-cp-only
-            type=gha,scope=omh-standalone-slim
-          cache-to: type=gha,scope=omh-cp-only,mode=max
+          cache-from: type=gha,scope=omh-standalone-slim
       - name: Smoke test omh-bootstrap wrapper and Control Plane runtime
         run: |
           set -euo pipefail
+          trap 'docker rm -f omh-cp-smoke omh-cp-only-smoke >/dev/null 2>&1 || true; docker rmi -f omh-standalone:ci omh-cp:ci >/dev/null 2>&1 || true' EXIT
+
           # Verify PATH prioritizes omh-bin wrapper and omh-bootstrap executes hindsight-api cleanly.
           docker run --rm --entrypoint /bin/bash omh-standalone:ci -c '
             test "$(command -v hindsight-api)" = "/app/omh-bin/hindsight-api" &&
@@ -184,7 +183,6 @@ jobs:
           fi
 
           # Verify standalone CP mode exposes runtime OMH_ENABLED_EXTENSIONS via /api/ext.
-          trap 'docker rm -f omh-cp-smoke omh-cp-only-smoke >/dev/null 2>&1 || true' EXIT
           docker run -d --name omh-cp-smoke -p 19999:9999 \
             -e HINDSIGHT_ENABLE_API=false \
             -e HINDSIGHT_ENABLE_CP=true \
