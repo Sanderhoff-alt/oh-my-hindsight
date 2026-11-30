@@ -92,7 +92,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Verify control-plane patches and overlay readiness
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: upstream/hindsight/package-lock.json
+      - name: Verify control-plane patches, overlay assembly, and tests
         run: |
           bash ci/audit-non-invasive.sh
           shopt -s nullglob
@@ -112,8 +117,37 @@ jobs:
             exit 0
           fi
 
+          WORK="${RUNNER_TEMP:-/tmp}/omh-cp-build"
+          rm -rf "${WORK}"
+          mkdir -p "${WORK}/hindsight-clients"
+          cp upstream/hindsight/package.json upstream/hindsight/package-lock.json "${WORK}/"
+          cp -a upstream/hindsight/hindsight-clients/typescript "${WORK}/hindsight-clients/typescript"
+          cp -a upstream/hindsight/hindsight-control-plane "${WORK}/hindsight-control-plane"
+
+          ROOT_DIR="$(pwd)"
+          ln -s "${ROOT_DIR}/upstream/hindsight/hindsight-api-slim" "${WORK}/hindsight-api-slim"
+          ln -s "${ROOT_DIR}/upstream/hindsight/hindsight-docs" "${WORK}/hindsight-docs"
+          for patch_file in "${patches[@]}"; do
+            (cd "${WORK}/hindsight-control-plane" && env -u GIT_DIR -u GIT_WORK_TREE git apply "${ROOT_DIR}/${patch_file}")
+          done
+          cp -a control-plane/overlay/. "${WORK}/hindsight-control-plane/"
+
+          (
+            cd "${WORK}"
+            npm ci --ignore-scripts --workspace=hindsight-clients/typescript --workspace=hindsight-control-plane --include-workspace-root=false
+            npm run build --workspace=hindsight-clients/typescript
+            rm -rf node_modules/lightningcss node_modules/@tailwindcss
+            npm install --no-save lightningcss @tailwindcss/postcss @tailwindcss/node
+            TZ=UTC npm test --workspace=hindsight-control-plane
+            npx --workspace=hindsight-control-plane tsc --noEmit
+            npm run build --workspace=hindsight-control-plane
+            test -f hindsight-control-plane/standalone/server.js
+          )
+
+          bash ci/audit-non-invasive.sh --cleanliness-only
+
           {
             echo '### Coverage'
-            echo "- Verified ${#patches[@]} patch file(s) and ${#overlay_files[@]} overlay file(s)."
-            echo '- Note: Workspace assembly (`apply-overlay.sh`) and frontend build/tests will run once Issue #4 lands.'
+            echo "- Applied ${#patches[@]} seam patch(es) and ${#overlay_files[@]} overlay file(s) onto clean upstream v1.3.0 copy."
+            echo '- Executed full Control Plane Vitest suite (upstream + extension seam/proxy tests), TypeScript check, and Next.js standalone production build.'
           } >> "$GITHUB_STEP_SUMMARY"

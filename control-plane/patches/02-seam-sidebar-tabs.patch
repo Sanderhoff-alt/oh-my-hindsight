@@ -1,0 +1,52 @@
+diff --git a/src/components/sidebar.tsx b/src/components/sidebar.tsx
+index bc4bf6e..3b6dd9a 100644
+--- a/src/components/sidebar.tsx
++++ b/src/components/sidebar.tsx
+@@ -23,6 +23,12 @@ import {
+ import { cn } from "@/lib/utils";
+ import Link from "next/link";
+ import { client } from "@/lib/api";
++import {
++  BANK_EXTENSION_TABS,
++  filterEnabledBankTabs,
++  resolveExtensionLabel,
++} from "@/extensions/registry";
++import { useEnabledExtensions } from "@/extensions/runtime";
+ 
+ type NavItem =
+   | "home"
+@@ -32,7 +38,8 @@ type NavItem =
+   | "documents"
+   | "entities"
+   | "pages"
+-  | "profile";
++  | "profile"
++  | `ext-${string}`;
+ 
+ export interface SidebarItem<T extends string> {
+   id: T;
+@@ -90,6 +97,7 @@ export function Sidebar<T extends string = NavItem>({
+   const [isCollapsed, setIsCollapsed] = useState(true);
+   const [drawerOpen, setDrawerOpen] = useState(false);
+   const [apiVersion, setApiVersion] = useState<string | null>(null);
++  const enabledExtensions = useEnabledExtensions();
+ 
+   useEffect(() => {
+     client
+@@ -117,6 +125,16 @@ export function Sidebar<T extends string = NavItem>({
+     { id: "documents" as NavItem, label: t("documents"), icon: FileText },
+     { id: "entities" as NavItem, label: t("entities"), icon: Users },
+     { id: "profile" as NavItem, label: tBank("bankConfiguration"), icon: Settings },
++    ...filterEnabledBankTabs(BANK_EXTENSION_TABS, enabledExtensions, currentBank ?? "").map(
++      (tab) => ({
++        id: tab.id as NavItem,
++        label: resolveExtensionLabel(
++          tab.label,
++          typeof document !== "undefined" ? document.documentElement.lang || "en" : "en"
++        ),
++        icon: tab.icon,
++      })
++    ),
+   ];
+   // Without `items`, T is NavItem (the default), so the memory list fits it.
+   const navItems = items ?? (memoryItems as unknown as SidebarItem<T>[]);

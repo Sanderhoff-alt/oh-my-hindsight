@@ -1,0 +1,53 @@
+diff --git a/src/app/[locale]/banks/[bankId]/page.tsx b/src/app/[locale]/banks/[bankId]/page.tsx
+index 2e2c41a..f10915a 100644
+--- a/src/app/[locale]/banks/[bankId]/page.tsx
++++ b/src/app/[locale]/banks/[bankId]/page.tsx
+@@ -70,6 +70,8 @@ import {
+ } from "lucide-react";
+ import { Spinner } from "@/components/ui/spinner";
+ import { LlmHealthDialog } from "@/components/llm-health-dialog";
++import { BANK_EXTENSION_TABS, findBankExtensionTab } from "@/extensions/registry";
++import { useEnabledExtensions } from "@/extensions/runtime";
+ 
+ type NavItem =
+   | "home"
+@@ -79,7 +81,8 @@ type NavItem =
+   | "documents"
+   | "entities"
+   | "pages"
+-  | "profile";
++  | "profile"
++  | `ext-${string}`;
+ type DataSubTab = "world" | "experience" | "observations";
+ type PagesTab = "pages" | "models" | "tree";
+ type BankConfigTab =
+@@ -108,6 +111,7 @@ export default function BankPage() {
+   const t = useTranslations("bank");
+   const tCommon = useTranslations("common");
+   const { features } = useFeatures();
++  const enabledExtensions = useEnabledExtensions();
+   const { currentBank: bankId, setCurrentBank, loadBanks } = useBank();
+ 
+   // "knowledge" / knowledgeTab are the tab's old names, still in bookmarked links.
+@@ -735,6 +739,21 @@ export default function BankPage() {
+               {view === "home" && bankId && (
+                 <HomeView bankId={bankId} onNavigate={(tab) => handleTabChange(tab as NavItem)} />
+               )}
++
++              {/* Bank Extension Tabs (Seam 3) */}
++              {view.startsWith("ext-") &&
++                bankId &&
++                (() => {
++                  const activeExtTab = findBankExtensionTab(
++                    view,
++                    BANK_EXTENSION_TABS,
++                    enabledExtensions,
++                    bankId
++                  );
++                  if (!activeExtTab) return null;
++                  const ExtComponent = activeExtTab.component;
++                  return <ExtComponent bankId={bankId} />;
++                })()}
+             </div>
+           </div>
+         </main>

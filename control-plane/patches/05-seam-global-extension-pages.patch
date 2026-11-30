@@ -1,0 +1,28 @@
+diff --git a/src/components/bank-selector.tsx b/src/components/bank-selector.tsx
+index 286be58..486d726 100644
+--- a/src/components/bank-selector.tsx
++++ b/src/components/bank-selector.tsx
+@@ -19,6 +19,7 @@ import {
+ } from "@/components/content-composer";
+ 
+ import { LanguageSwitcher, useSwitchLocale } from "@/components/language-switcher";
++import { ExtensionHeaderLinks } from "@/extensions/header-links";
+ import { SidebarMenuButton } from "@/components/sidebar";
+ import { BankKindSwitch, type BankKind } from "@/components/bank-kind-switch";
+ import { CreateKnowledgeBankDialog } from "@/components/knowledge-banks-list";
+@@ -1007,6 +1008,7 @@ function BankSelectorInner({ kind = "memory", knowledgeBankId }: BankSelectorPro
+             </Button>
+           </DropdownMenuTrigger>
+           <DropdownMenuContent align="end" className="w-52">
++            <ExtensionHeaderLinks variant="mobile" />
+             <DropdownMenuItem asChild>
+               <a
+                 href="https://github.com/vectorize-io/hindsight"
+@@ -1055,6 +1057,7 @@ function BankSelectorInner({ kind = "memory", knowledgeBankId }: BankSelectorPro
+         </DropdownMenu>
+ 
+         <div className="hidden md:contents">
++          <ExtensionHeaderLinks variant="desktop" />
+           {/* GitHub Link */}
+           <a
+             href="https://github.com/vectorize-io/hindsight"
