@@ -62,6 +62,11 @@ jobs:
         with:
           submodules: true
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            extensions/*/pyproject.toml
+            upstream/hindsight/uv.lock
       - name: Discover and test backend extension packages
         env:
           OMH_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
@@ -162,7 +167,10 @@ jobs:
           target: cp-only
           load: true
           tags: omh-cp:ci
-          cache-from: type=gha,scope=omh-standalone-slim
+          cache-from: |
+            type=gha,scope=omh-cp-only
+            type=gha,scope=omh-standalone-slim
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-cp-only,mode=max' || '' }}
       - name: Smoke test omh-bootstrap wrapper and Control Plane runtime
         run: |
           set -euo pipefail
