@@ -19,6 +19,7 @@ CLEAN_TARGET=false
 SOURCE_ONLY=false
 SYNC_ONLY=false
 RUN_TEST=false
+RUN_COVERAGE=false
 RUN_BUILD=false
 
 usage() {
@@ -31,6 +32,7 @@ Options:
   --source-only    Only assemble patched source files (skip npm install/build/test)
   --sync-only      Refresh overlay + extensions/*/ui into an existing workspace
   --test           Run Vitest suite (TZ=UTC) and tsc --noEmit after assembly
+  --coverage       Enable scoped V8 coverage report on custom extension sources (implies --test)
   --build          Build TS client, Next.js Control Plane, and standalone bundle
   -h, --help       Show this help message
 EOF
@@ -57,6 +59,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --test)
       RUN_TEST=true
+      shift
+      ;;
+    --coverage)
+      RUN_TEST=true
+      RUN_COVERAGE=true
       shift
       ;;
     --build)
@@ -202,14 +209,42 @@ fi
   fi
   npm run build --workspace=hindsight-clients/typescript
 
+  if [[ "${RUN_COVERAGE}" == "true" ]]; then
+    vitest_version="$(node -p 'require(require.resolve("vitest/package.json", { paths: [process.cwd(), "./hindsight-control-plane"] })).version')"
+    if ! node -e 'const p = [process.cwd(), "./hindsight-control-plane"]; if (require(require.resolve("@vitest/coverage-v8/package.json", { paths: p })).version !== require(require.resolve("vitest/package.json", { paths: p })).version) process.exit(1)' >/dev/null 2>&1; then
+      npm install --no-save --ignore-scripts --no-audit --no-fund \
+        --workspace=hindsight-control-plane --include-workspace-root=false \
+        "@vitest/coverage-v8@${vitest_version}"
+    fi
+  fi
+
   # npm workspace hoisting can leave optional native bindings missing for lightningcss/tailwindcss.
   if ! node -e 'require("lightningcss"); require("@tailwindcss/postcss"); require("@tailwindcss/node")' >/dev/null 2>&1; then
     rm -rf node_modules/lightningcss node_modules/@tailwindcss
-    npm install --no-save lightningcss @tailwindcss/postcss @tailwindcss/node
+    repair_pkgs=(lightningcss @tailwindcss/postcss @tailwindcss/node)
+    if [[ "${RUN_COVERAGE}" == "true" ]]; then
+      repair_pkgs+=("@vitest/coverage-v8@${vitest_version}")
+    fi
+    npm install --no-save --no-audit --no-fund \
+      --workspace=hindsight-control-plane --include-workspace-root=false \
+      "${repair_pkgs[@]}"
   fi
 
   if [[ "${RUN_TEST}" == "true" ]]; then
-    TZ=UTC npm test --workspace=hindsight-control-plane
+    if [[ "${RUN_COVERAGE}" == "true" ]]; then
+      TZ=UTC npx --workspace=hindsight-control-plane vitest run \
+        --coverage \
+        --coverage.provider=v8 \
+        --coverage.include='src/extensions/**' \
+        --coverage.include='src/app/api/ext/**' \
+        --coverage.include='src/app/**/ext/**' \
+        --coverage.exclude='**/*.d.ts' \
+        --coverage.reporter=text \
+        --coverage.reporter=json-summary \
+        --coverage.reportsDirectory=coverage
+    else
+      TZ=UTC npm test --workspace=hindsight-control-plane
+    fi
     npx --workspace=hindsight-control-plane tsc --noEmit
   fi
 
