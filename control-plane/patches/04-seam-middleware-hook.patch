@@ -1,0 +1,71 @@
+diff --git a/src/middleware.ts b/src/middleware.ts
+index 9c067b9..40afcd2 100644
+--- a/src/middleware.ts
++++ b/src/middleware.ts
+@@ -7,6 +7,11 @@ import { ACCESS_KEY_COOKIE, SESSION_REQUIRED_HEADER, verifySessionToken } from "
+ import { sanitizeReturnTo, stripBasePath, withBasePath } from "@/lib/base-path";
+ import { routing } from "@/i18n/routing";
+ import { maxUploadBytes } from "@/lib/upload-limit";
++import {
++  finalizeExtensionMiddlewareResponse,
++  prepareExtensionMiddlewareRequest,
++  runExtensionMiddleware,
++} from "@/extensions/middleware-hook";
+ 
+ // Routes that don't require authentication
+ const PUBLIC_PATTERNS = [
+@@ -27,6 +32,7 @@ export async function middleware(request: NextRequest) {
+   const accessKey = process.env.HINDSIGHT_CP_ACCESS_KEY;
+   const { pathname } = request.nextUrl;
+   const appPathname = stripBasePath(pathname);
++  const sanitizedHeaders = prepareExtensionMiddlewareRequest(request);
+ 
+   // API routes are not locale-prefixed — handle auth directly without i18n routing.
+   if (appPathname.startsWith("/api/")) {
+@@ -46,13 +52,17 @@ export async function middleware(request: NextRequest) {
+         { status: 413 }
+       );
+     }
++    const extApiResponse = await runExtensionMiddleware(request, { appPathname, intlMiddleware });
++    if (extApiResponse) {
++      return finalizeExtensionMiddlewareResponse(extApiResponse, sanitizedHeaders);
++    }
+     if (!accessKey) {
+-      return NextResponse.next();
++      return finalizeExtensionMiddlewareResponse(NextResponse.next(), sanitizedHeaders);
+     }
+ 
+     const isPublic = PUBLIC_PATTERNS.some((pattern) => appPathname.startsWith(pattern));
+     if (isPublic) {
+-      return NextResponse.next();
++      return finalizeExtensionMiddlewareResponse(NextResponse.next(), sanitizedHeaders);
+     }
+ 
+     const sessionCookie = request.cookies.get(ACCESS_KEY_COOKIE)?.value;
+@@ -71,12 +81,16 @@ export async function middleware(request: NextRequest) {
+       );
+     }
+ 
+-    return NextResponse.next();
++    return finalizeExtensionMiddlewareResponse(NextResponse.next(), sanitizedHeaders);
+   }
+ 
+   // Page routes: enforce auth first, then delegate to the i18n middleware for
+   // locale negotiation and rewriting. With localePrefix "never" the locale is
+   // never in the path, so appPathname is already the canonical route.
++  const extPageResponse = await runExtensionMiddleware(request, { appPathname, intlMiddleware });
++  if (extPageResponse) {
++    return finalizeExtensionMiddlewareResponse(extPageResponse, sanitizedHeaders);
++  }
+   if (accessKey) {
+     const isPublic = PUBLIC_PATTERNS.some((pattern) => appPathname.startsWith(pattern));
+     const isLogin = appPathname === "/login";
+@@ -102,7 +116,7 @@ export async function middleware(request: NextRequest) {
+     }
+   }
+ 
+-  return intlMiddleware(request);
++  return finalizeExtensionMiddlewareResponse(intlMiddleware(request), sanitizedHeaders);
+ }
+ 
+ export const config = {

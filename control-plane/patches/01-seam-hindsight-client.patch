@@ -1,0 +1,50 @@
+diff --git a/src/lib/hindsight-client.ts b/src/lib/hindsight-client.ts
+index 70eea75..0199bba 100644
+--- a/src/lib/hindsight-client.ts
++++ b/src/lib/hindsight-client.ts
+@@ -11,6 +11,11 @@ import {
+   sdk,
+ } from "@vectorize-io/hindsight-client";
+ import { version } from "../../package.json";
++import {
++  createDataplaneFetch,
++  installDataplaneFetchInterceptor,
++  resolveDataplaneHeaders,
++} from "@/extensions/auth";
+ 
+ export const DATAPLANE_URL = process.env.HINDSIGHT_CP_DATAPLANE_API_URL || "http://localhost:8888";
+ const DATAPLANE_API_KEY = process.env.HINDSIGHT_CP_DATAPLANE_API_KEY || "";
+@@ -18,6 +23,15 @@ const DATAPLANE_API_KEY = process.env.HINDSIGHT_CP_DATAPLANE_API_KEY || "";
+ /** Sent on every dataplane request so the API can tell control-plane traffic apart. */
+ export const USER_AGENT = `hindsight-control-plane/${version}`;
+ 
++const dataplaneAuthConfig = {
++  dataplaneUrl: DATAPLANE_URL,
++  defaultApiKey: DATAPLANE_API_KEY,
++  userAgent: USER_AGENT,
++};
++export const dataplaneFetch = createDataplaneFetch(dataplaneAuthConfig);
++installDataplaneFetchInterceptor(dataplaneAuthConfig);
++export { resolveDataplaneHeaders };
++
+ /**
+  * Auth headers for direct fetch calls to the dataplane API.
+  */
+@@ -46,6 +60,9 @@ export const hindsightClient = new HindsightClient({
+   apiKey: DATAPLANE_API_KEY || undefined,
+   userAgent: USER_AGENT,
+ });
++(hindsightClient as unknown as { client?: { setConfig?: (cfg: { fetch: typeof fetch }) => void } }).client?.setConfig?.({
++  fetch: dataplaneFetch,
++});
+ 
+ /**
+  * Low-level client for direct SDK access
+@@ -54,6 +71,7 @@ export const lowLevelClient = createClient(
+   createConfig({
+     baseUrl: DATAPLANE_URL,
+     headers: getDataplaneHeaders(),
++    fetch: dataplaneFetch,
+   })
+ );
+ 
