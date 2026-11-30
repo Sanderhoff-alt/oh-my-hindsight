@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hindsight-ext-composite"
+version = "0.1.0"
+description = "Composable backend extension wrappers, package manifest bootstrapper, and PostgreSQL migration helper for oh-my-hindsight"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.17.1",
+    "hindsight-api-slim",
+    "psycopg2-binary>=2.9.11",
+    "python-dotenv>=1.0.0",
+    "sqlalchemy>=2.0.44,<2.1",
+]
+
+[project.scripts]
+omh-bootstrap = "hindsight_ext_composite.bootstrap:main"
+
+[dependency-groups]
+dev = [
+    "pg0-embedded>=0.17.0",
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hindsight_ext_composite"]
+
+[tool.uv.sources]
+hindsight-api-slim = { path = "../../upstream/hindsight/hindsight-api-slim", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -38,12 +38,28 @@ jobs:
     name: Backend Extensions Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
       - uses: astral-sh/setup-uv@v5
       - name: Discover and test backend extension packages
+        env:
+          OMH_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: |
           shopt -s nullglob
           manifests=(extensions/*/pyproject.toml)
