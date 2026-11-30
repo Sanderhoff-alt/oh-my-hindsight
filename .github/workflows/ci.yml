@@ -25,6 +25,10 @@ jobs:
           submodules: true
       - name: Run non-invasive compliance audit
         run: bash ci/audit-non-invasive.sh
+      - name: Run extension manifest consistency check and unit tests
+        run: |
+          python3 -m unittest -v scripts/test_check_extension_manifests.py
+          python3 scripts/check-extension-manifests.py
       - name: Report coverage
         if: always()
         run: |
@@ -32,6 +36,7 @@ jobs:
             echo '### Coverage'
             echo '- Verified `upstream/hindsight` gitlink alignment and pristine working tree.'
             echo '- Executed `control-plane/patches/*.patch` compatibility dry-run (when present).'
+            echo '- Verified 1:1 backend/frontend extension manifest consistency.'
           } >> "$GITHUB_STEP_SUMMARY"
 
   backend-extensions:
@@ -118,36 +123,95 @@ jobs:
           fi
 
           WORK="${RUNNER_TEMP:-/tmp}/omh-cp-build"
-          rm -rf "${WORK}"
-          mkdir -p "${WORK}/hindsight-clients"
-          cp upstream/hindsight/package.json upstream/hindsight/package-lock.json "${WORK}/"
-          cp -a upstream/hindsight/hindsight-clients/typescript "${WORK}/hindsight-clients/typescript"
-          cp -a upstream/hindsight/hindsight-control-plane "${WORK}/hindsight-control-plane"
-
-          ROOT_DIR="$(pwd)"
-          ln -s "${ROOT_DIR}/upstream/hindsight/hindsight-api-slim" "${WORK}/hindsight-api-slim"
-          ln -s "${ROOT_DIR}/upstream/hindsight/hindsight-docs" "${WORK}/hindsight-docs"
-          for patch_file in "${patches[@]}"; do
-            (cd "${WORK}/hindsight-control-plane" && env -u GIT_DIR -u GIT_WORK_TREE git apply "${ROOT_DIR}/${patch_file}")
-          done
-          cp -a control-plane/overlay/. "${WORK}/hindsight-control-plane/"
-
-          (
-            cd "${WORK}"
-            npm ci --ignore-scripts --workspace=hindsight-clients/typescript --workspace=hindsight-control-plane --include-workspace-root=false
-            npm run build --workspace=hindsight-clients/typescript
-            rm -rf node_modules/lightningcss node_modules/@tailwindcss
-            npm install --no-save lightningcss @tailwindcss/postcss @tailwindcss/node
-            TZ=UTC npm test --workspace=hindsight-control-plane
-            npx --workspace=hindsight-control-plane tsc --noEmit
-            npm run build --workspace=hindsight-control-plane
-            test -f hindsight-control-plane/standalone/server.js
-          )
-
+          bash scripts/apply-overlay.sh --clean --target "${WORK}" --test --build
           bash ci/audit-non-invasive.sh --cleanliness-only
 
           {
             echo '### Coverage'
-            echo "- Applied ${#patches[@]} seam patch(es) and ${#overlay_files[@]} overlay file(s) onto clean upstream v1.3.0 copy."
+            echo "- Assembled ${#patches[@]} seam patch(es), ${#overlay_files[@]} overlay file(s), and any isolated extension UI folders via \`scripts/apply-overlay.sh\`."
             echo '- Executed full Control Plane Vitest suite (upstream + extension seam/proxy tests), TypeScript check, and Next.js standalone production build.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  docker-packaging:
+    name: Unified Docker Packaging Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Build slim unified standalone image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: standalone
+          load: true
+          tags: omh-standalone:ci
+          build-args: |
+            INCLUDE_LOCAL_MODELS=false
+            PRELOAD_ML_MODELS=false
+          cache-from: type=gha,scope=omh-standalone-slim
+          cache-to: type=gha,scope=omh-standalone-slim,mode=max
+      - name: Build cp-only image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: cp-only
+          load: true
+          tags: omh-cp:ci
+          cache-from: |
+            type=gha,scope=omh-cp-only
+            type=gha,scope=omh-standalone-slim
+          cache-to: type=gha,scope=omh-cp-only,mode=max
+      - name: Smoke test omh-bootstrap wrapper and Control Plane runtime
+        run: |
+          set -euo pipefail
+          # Verify PATH prioritizes omh-bin wrapper and omh-bootstrap executes hindsight-api cleanly.
+          docker run --rm --entrypoint /bin/bash omh-standalone:ci -c '
+            test "$(command -v hindsight-api)" = "/app/omh-bin/hindsight-api" &&
+            hindsight-api --help >/dev/null &&
+            python -c "import hindsight_api, hindsight_ext_composite"
+          '
+          # Verify omh-bootstrap fails fast (exit 1, not 127 command-not-found) on unknown extension.
+          rc=0
+          err="$(docker run --rm -e OMH_ENABLED_EXTENSIONS=nonexistent --entrypoint /bin/bash omh-standalone:ci -c 'omh-bootstrap --print-env' 2>&1)" || rc=$?
+          if [[ "$rc" -ne 1 ]] || ! grep -q "Unknown extension package" <<<"$err"; then
+            echo "Expected omh-bootstrap exit 1 with unknown extension error, got rc=${rc}: ${err}" >&2
+            exit 1
+          fi
+
+          # Verify standalone CP mode exposes runtime OMH_ENABLED_EXTENSIONS via /api/ext.
+          trap 'docker rm -f omh-cp-smoke omh-cp-only-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name omh-cp-smoke -p 19999:9999 \
+            -e HINDSIGHT_ENABLE_API=false \
+            -e HINDSIGHT_ENABLE_CP=true \
+            -e OMH_ENABLED_EXTENSIONS="billing,audit" \
+            omh-standalone:ci
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:19999/api/ext | grep -q '"billing"'; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:19999/api/ext | grep -q '"audit"'
+
+          # Verify cp-only Alpine image starts cleanly too.
+          docker run -d --name omh-cp-only-smoke -p 19998:9999 omh-cp:ci
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:19998/api/ext | grep -q '{"enabledExtensions":\[\]}'; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:19998/api/ext | grep -q '{"enabledExtensions":\[\]}'
+      - name: Report coverage
+        if: always()
+        run: |
+          {
+            echo '### Coverage'
+            echo '- Built slim `standalone` and `cp-only` targets from `docker/Dockerfile` using `scripts/apply-overlay.sh`.'
+            echo '- Verified `/app/omh-bin/hindsight-api` -> `omh-bootstrap` pre-flight validation and Control Plane `/api/ext` runtime gating.'
           } >> "$GITHUB_STEP_SUMMARY"

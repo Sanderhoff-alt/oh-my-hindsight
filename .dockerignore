@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+/build
+**/node_modules
+**/.next
+**/hindsight-control-plane/standalone
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+*.log
+*.tsbuildinfo
+upstream/hindsight/.git
+upstream/hindsight/hindsight-docs

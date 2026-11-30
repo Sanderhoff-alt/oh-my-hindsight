@@ -228,7 +228,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(line)
         return 0
 
-    os.execvpe(args[0], args, resolved_env)
+    exec_env = dict(resolved_env)
+    exec_env["_OMH_BOOTSTRAPPED"] = "1"
+    os.execvpe(args[0], args, exec_env)
     return 0  # unreachable unless mocked in tests
 
 
