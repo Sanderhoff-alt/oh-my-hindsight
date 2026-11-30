@@ -20,8 +20,8 @@ HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
 
 - **配置自动收集**：所有匹配 `HINDSIGHT_API_<TYPE>_*`（排除 `*_EXTENSION`）的环境变量会被剥离前缀并转小写，作为 `config: dict[str, str]` 传入 `__init__(self, config)`。
 - **生命周期与迁移**：
-  - `@classmethod def alembic_version_locations(cls) -> list[str]`（在 `collect_alembic_version_locations()` 期间**不实例化**直接调用）。
   - `async def on_startup(self) -> None` / `async def on_shutdown(self) -> None`。
+  - 基类虽提供 `@classmethod def alembic_version_locations(cls) -> list[str]`，但 `oh-my-hindsight` 可插拔扩展**严禁**将分支写入内核共享 `alembic_version`（日后下线扩展会触发 `migrations.py` 的 `ResolutionError` 并导致内核与其余扩展迁移全部被静默跳过）。扩展建表应在 `on_startup()` 中使用独立 `version_table` 自管迁移（见[多扩展包自由组合与打包规范](extension-composition.zh-CN.md)）。
 - **系统上下文（`ExtensionContext`）**：
   - `await self.context.run_migration(schema)`：创建并迁移指定 PostgreSQL Schema（含扩展自带的 Alembic 分支）。
   - `self.context.get_memory_engine()`：获取 `MemoryEngineInterface` 执行 retain/recall/reflect 等操作。
@@ -69,7 +69,7 @@ HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
 
 ### 3.8 `MemoriesExtension`（`HINDSIGHT_API_MEMORIES_EXTENSION`）
 
-- **职责**：替换核心记忆存储与多路检索引擎（默认 `PostgresMemories`）。注：附件/大文件存储由独立的 `FileStorage` 抽象（PG / S3 / GCS / Azure）负责，不属于 `EXTENSION_KINDS`。
+- **职责**：替换核心记忆存储与多路检索引擎（默认 `PostgresMemories`）。提供 `initialize()`（引擎启动前自动升级全局 Schema/集合/索引）、`ensure_bank_storage(bank_id)`（按 Bank 幂等初始化）以及命名式 `start_store_migration` / `store_migration_status` 存量回填钩子。注：附件/大文件存储由独立的 `FileStorage` 抽象（PG / S3 / GCS / Azure）负责，不属于 `EXTENSION_KINDS`。
 
 ## 4. 选型速查决策树
 

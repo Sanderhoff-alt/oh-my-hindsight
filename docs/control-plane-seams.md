@@ -27,11 +27,13 @@ Baseline: Hindsight `v1.3.0` (`upstream/hindsight/hindsight-control-plane`).
 ### Seam 3: Bank Extension Tab Slot (`src/components/sidebar.tsx` + `src/app/[locale]/banks/[bankId]/page.tsx`)
 
 - **Goal**: Mount bank-scoped extension views (`?view=ext-*`) without modifying core tab components.
-- **Contract** (`src/extensions/registry.ts`, auto-generated at build time):
+- **Contract** (`src/extensions/registry.ts`, static registry gated at runtime by `OMH_ENABLED_EXTENSIONS`):
 
 ```ts
 export interface BankExtensionTab {
   id: `ext-${string}`;
+  /** Matches the package id in OMH_ENABLED_EXTENSIONS for atomic gating. */
+  extensionId: string;
   label: string | Record<string, string>;
   icon: LucideIcon;
   component: ComponentType<{ bankId: string }>;
@@ -56,5 +58,5 @@ export interface BankExtensionTab {
 
 1. Copy `upstream/hindsight/hindsight-control-plane` -> `build/hindsight-control-plane`.
 2. Run `git apply --check control-plane/patches/*.patch && git apply control-plane/patches/*.patch`.
-3. Copy `control-plane/overlay/*` and enabled extension UI packages; run `gen-registry.mjs`.
+3. Copy `control-plane/overlay/*` and isolated extension UI folders into `build/hindsight-control-plane`.
 4. Run `pnpm install --frozen-lockfile && pnpm build`.
