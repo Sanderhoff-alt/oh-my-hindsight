@@ -25,6 +25,10 @@ jobs:
           submodules: true
       - name: Run non-invasive compliance audit
         run: bash ci/audit-non-invasive.sh
+      - name: Run patch-drift and upstream sync checks
+        run: |
+          python3 -B -m unittest -v scripts/test_upstream_sync.py
+          bash scripts/sync-latest-stable.sh --check
       - name: Run extension manifest consistency check and unit tests
         run: |
           python3 -m unittest -v scripts/test_check_extension_manifests.py
@@ -35,7 +39,8 @@ jobs:
           {
             echo '### Coverage'
             echo '- Verified `upstream/hindsight` gitlink alignment and pristine working tree.'
-            echo '- Executed `control-plane/patches/*.patch` compatibility dry-run (when present).'
+            echo '- Executed `control-plane/patches/*.patch` compatibility check against pinned baseline.'
+            echo '- Verified `sync-latest-stable.sh` semver filtering, `--check` non-mutation, and patch-drift unit tests.'
             echo '- Verified 1:1 backend/frontend extension manifest consistency.'
           } >> "$GITHUB_STEP_SUMMARY"
 
