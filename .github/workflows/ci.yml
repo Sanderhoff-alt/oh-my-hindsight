@@ -171,10 +171,10 @@ jobs:
             type=gha,scope=omh-cp-only
             type=gha,scope=omh-standalone-slim
           cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-cp-only,mode=max' || '' }}
-      - name: Smoke test omh-bootstrap wrapper and Control Plane runtime
+      - name: Smoke test omh-bootstrap wrapper and live API + Control Plane runtime
         run: |
           set -euo pipefail
-          trap 'docker rm -f omh-cp-smoke omh-cp-only-smoke >/dev/null 2>&1 || true; docker rmi -f omh-standalone:ci omh-cp:ci >/dev/null 2>&1 || true' EXIT
+          trap 'docker rm -f omh-standalone-smoke omh-cp-only-smoke >/dev/null 2>&1 || true; docker rmi -f omh-standalone:ci omh-cp:ci >/dev/null 2>&1 || true' EXIT
 
           # Verify PATH prioritizes omh-bin wrapper and omh-bootstrap executes hindsight-api cleanly.
           docker run --rm --entrypoint /bin/bash omh-standalone:ci -c '
@@ -190,34 +190,77 @@ jobs:
             exit 1
           fi
 
-          # Verify standalone CP mode exposes runtime OMH_ENABLED_EXTENSIONS via /api/ext.
-          docker run -d --name omh-cp-smoke -p 19999:9999 \
-            -e HINDSIGHT_ENABLE_API=false \
+          # Boot live dual-process standalone container (omh-bootstrap -> hindsight-api + pg0 + Control Plane).
+          docker run -d --name omh-standalone-smoke -p 18888:8888 -p 19999:9999 \
+            -e HINDSIGHT_ENABLE_API=true \
             -e HINDSIGHT_ENABLE_CP=true \
-            -e OMH_ENABLED_EXTENSIONS="billing,audit" \
+            -e HINDSIGHT_API_LLM_PROVIDER=mock \
+            -e HINDSIGHT_API_SKIP_LLM_VERIFICATION=true \
+            -e HINDSIGHT_API_EMBEDDINGS_PROVIDER=openai \
+            -e HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY=dummy \
+            -e HINDSIGHT_API_RERANKER_PROVIDER=rrf \
+            -e OMH_ENABLED_EXTENSIONS="" \
             omh-standalone:ci
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:19999/api/ext | grep -q '"billing"'; then
-              break
-            fi
-            sleep 1
-          done
-          curl -sf http://127.0.0.1:19999/api/ext | grep -q '"audit"'
 
-          # Verify cp-only Alpine image starts cleanly too.
-          docker run -d --name omh-cp-only-smoke -p 19998:9999 omh-cp:ci
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:19998/api/ext | grep -q '{"enabledExtensions":\[\]}'; then
+          ready=false
+          for _ in $(seq 1 120); do
+            if curl -sf --connect-timeout 2 --max-time 5 http://127.0.0.1:18888/health >/dev/null \
+              && curl -sf --connect-timeout 2 --max-time 5 http://127.0.0.1:19999/api/version >/dev/null; then
+              ready=true
               break
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' omh-standalone-smoke 2>/dev/null || true)" != "true" ]]; then
+              echo "Standalone container exited unexpectedly:" >&2
+              docker logs omh-standalone-smoke >&2 || true
+              exit 1
             fi
             sleep 1
           done
-          curl -sf http://127.0.0.1:19998/api/ext | grep -q '{"enabledExtensions":\[\]}'
+          if [[ "$ready" != "true" ]]; then
+            echo "Timed out waiting for live standalone API + Control Plane:" >&2
+            docker logs omh-standalone-smoke >&2 || true
+            exit 1
+          fi
+
+          # Verify real BFF -> API -> pg0 PostgreSQL roundtrip and Seam 2 closed-by-default proxy.
+          ext_resp="$(curl -sf --connect-timeout 2 --max-time 10 http://127.0.0.1:19999/api/ext)"
+          grep -q '{"enabledExtensions":\[\]}' <<<"$ext_resp"
+          ver_resp="$(curl -sf --connect-timeout 2 --max-time 10 http://127.0.0.1:19999/api/version)"
+          grep -q 'api_version' <<<"$ver_resp"
+          curl -sf --connect-timeout 2 --max-time 10 -X POST -H 'Content-Type: application/json' \
+            -d '{"bank_id":"ci-smoke-bank"}' http://127.0.0.1:19999/api/banks >/dev/null
+          banks_resp="$(curl -sf --connect-timeout 2 --max-time 10 http://127.0.0.1:19999/api/banks)"
+          grep -q '"ci-smoke-bank"' <<<"$banks_resp"
+          test "$(curl -s --connect-timeout 2 --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:19999/api/ext/billing/status)" = "403"
+
+          # Verify cp-only Alpine image runtime gating via OMH_ENABLED_EXTENSIONS.
+          docker run -d --name omh-cp-only-smoke -p 19998:9999 \
+            -e OMH_ENABLED_EXTENSIONS="billing,audit" \
+            omh-cp:ci
+          cp_ready=false
+          for _ in $(seq 1 30); do
+            cp_ext_resp="$(curl -sf --connect-timeout 2 --max-time 5 http://127.0.0.1:19998/api/ext || true)"
+            if grep -q '"billing"' <<<"$cp_ext_resp" && grep -q '"audit"' <<<"$cp_ext_resp"; then
+              cp_ready=true
+              break
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' omh-cp-only-smoke 2>/dev/null || true)" != "true" ]]; then
+              echo "cp-only container exited unexpectedly:" >&2
+              docker logs omh-cp-only-smoke >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$cp_ready" != "true" ]]; then
+            echo "Timed out waiting for cp-only Control Plane:" >&2
+            docker logs omh-cp-only-smoke >&2 || true
+            exit 1
+          fi
       - name: Report coverage
         if: always()
         run: |
           {
             echo '### Coverage'
             echo '- Built slim `standalone` and `cp-only` targets from `docker/Dockerfile` using `scripts/apply-overlay.sh`.'
-            echo '- Verified `/app/omh-bin/hindsight-api` -> `omh-bootstrap` pre-flight validation and Control Plane `/api/ext` runtime gating.'
+            echo '- Verified `/app/omh-bin/hindsight-api` -> `omh-bootstrap` pre-flight validation, live dual-process startup (`hindsight-api` + `pg0` + Control Plane `/api/banks` DB roundtrip), and `/api/ext` runtime gating.'
           } >> "$GITHUB_STEP_SUMMARY"
