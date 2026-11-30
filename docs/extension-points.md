@@ -20,8 +20,8 @@ HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
 
 - **Auto-collected config**: Any env var matching `HINDSIGHT_API_<TYPE>_*` (except `*_EXTENSION`) is stripped of its prefix, lowercased, and passed as `config: dict[str, str]` to `__init__(self, config)`.
 - **Lifecycle & Migrations**:
-  - `@classmethod def alembic_version_locations(cls) -> list[str]` (called **without instantiating** the class during `collect_alembic_version_locations()`).
   - `async def on_startup(self) -> None` / `async def on_shutdown(self) -> None`.
+  - `@classmethod def alembic_version_locations(cls) -> list[str]` exists on `Extension`, but pluggable `oh-my-hindsight` extensions **must not** register into core's `alembic_version` (removing an extension later triggers `ResolutionError` in `migrations.py` and causes core/sibling migrations to be skipped). Instead, run self-managed migrations with an isolated `version_table` inside `on_startup()` (see [Multi-Package Composition](extension-composition.md)).
 - **System Context (`ExtensionContext`)**:
   - `await self.context.run_migration(schema)`: Creates and migrates a PostgreSQL schema (including extension Alembic branches).
   - `self.context.get_memory_engine()`: Accesses `MemoryEngineInterface` for retain/recall/reflect operations.
@@ -69,7 +69,7 @@ HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
 
 ### 3.8 `MemoriesExtension` (`HINDSIGHT_API_MEMORIES_EXTENSION`)
 
-- **Responsibility**: Replace the core memory storage and multi-path retrieval backend (default: `PostgresMemories`). Note: Blob/attachment storage is a separate backend abstraction (`FileStorage`: PG / S3 / GCS / Azure), not part of `EXTENSION_KINDS`.
+- **Responsibility**: Replace the core memory storage and multi-path retrieval backend (default: `PostgresMemories`). Exposes `initialize()` (global schema/index/collection setup before engine boot), `ensure_bank_storage(bank_id)` (idempotent per-bank provisioning), and named `start_store_migration` / `store_migration_status` hooks for derived-state backfills. Note: Blob/attachment storage is a separate backend abstraction (`FileStorage`: PG / S3 / GCS / Azure), not part of `EXTENSION_KINDS`.
 
 ## 4. Quick Decision Guide
 

@@ -27,11 +27,13 @@
 ### 切口 3：Bank 扩展 Tab 槽位（`src/components/sidebar.tsx` + `src/app/[locale]/banks/[bankId]/page.tsx`）
 
 - **目标**：在不侵入官方核心 Tab 组件的前提下，挂载 `ext-*` 扩展视图。
-- **接口契约**（`src/extensions/registry.ts` 由构建脚本自动生成）：
+- **接口契约**（`src/extensions/registry.ts`，静态注册清单，运行时受 `OMH_ENABLED_EXTENSIONS` 控制显隐）：
 
 ```ts
 export interface BankExtensionTab {
   id: `ext-${string}`;
+  /** 对应 OMH_ENABLED_EXTENSIONS 中的包 id，实现前后端原子开关 */
+  extensionId: string;
   label: string | Record<string, string>;
   icon: LucideIcon;
   component: ComponentType<{ bankId: string }>;
@@ -56,5 +58,5 @@ export interface BankExtensionTab {
 
 1. 拷贝 `upstream/hindsight/hindsight-control-plane` 至 `build/hindsight-control-plane`。
 2. 执行 `git apply --check control-plane/patches/*.patch && git apply control-plane/patches/*.patch`。
-3. 拷贝 `control-plane/overlay/*` 与本次启用的前端扩展包，运行 `gen-registry.mjs` 生成 `registry.ts`。
+3. 拷贝 `control-plane/overlay/*` 与各独立扩展前端目录至 `build/hindsight-control-plane`。
 4. 执行 `pnpm install --frozen-lockfile && pnpm build`。

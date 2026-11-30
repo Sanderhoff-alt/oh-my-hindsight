@@ -6,16 +6,30 @@ Baseline: Hindsight `v1.3.0` (`hindsight_api/extensions/loader.py`, `hindsight_a
 
 ## 1. Problem
 
-Hindsight binds a single `module.path:ClassName` per `HINDSIGHT_API_<TYPE>_EXTENSION` env var. When multiple independent extension packages are built and selected in arbitrary combinations (single package or any subset of N packages), two packages may target the same extension point (e.g., `HttpExtension` or `OperationValidatorExtension`).
+Hindsight binds a single `module.path:ClassName` per `HINDSIGHT_API_<TYPE>_EXTENSION` env var (and calls `load_dotenv(..., override=True)` at entrypoint startup). When an extension package spans multiple backend hooks plus a Control Plane UI, manually wiring individual class names and frontend flags easily leads to half-enabled packages.
 
-## 2. Backend Composition (`hindsight-ext-composite`)
+## 2. Package Manifest & Atomic Activation (`OMH_ENABLED_EXTENSIONS`)
 
-- **Single package selected**: Point `HINDSIGHT_API_<TYPE>_EXTENSION` directly to that package's class.
-- **Multiple packages sharing a composable extension point**: Point `HINDSIGHT_API_<TYPE>_EXTENSION` to a lightweight composite wrapper (e.g., `hindsight_ext_composite:CompositeHttpExtension`) and list targets in `HINDSIGHT_API_<TYPE>_TARGETS=pkg_a:ClassA,pkg_b:ClassB`.
+Deployments select **packages** via a single source-of-truth switch rather than hand-wiring classes:
+
+```bash
+OMH_ENABLED_EXTENSIONS=auth,billing,audit
+```
+
+- **Declarative manifest**: Each Python extension package registers an `ExtensionPackageManifest` via `entry_points` (`"oh_my_hindsight.extensions"`), declaring its `id`, every backend extension class (`http`, `operation_validator`, `model_call`, etc.), `has_ui`, `requires` (package dependencies), and `required_envs`.
+- **Pre-flight bootstrap (`omh-bootstrap`)**: Runs before `exec hindsight-api` / `exec hindsight-worker`:
+  1. Loads `.env` (`load_dotenv_for_entrypoint()`) and reads `OMH_ENABLED_EXTENSIONS`.
+  2. Fails fast if any package is missing, dependencies (`requires`) are unsatisfied, required env vars are absent, >1 package claims `TenantExtension` or `MemoriesExtension`, or `.env` mixes manual `HINDSIGHT_API_*_EXTENSION` overrides with `OMH_ENABLED_EXTENSIONS` (which `load_dotenv(..., override=True)` would otherwise clobber).
+  3. Expands each active extension point into `HINDSIGHT_API_<TYPE>_EXTENSION` (direct class for 1 target, `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS` for $\ge 2$ targets) and passes them via `os.execvpe`.
+- **Frontend alignment**: Control Plane reads the same `OMH_ENABLED_EXTENSIONS` (or a dataplane discovery endpoint backed by it), ensuring backend hooks and UI tabs toggle atomically.
+
+## 3. Backend Composition (`hindsight-ext-composite`)
+
+- **Internal wiring**: Driven automatically by `omh-bootstrap` (direct class when 1 package uses a point; `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS` when $\ge 2$ packages share a point).
 
 ### Composition Rules
 
-1. **Exclusive points (`TenantExtension`, `MemoriesExtension`)**: Never composed; build validation must fail-fast if >1 enabled package claims either point.
+1. **Exclusive points (`TenantExtension`, `MemoriesExtension`)**: Never composed; `omh-bootstrap` fails fast if >1 enabled package claims either point.
 2. **Registration points (`HttpExtension`, `MCPExtension`)**: Invoke `get_router` / `register_routes` / `register_tools` sequentially on all children (keep route prefixes & tool names disjoint).
 3. **`OperationValidatorExtension`**:
    - `precheck` / `validate_*`: Short-circuit on first `ValidationResult` with `allowed=False`; if `accept_with(...)` enriches fields (`contents`, `tags`, `tags_match`, `tag_groups`), propagate enriched context to subsequent children.
@@ -23,27 +37,32 @@ Hindsight binds a single `module.path:ClassName` per `HINDSIGHT_API_<TYPE>_EXTEN
    - `filter_*`: Pipeline output of each child into the next.
 4. **`MemoryDefenseExtension`**: Pipeline `screen()`; short-circuit on `block`, pass redacted `content` to the next child on `redact`.
 5. **`ModelCallExtension`**: Fan-out `record()` and `record_operation()` to all children.
-6. **Context & Lifecycle**: `set_context()`, `on_startup()`, and `on_shutdown()` forward to every child.
-7. **Migrations**: `@classmethod alembic_version_locations(cls)` is called without instantiation, so the composite class must read `os.getenv("HINDSIGHT_API_<TYPE>_TARGETS")` directly and return the deduplicated union of children's locations.
-8. **Config isolation**: Each sub-extension should read its own custom env prefix (e.g., `EXT_BILLING_*`) or a dedicated sub-prefix stripped by the composite.
+6. **Context & Lifecycle**: `set_context()`, `on_startup()`, and `on_shutdown()` forward to every child. Each child runs its own self-managed migrations inside `on_startup()`; composite wrappers keep `alembic_version_locations()` returning `[]`.
+7. **Config isolation**: Each sub-extension should read its own custom env prefix (e.g., `EXT_BILLING_*`) or a dedicated sub-prefix stripped by the composite.
 
-## 3. Database Migration Rules
+## 4. Database Selection & Auto-Migration Rules
 
-Every extension owning tables must follow:
+### 4.1 Control-Plane DB vs Data-Plane Store
 
-1. `down_revision = None` and a unique `branch_labels = ("ext_<pkg>",)`.
-2. Globally unique, package-prefixed `revision` IDs (e.g., `ext_billing_0001`).
-3. Explicit `depends_on = "<core_revision>"` when foreign-keying core Hindsight tables.
+- **Control/governance extensions** (billing, RBAC, quotas, audit, routing): Target **PostgreSQL only** (including `pg0`; Oracle and non-PG dialects are intentionally unsupported). Support an optional `EXT_<PKG>_DATABASE_URL` (and optional `EXT_<PKG>_MIGRATION_DATABASE_URL`), falling back to Hindsight's `HINDSIGHT_API_MIGRATION_DATABASE_URL` / `HINDSIGHT_API_DATABASE_URL` when unset. This lets any deployment run shared-DB (zero extra config), shared-extension-DB, or dedicated-DB-per-extension without code changes.
+- **Storage extensions (`MemoriesExtension`)**: Target the data-plane store (vector/graph/search engine or external DB) and automate schema/index upgrades in `initialize()` and `ensure_bank_storage(bank_id)`.
 
-Hindsight runs `command.upgrade(alembic_cfg, "heads")` across core + all extension branches on startup and schema provisioning, tracking each branch independently in `alembic_version`.
+### 4.2 Self-Managed Alembic Migrations (Add/Remove Safe)
 
-## 4. Frontend Composition (`gen-registry.mjs`)
+Sharing Hindsight's `alembic_version` table breaks when switching packages (e.g. `A+B` -> `B+C`): removing `A` leaves an orphaned revision in `alembic_version`, causing `migrations.py` to swallow `ResolutionError` and skip all core, `B`, and `C` migrations. Every relational extension must instead:
 
-- Each extension package places its UI under an isolated folder (`extensions/<pkg>/ui/` or `control-plane/overlay/src/extensions/<pkg>/`) and **never edits a shared `registry.ts`**.
-- At build time, `scripts/gen-registry.mjs` reads `ENABLED_EXTENSIONS` and generates `src/extensions/registry.ts` importing **only** the selected packages, guaranteeing `pnpm build` succeeds for any subset of packages.
+1. Fail fast at startup if the resolved database URL is not PostgreSQL (`dialect.name != "postgresql"`).
+2. Run Alembic inside `on_startup()` (via `asyncio.to_thread`) against its resolved target `db_url` with an isolated `version_table="alembic_version_ext_<pkg>"` and `down_revision = None`.
+3. Coordinate multi-replica startup using a two-argument advisory lock `pg_try_advisory_lock(0x4F4D48, objid)` on the target PostgreSQL DB (with `classid=0x4F4D48` isolated from core's `classid=0`).
+4. Never declare cross-DB physical SQL `FOREIGN KEY` constraints to core tables (`banks`, `documents`); store logical `(tenant_schema, bank_id)` columns with indexes instead.
 
-## 5. Unified Packaging Checklist
+## 5. Frontend Composition & Runtime Activation
 
-1. Validate mutual exclusion (`TenantExtension`, `MemoriesExtension`).
-2. `pip install` enabled Python extension packages (plus `hindsight-ext-composite` if any composable point has $\ge 2$ targets).
-3. Assemble `build/hindsight-control-plane`, apply `control-plane/patches/*.patch`, copy enabled frontend extensions, run `gen-registry.mjs`, and run `pnpm build`.
+- **Single unified image + runtime activation (default)**: Compile all independent extension UI modules into the Control Plane image via a static `src/extensions/registry.ts`, and gate tab/page visibility (`extensionId` in `OMH_ENABLED_EXTENSIONS` + `isVisible`) and `/api/ext/*` access at runtime, matching the active backend packages so switching `A+B` -> `B+C` requires only an env update and restart.
+- **Directory isolation (preserving future build-time pruning)**: Each extension package keeps its UI under an isolated folder (`extensions/<pkg>/ui/` or `control-plane/overlay/src/extensions/<pkg>/`) and **never imports another extension**, so a build-time subset generator can be introduced later if customer-specific pruning is ever needed.
+
+## 6. Unified Packaging Checklist
+
+1. Package all standalone Python extensions + `hindsight-ext-composite` (including `omh-bootstrap`) into the unified API image.
+2. Assemble the unified Control Plane image (`apply-overlay.sh` -> `pnpm build`).
+3. Activate the desired extension packages at runtime via `OMH_ENABLED_EXTENSIONS` (validated and expanded automatically by `omh-bootstrap`).

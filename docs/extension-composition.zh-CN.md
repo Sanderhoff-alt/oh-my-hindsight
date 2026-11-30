@@ -6,16 +6,30 @@
 
 ## 1. 核心问题
 
-Hindsight 每个扩展点环境变量（`HINDSIGHT_API_<TYPE>_EXTENSION`）仅支持配置单个 `module.path:ClassName`。当维护多个独立扩展包并支持按需**单选或任意多选打包**时，不同扩展包可能同时使用同一扩展点（如 `HttpExtension`、`OperationValidatorExtension`）。
+Hindsight 每个扩展点环境变量（`HINDSIGHT_API_<TYPE>_EXTENSION`）仅支持配置单个 `module.path:ClassName`（且入口会调用 `load_dotenv(..., override=True)`）。当一个扩展包同时包含多个后端钩子与前端页面时，若由人工分别手填类名与前端开关，极易出现“后端开了部分钩子、或前端与后端状态不一致”的半残配置。
 
-## 2. 后端组合器规范（`hindsight-ext-composite`）
+## 2. 扩展包 Manifest 与原子化总开关（`OMH_ENABLED_EXTENSIONS`）
 
-- **单选场景**：直接将 `HINDSIGHT_API_<TYPE>_EXTENSION` 指向该扩展包的类。
-- **多选撞车场景**：将槽位指向轻量组合器（如 `hindsight_ext_composite:CompositeHttpExtension`），并通过 `HINDSIGHT_API_<TYPE>_TARGETS=pkg_a:ClassA,pkg_b:ClassB` 列出本次启用的子扩展。
+部署时统一以**扩展包粒度**配置单一总开关，不再人工手填底层类名清单：
+
+```bash
+OMH_ENABLED_EXTENSIONS=auth,billing,audit
+```
+
+- **声明式 Manifest**：每个 Python 扩展包通过 `entry_points`（`"oh_my_hindsight.extensions"`）暴露 `ExtensionPackageManifest`，声明包 `id`、包含的全部后端扩展类（`http`、`operation_validator`、`model_call` 等）、`has_ui`、`requires`（包间前置依赖）与 `required_envs`。
+- **启动前引导校验（`omh-bootstrap`）**：在容器 `exec hindsight-api` / `exec hindsight-worker` 前执行：
+  1. 加载 `.env`（`load_dotenv_for_entrypoint()`）并读取 `OMH_ENABLED_EXTENSIONS`。
+  2. Fail-fast 校验：包是否已安装、前置依赖（`requires`）与必填环境变量是否齐备、是否存在多个包同时声明互斥点（`TenantExtension` / `MemoriesExtension`），以及是否与 `.env` 中手工填写的 `HINDSIGHT_API_*_EXTENSION` 冲突（防止后续 `override=True` 覆盖）。
+  3. 自动展开各扩展点为 Hindsight 识别的 `HINDSIGHT_API_<TYPE>_EXTENSION`（单包直连，多包挂 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`），并通过 `os.execvpe` 移交进程启动。
+- **前后端单一真相源**：Control Plane 共享同一 `OMH_ENABLED_EXTENSIONS`（或从后端暴露的已启用包接口读取），保证某个包的后端钩子、数据库迁移与前端页面原子性同时生效或退场。
+
+## 3. 后端组合器规范（`hindsight-ext-composite`）
+
+- **内部装配机制**：由 `omh-bootstrap` 自动完成（单包命中时直连该包类；$\ge 2$ 个包共用同一可扩展点时自动挂载 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`）。
 
 ### 各扩展点组合语义
 
-1. **互斥扩展点（`TenantExtension`、`MemoriesExtension`）**：严禁多包并存；打包校验脚本一旦发现多个选中包声明同一互斥点，立即 fail-fast 报错。
+1. **互斥扩展点（`TenantExtension`、`MemoriesExtension`）**：严禁多包并存；`omh-bootstrap` 一旦发现多个选中包声明同一互斥点，立即 fail-fast 报错。
 2. **注册型扩展点（`HttpExtension`、`MCPExtension`）**：依次调用所有子扩展的路由/工具注册方法（各包自行保证路由前缀与工具名不冲突）。
 3. **`OperationValidatorExtension`**：
    - `precheck` / `validate_*`：任一子扩展返回 `allowed=False` 即短路拦截；若返回 `ValidationResult.accept_with(...)` 改写 `contents`/`tags` 等参数，将更新后的上下文传递给下一个子扩展。
@@ -23,27 +37,32 @@ Hindsight 每个扩展点环境变量（`HINDSIGHT_API_<TYPE>_EXTENSION`）仅�
    - `filter_*`：管道式收窄（上一个的输出作为下一个的输入）。
 4. **`MemoryDefenseExtension`**：管道串联 `screen()`，遇 `block` 立即阻断，遇 `redact` 将脱敏后文本传入下一级。
 5. **`ModelCallExtension`**：将 `record()` 与 `record_operation()` 广播转发给所有子扩展。
-6. **上下文与生命周期**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。
-7. **迁移目录聚合**：`@classmethod alembic_version_locations(cls)` 在内核收集迁移目录时不经 `__init__`，组合器必须直接读取 `os.getenv("HINDSIGHT_API_<TYPE>_TARGETS")`，合并去重所有子扩展的目录列表。
-8. **配置隔离**：子扩展优先读取各自独立的自定义前缀环境变量（如 `EXT_BILLING_*`），或由组合器按子前缀切片分发，避免键名冲突。
+6. **上下文与生命周期**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。各子扩展在自己的 `on_startup()` 中自管迁移，组合器无需聚合 `alembic_version_locations()`（保持返回 `[]`）。
+7. **配置隔离**：子扩展优先读取各自独立的自定义前缀环境变量（如 `EXT_BILLING_*`），或由组合器按子前缀切片分发，避免键名冲突。
 
-## 3. 数据库迁移多分支规范
+## 4. 数据库选型与自动升级规范
 
-每个需要独立建表的扩展包必须遵守：
+### 4.1 控制面数据库 vs 数据面存储
 
-1. 首个迁移设 `down_revision = None`，并声明全局唯一 `branch_labels = ("ext_<pkg>",)`。
-2. `revision` ID 带包前缀（如 `ext_billing_0001`），防止多包合并时撞车。
-3. 外键依赖内核表时显式声明 `depends_on = "<core_revision>"`。
+- **控制/治理类扩展**（计费、RBAC、配额、审计、路由等）：**明确仅支持 PostgreSQL（含 `pg0`）**，不兼容 Oracle 等非 PG 方言。支持可选环境变量 `EXT_<PKG>_DATABASE_URL`（及可选 `EXT_<PKG>_MIGRATION_DATABASE_URL`），未配置时自动回退至 Hindsight 控制面 `HINDSIGHT_API_MIGRATION_DATABASE_URL` / `HINDSIGHT_API_DATABASE_URL`——同一套代码无缝兼容“与内核合库”“多扩展共享专库”与“每扩展独立专库”。
+- **存储检索类扩展（`MemoriesExtension`）**：直连数据面目标存储（向量库/图库/搜索引擎或外部数据库），通过 `initialize()`（启动期全局 Schema/集合/索引幂等升级）与 `ensure_bank_storage(bank_id)`（按 Bank 懒初始化）实现自动升级。
 
-Hindsight 在服务启动及 `context.run_migration(schema)` 时会执行 `command.upgrade(alembic_cfg, "heads")`，自动在 `alembic_version` 表为每个扩展分支单独记录一行并随内核一起升级。
+### 4.2 独立版本表自管 Alembic 迁移（支持任意增删包）
 
-## 4. 前端组合规范（`gen-registry.mjs`）
+若多个扩展共享内核 `alembic_version` 表，当部署组合从 `A+B` 切换为 `B+C` 时，库中遗留的 `ext_a_*` 记录会触发内核 `migrations.py` 的 `ResolutionError` 并导致内核、B 与 C 的迁移全部被静默跳过。因此，所有关系型建表扩展必须遵守：
 
-- 每个扩展包的前端 UI 放在各自独立目录，**严禁多个包直接修改同一个 `registry.ts`**。
-- 构建时由 `scripts/gen-registry.mjs` 读取 `ENABLED_EXTENSIONS` 环境变量，自动生成只 `import` 本次选中包的 `src/extensions/registry.ts`，确保任意单选/多选都能顺利通过 `pnpm build`。
+1. 启动校验 Fail-fast：若解析到的目标数据库不是 PostgreSQL（`dialect.name != "postgresql"`），直接明确报错拒绝启动。
+2. 在 `on_startup()` 中通过 `asyncio.to_thread` 对目标 `db_url` 运行独立 Alembic 实例，使用专属版本表 `version_table="alembic_version_ext_<pkg>"`（首个迁移 `down_revision = None`）。
+3. 在目标 PostgreSQL 库上获取双参数 Advisory Lock `pg_try_advisory_lock(0x4F4D48, objid)`（以 `classid=0x4F4D48` 与内核的 `0` 物理隔离）。
+4. 严禁跨库建立指向内核表（如 `banks`、`documents`）的物理 SQL `FOREIGN KEY`，统一改用逻辑关联字段（如 `tenant_schema` + `bank_id` 加索引）。
 
-## 5. 统一打包流水线检查清单
+## 5. 前端组合与运行时按需启用
 
-1. 校验互斥扩展点（`TenantExtension`、`MemoriesExtension`）无冲突。
-2. `pip install` 选中的 Python 扩展包（若存在可叠加扩展点被 $\ge 2$ 个包使用，一并安装 `hindsight-ext-composite`）。
-3. 组装 `build/hindsight-control-plane` $\rightarrow$ `git apply patches/*.patch` $\rightarrow$ 拷贝选中扩展 UI $\rightarrow$ 运行 `gen-registry.mjs` $\rightarrow$ `pnpm build`。
+- **默认单镜像 + 运行时开关**：构建期通过静态 `src/extensions/registry.ts` 将各独立扩展 UI 一并编译进 Control Plane 镜像；运行时根据 `OMH_ENABLED_EXTENSIONS`（结合 `extensionId` 与 `isVisible`）控制导航、路由与 `/api/ext/*` 可达性，与后端启用包保持一致——从 `A+B` 切换至 `B+C` 只需改配置重启，无需重新编译镜像。
+- **物理目录隔离（保留未来按需裁剪能力）**：每个扩展包的前端 UI 放在各自独立目录，**严禁包间交叉引用**，以便未来真需要按客户裁剪构建时再按目录拆分而无需重构业务代码。
+
+## 6. 统一打包与部署检查清单
+
+1. 构建统一的 API 镜像（安装各独立 Python 扩展包与包含 `omh-bootstrap` 的 `hindsight-ext-composite`）。
+2. 组装统一的 Control Plane 镜像（`apply-overlay.sh` $\rightarrow$ `pnpm build`）。
+3. 部署时只需配置单一总开关 `OMH_ENABLED_EXTENSIONS`，由 `omh-bootstrap` 与前端开关原子化联动生效。
