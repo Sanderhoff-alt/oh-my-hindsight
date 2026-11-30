@@ -1,0 +1,3 @@
+[submodule "upstream/hindsight"]
+	path = upstream/hindsight
+	url = https://github.com/vectorize-io/hindsight.git
