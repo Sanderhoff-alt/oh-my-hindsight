@@ -2,40 +2,84 @@
 
 [简体中文](extension-points.zh-CN.md)
 
-This document defines the shared integration rules between `oh-my-hindsight` and the upstream `v1.3.0` Hindsight baseline (`upstream/hindsight`).
+Baseline: Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0) (`937886199e0e3443f41f4d8180a16b12cc95c547`).
 
 ## 1. Non-Invasive Boundary
 
 - `upstream/hindsight/` must remain completely clean (`git status --porcelain` is empty).
-- Backend extensions implement Hindsight's official `Extension` interfaces and install as independent Python packages.
-- Frontend enhancements assemble into `build/` at image build time using minimal patches (`control-plane/patches/`) and purely additive files (`control-plane/overlay/`).
+- Backend extensions implement Hindsight's official `Extension` interfaces and ship as independent Python packages.
+- Hindsight's extension system is not a dynamic plugin marketplace; it is a set of 8 stable hook interfaces defined in `hindsight_api.extensions.loader.EXTENSION_KINDS`, each bound at startup via an environment variable.
 
-## 2. Backend Extension Points (`EXTENSION_KINDS`)
+## 2. Loading, Configuration & Lifecycle
 
-Hindsight `v1.3.0` exposes 8 official extension points in `hindsight_api.extensions.loader.EXTENSION_KINDS`:
+Every extension inherits from `hindsight_api.extensions.base.Extension` and is configured via:
 
-| Extension Point | Env Prefix | Multi-Package Composition |
-| :--- | :--- | :--- |
-| `TenantExtension` | `HINDSIGHT_API_TENANT_EXTENSION` | Exclusive (single source of truth) |
-| `MemoriesExtension` | `HINDSIGHT_API_MEMORIES_EXTENSION` | Exclusive (single source of truth) |
-| `HttpExtension` | `HINDSIGHT_API_HTTP_EXTENSION` | Composable via composite wrapper |
-| `MCPExtension` | `HINDSIGHT_API_MCP_EXTENSION` | Composable via composite wrapper |
-| `OperationValidatorExtension` | `HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION` | Composable (chain / short-circuit reject) |
-| `MemoryDefenseExtension` | `HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION` | Composable (pipeline / block short-circuit) |
-| `LLMRequestExtension` | `HINDSIGHT_API_LLM_REQUEST_EXTENSION` | Composable (first-match / ordered chain) |
-| `ModelCallExtension` | `HINDSIGHT_API_MODEL_CALL_EXTENSION` | Composable (fan-out broadcast) |
+```bash
+HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
+```
 
-### Database Migrations (`alembic_version_locations`)
+- **Auto-collected config**: Any env var matching `HINDSIGHT_API_<TYPE>_*` (except `*_EXTENSION`) is stripped of its prefix, lowercased, and passed as `config: dict[str, str]` to `__init__(self, config)`.
+- **Lifecycle & Migrations**:
+  - `@classmethod def alembic_version_locations(cls) -> list[str]` (called **without instantiating** the class during `collect_alembic_version_locations()`).
+  - `async def on_startup(self) -> None` / `async def on_shutdown(self) -> None`.
+- **System Context (`ExtensionContext`)**:
+  - `await self.context.run_migration(schema)`: Creates and migrates a PostgreSQL schema (including extension Alembic branches).
+  - `self.context.get_memory_engine()`: Accesses `MemoryEngineInterface` for retain/recall/reflect operations.
 
-- Extensions owning database tables must expose `@classmethod def alembic_version_locations(cls) -> list[str]`.
-- Each extension migration tree must be an independent Alembic branch (`down_revision = None`, unique `branch_labels`, package-prefixed `revision` IDs, and `depends_on` when referencing core tables).
+## 3. The 8 Official Extension Points
 
-## 3. Control Plane Extension Seams
+### 3.1 `TenantExtension` (`HINDSIGHT_API_TENANT_EXTENSION`)
 
-`hindsight-control-plane` provides no native frontend plugin registry. `oh-my-hindsight` defines 5 minimal build-time seams:
+- **Responsibility**: Request authentication (`authenticate`, `authenticate_mcp`), tenant schema selection (`TenantContext(schema_name=...)`), tenant discovery (`list_tenants`), tenant config overrides (`get_tenant_config`, `get_allowed_config_fields`), and bank-scoped extra tables (`extra_bank_tables`, `provision_bank_tables`).
+- **Built-in / Official**: `DefaultTenantExtension`, `ApiKeyTenantExtension`, `SupabaseTenantExtension`, `StaticKeysTenantExtension`.
+- **Put here**: Parsing `Authorization`, validating JWT/API keys, mapping user/org to schema, triggering `run_migration(schema)`.
+- **Keep out**: Fine-grained RBAC, quota deduction, billing, HTTP/MCP route registration.
 
-1. **Per-request auth pass-through**: Async `fetch` wrapper in `hindsight-client.ts` (injecting per-request user/tenant credentials).
-2. **Generic `HttpExtension` proxy**: Purely additive `src/app/api/ext/[...path]/route.ts`.
-3. **Bank extension tab slot**: `src/extensions/registry.ts` (`BANK_EXTENSION_TABS`) mounted via minimal patches in `sidebar.tsx` and `banks/[bankId]/page.tsx`.
-4. **Multi-tenant session middleware (optional)**: Minimal auth hook in `src/middleware.ts` when not delegated to an external gateway.
-5. **Global extension page slot**: `GLOBAL_EXTENSION_PAGES` in `bank-selector.tsx` paired with `src/app/[locale]/ext/[...slug]/page.tsx`.
+### 3.2 `OperationValidatorExtension` (`HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION`)
+
+- **Responsibility**: Fine-grained authorization, rate limiting, quota/balance checks, audit logging, and parameter enrichment across 30+ operation hooks (`precheck`, `validate_retain`, `validate_recall`, `validate_reflect`, `validate_bank_read`, `validate_bank_write`, `on_*_complete`, `filter_bank_list`, `filter_mcp_tools`, `resolve_tag_scope`, `filter_retain_facts`, etc.).
+- **Return types**: `ValidationResult.accept()`, `ValidationResult.accept_with(...)` (to enrich `contents`, `tags`, `tags_match`, `tag_groups`), or `ValidationResult.reject(reason, status_code=403)`.
+- **Keep out**: Parsing JWT/schema selection (belongs in `TenantExtension`), adding new HTTP/MCP routes.
+
+### 3.3 `HttpExtension` (`HINDSIGHT_API_HTTP_EXTENSION`)
+
+- **Responsibility**: Mount custom FastAPI routes onto the dataplane via `get_router(memory: MemoryEngine) -> APIRouter` (or `register_routes`).
+- **Put here**: Custom billing/usage/audit endpoints, admin data APIs, webhook receivers.
+- **Keep out**: Re-implementing core `retain`/`recall`/`reflect` authorization (use `OperationValidatorExtension`), browser cookie sessions or React UIs.
+
+### 3.4 `MCPExtension` (`HINDSIGHT_API_MCP_EXTENSION`)
+
+- **Responsibility**: Register additional FastMCP tools via `register_tools(self, mcp: FastMCP, memory: MemoryEngine) -> None`.
+- **Keep out**: Filtering visibility of built-in MCP tools (use `OperationValidatorExtension.filter_mcp_tools()`).
+
+### 3.5 `MemoryDefenseExtension` (`HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION`)
+
+- **Responsibility**: Retain-time content screening via `screen(*, policy, bank_id, document_id, content, tags) -> DefenseDecision` (`allow`, `redact`, or `block`).
+- **Built-in**: `MemoryDefenseRegexExtension` (screens `sensitive_data` via regex).
+- **Keep out**: User/org auth, bank ACLs, usage metering.
+
+### 3.6 `LLMRequestExtension` (`HINDSIGHT_API_LLM_REQUEST_EXTENSION`)
+
+- **Responsibility**: Per-call dynamic LLM model/provider/credential/header overrides before LLM execution (`LLMRequestTarget` -> `LLMRequestOverrides` or `LLMRequestRefused`).
+- **Official package**: `BankLLMRoutingExtension` (`hindsight-extensions/bank-llm-routing/`).
+
+### 3.7 `ModelCallExtension` (`HINDSIGHT_API_MODEL_CALL_EXTENSION`)
+
+- **Responsibility**: Structured telemetry export on every model call (`record(call: ModelCall)`, non-blocking in-memory buffer flushed on `on_shutdown()`) and operation run (`record_operation(run: OperationRun)`).
+
+### 3.8 `MemoriesExtension` (`HINDSIGHT_API_MEMORIES_EXTENSION`)
+
+- **Responsibility**: Replace the core memory storage and multi-path retrieval backend (default: `PostgresMemories`). Note: Blob/attachment storage is a separate backend abstraction (`FileStorage`: PG / S3 / GCS / Azure), not part of `EXTENSION_KINDS`.
+
+## 4. Quick Decision Guide
+
+```text
+Who is the user & which schema?        -> TenantExtension
+Can they perform this operation/quota? -> OperationValidatorExtension
+New dataplane REST endpoints?          -> HttpExtension
+New MCP tools?                         -> MCPExtension
+Filter/redact retain content?          -> MemoryDefenseExtension
+Route LLM model/key per bank/op?       -> LLMRequestExtension
+Export model/operation telemetry?      -> ModelCallExtension
+Replace core memory DB/retrieval?      -> MemoriesExtension
+```

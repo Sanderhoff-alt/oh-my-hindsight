@@ -27,7 +27,11 @@ git submodule update --init
 - **审慎评估评审意见**：基于代码、目标、范围与证据回应评审；修复当前变更引入的问题，超出范围但有价值的问题单独记录跟进。
 - **双语文档**：仓库级核心文档保持英文和简体中文双语；各扩展专属内容放在对应扩展目录中。
 
-共同的集成规范与前后端接缝见 [Hindsight 扩展点与集成规范](docs/extension-points.zh-CN.md)。
+共同的集成规范与架构约束见以下文档：
+
+- [Hindsight 扩展点与集成规范](docs/extension-points.zh-CN.md)
+- [Control Plane 前端切口与 Overlay 规范](docs/control-plane-seams.zh-CN.md)
+- [多扩展包自由组合与打包规范](docs/extension-composition.zh-CN.md)
 
 ## 贡献
 

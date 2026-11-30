@@ -2,40 +2,84 @@
 
 [English](extension-points.md)
 
-本文档约定 `oh-my-hindsight` 与上游 `v1.3.0` Hindsight 基线（`upstream/hindsight/`）之间的集成边界与扩展规范。
+基线版本：Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0)（commit `937886199e0e3443f41f4d8180a16b12cc95c547`）。
 
 ## 1. 非侵入边界
 
 - `upstream/hindsight/` 必须始终保持纯净（`git status --porcelain` 为空）。
-- 后端扩展基于 Hindsight 官方 `Extension` 接口开发，以独立 Python 包形式交付与安装。
-- 前端扩展在构建期将 `control-plane/patches/` 与 `control-plane/overlay/` 组装到隔离的 `build/` 工作区编译。
+- 后端扩展实现 Hindsight 官方 `Extension` 接口，以独立 Python 包形式交付。
+- Hindsight 扩展机制并非动态插件市场，而是定义在 `hindsight_api.extensions.loader.EXTENSION_KINDS` 中的 8 个稳定接口，服务启动时通过环境变量绑定实现类。
 
-## 2. 后端扩展点（`EXTENSION_KINDS`）
+## 2. 加载机制、配置与生命周期
 
-Hindsight `v1.3.0` 在 `hindsight_api.extensions.loader.EXTENSION_KINDS` 中暴露了 8 个官方扩展点：
+所有扩展继承自 `hindsight_api.extensions.base.Extension`，加载格式统一为：
 
-| 扩展点 | 环境变量 | 多包组合策略 |
-| :--- | :--- | :--- |
-| `TenantExtension` | `HINDSIGHT_API_TENANT_EXTENSION` | 互斥（单一身份与 Schema 真相源） |
-| `MemoriesExtension` | `HINDSIGHT_API_MEMORIES_EXTENSION` | 互斥（单一存储与检索真相源） |
-| `HttpExtension` | `HINDSIGHT_API_HTTP_EXTENSION` | 可叠加（组合器依次注册不同前缀路由） |
-| `MCPExtension` | `HINDSIGHT_API_MCP_EXTENSION` | 可叠加（组合器依次注册不重名工具） |
-| `OperationValidatorExtension` | `HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION` | 可叠加（链式校验，任一拒绝即短路） |
-| `MemoryDefenseExtension` | `HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION` | 可叠加（管道串联，block 短路 / redact 传递） |
-| `LLMRequestExtension` | `HINDSIGHT_API_LLM_REQUEST_EXTENSION` | 可叠加（按序匹配或合并覆写） |
-| `ModelCallExtension` | `HINDSIGHT_API_MODEL_CALL_EXTENSION` | 可叠加（广播分发至所有子扩展） |
+```bash
+HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
+```
 
-### 数据库迁移规范（`alembic_version_locations`）
+- **配置自动收集**：所有匹配 `HINDSIGHT_API_<TYPE>_*`（排除 `*_EXTENSION`）的环境变量会被剥离前缀并转小写，作为 `config: dict[str, str]` 传入 `__init__(self, config)`。
+- **生命周期与迁移**：
+  - `@classmethod def alembic_version_locations(cls) -> list[str]`（在 `collect_alembic_version_locations()` 期间**不实例化**直接调用）。
+  - `async def on_startup(self) -> None` / `async def on_shutdown(self) -> None`。
+- **系统上下文（`ExtensionContext`）**：
+  - `await self.context.run_migration(schema)`：创建并迁移指定 PostgreSQL Schema（含扩展自带的 Alembic 分支）。
+  - `self.context.get_memory_engine()`：获取 `MemoryEngineInterface` 执行 retain/recall/reflect 等操作。
 
-- 需要独立建表的扩展包必须实现 `@classmethod def alembic_version_locations(cls) -> list[str]`。
-- 每个扩展包的迁移目录必须是独立的 Alembic 分支树：`down_revision = None`、唯一 `branch_labels`、带包前缀的 `revision` ID；若外键引用内核表则显式声明 `depends_on`。
+## 3. 官方 8 大扩展点契约与边界
 
-## 3. Control Plane 前端扩展切口
+### 3.1 `TenantExtension`（`HINDSIGHT_API_TENANT_EXTENSION`）
 
-由于 `hindsight-control-plane` 上游暂不提供原生前端扩展接口，`oh-my-hindsight` 约定以下 5 个最小编译期切口：
+- **职责**：请求鉴权（`authenticate`、`authenticate_mcp`）、租户 Schema 选择（`TenantContext(schema_name=...)`）、租户发现（`list_tenants`）、租户级配置覆盖（`get_tenant_config`、`get_allowed_config_fields`）及 Bank 扩展表管理（`extra_bank_tables`、`provision_bank_tables`）。
+- **内置 / 官方包**：`DefaultTenantExtension`、`ApiKeyTenantExtension`、`SupabaseTenantExtension`、`StaticKeysTenantExtension`。
+- **适合放**：解析 `Authorization`、校验 JWT/API Key、映射用户/组织到 Schema、触发 `run_migration(schema)`。
+- **不适合放**：细粒度 RBAC、配额扣减、计费、新增 HTTP/MCP 接口。
 
-1. **按请求透传凭证**：在 `hindsight-client.ts` 中通过异步 `fetch` 包装动态注入用户/租户 `Authorization`（替代全局单一 Key）。
-2. **通用扩展代理路由**：纯新增 `src/app/api/ext/[...path]/route.ts` 转发至后端 `HttpExtension`。
-3. **Bank 扩展 Tab 槽位**：通过 `sidebar.tsx` 与 `banks/[bankId]/page.tsx` 的最小补丁挂载 `src/extensions/registry.ts` 中的 `BANK_EXTENSION_TABS`（`ext-*`）。
-4. **多租户会话拦截（可选）**：在 `src/middleware.ts` 接入自定义会话校验（若由外层网关鉴权则可省略）。
-5. **全局扩展页面槽位**：在 `bank-selector.tsx` 顶栏挂载 `GLOBAL_EXTENSION_PAGES`，配合纯新增路由 `src/app/[locale]/ext/[...slug]/page.tsx`。
+### 3.2 `OperationValidatorExtension`（`HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION`）
+
+- **职责**：细粒度权限控制、限流、配额/余额校验、审计日志与参数增强，覆盖 30+ 操作钩子（`precheck`、`validate_retain`、`validate_recall`、`validate_reflect`、`validate_bank_read`、`validate_bank_write`、`on_*_complete`、`filter_bank_list`、`filter_mcp_tools`、`resolve_tag_scope`、`filter_retain_facts` 等）。
+- **返回值**：`ValidationResult.accept()`、`ValidationResult.accept_with(...)`（可改写 `contents`、`tags`、`tags_match`、`tag_groups`）或 `ValidationResult.reject(reason, status_code=403)`。
+- **不适合放**：JWT/Schema 解析（归 `TenantExtension`）、新增 HTTP/MCP 路由。
+
+### 3.3 `HttpExtension`（`HINDSIGHT_API_HTTP_EXTENSION`）
+
+- **职责**：通过 `get_router(memory: MemoryEngine) -> APIRouter` 向数据面挂载自定义 FastAPI 路由。
+- **适合放**：计费/用量/审计查询接口、自定义管理 API、Webhook 接收端点。
+- **不适合放**：拦截已有 `retain`/`recall`/`reflect` 权限（归 `OperationValidatorExtension`）、浏览器 Cookie 会话或前端页面。
+
+### 3.4 `MCPExtension`（`HINDSIGHT_API_MCP_EXTENSION`）
+
+- **职责**：通过 `register_tools(self, mcp: FastMCP, memory: MemoryEngine) -> None` 注册额外 FastMCP 工具。
+- **不适合放**：过滤已有 MCP 工具的可见性（应使用 `OperationValidatorExtension.filter_mcp_tools()`）。
+
+### 3.5 `MemoryDefenseExtension`（`HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION`）
+
+- **职责**：Retain 阶段内容安全筛查，通过 `screen(*, policy, bank_id, document_id, content, tags) -> DefenseDecision` 返回 `allow`、`redact` 或 `block`。
+- **内置实现**：`MemoryDefenseRegexExtension`（基于正则筛查 `sensitive_data`）。
+- **不适合放**：用户/组织鉴权、Bank 权限、用量计费。
+
+### 3.6 `LLMRequestExtension`（`HINDSIGHT_API_LLM_REQUEST_EXTENSION`）
+
+- **职责**：每次 LLM 调用前按 `LLMRequestTarget` 动态覆写模型、Provider、API Key 与请求头（返回 `LLMRequestOverrides` 或抛出 `LLMRequestRefused`）。
+- **官方包**：`BankLLMRoutingExtension`（`hindsight-extensions/bank-llm-routing/`）。
+
+### 3.7 `ModelCallExtension`（`HINDSIGHT_API_MODEL_CALL_EXTENSION`）
+
+- **职责**：在每次模型调用（`record(call: ModelCall)`，要求非阻塞内存缓冲并在 `on_shutdown()` flush）及操作运行结束（`record_operation(run: OperationRun)`）时导出结构化遥测。
+
+### 3.8 `MemoriesExtension`（`HINDSIGHT_API_MEMORIES_EXTENSION`）
+
+- **职责**：替换核心记忆存储与多路检索引擎（默认 `PostgresMemories`）。注：附件/大文件存储由独立的 `FileStorage` 抽象（PG / S3 / GCS / Azure）负责，不属于 `EXTENSION_KINDS`。
+
+## 4. 选型速查决策树
+
+```text
+这个请求是谁、进哪个 Schema？         -> TenantExtension
+能不能执行此操作 / 扣减配额？          -> OperationValidatorExtension
+要新增数据面 REST 接口？              -> HttpExtension
+要新增 MCP 工具？                     -> MCPExtension
+要拦截或脱敏写入内容？                -> MemoryDefenseExtension
+要按 Bank/操作动态路由模型与 Key？     -> LLMRequestExtension
+要导出模型调用与操作耗时遥测？         -> ModelCallExtension
+要替换记忆核心表与多路检索存储后端？   -> MemoriesExtension
+```

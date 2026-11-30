@@ -27,7 +27,11 @@ git submodule update --init
 - **Review feedback critically.** Evaluate review comments against code, goals, and scope; question feedback with evidence where appropriate, and defer valid out-of-scope items rather than bloating PRs.
 - **Bilingual root docs.** Keep top-level project docs in both English and Simplified Chinese; keep extension-specific docs inside each extension directory.
 
-See [Hindsight Extension Points & Integration Rules](docs/extension-points.md) for the shared backend/frontend extension contracts.
+Shared integration contracts and architecture rules:
+
+- [Hindsight Extension Points & Integration Rules](docs/extension-points.md)
+- [Control Plane Seams & Overlay Rules](docs/control-plane-seams.md)
+- [Multi-Package Extension Composition & Packaging](docs/extension-composition.md)
 
 ## Contributing
 
