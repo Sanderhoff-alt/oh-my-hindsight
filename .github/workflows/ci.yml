@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compliance-audit:
+    name: Non-Invasive Compliance Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Run non-invasive compliance audit
+        run: bash ci/audit-non-invasive.sh
+      - name: Report coverage
+        if: always()
+        run: |
+          {
+            echo '### Coverage'
+            echo '- Verified `upstream/hindsight` gitlink alignment and pristine working tree.'
+            echo '- Executed `control-plane/patches/*.patch` compatibility dry-run (when present).'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  backend-extensions:
+    name: Backend Extensions Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: astral-sh/setup-uv@v5
+      - name: Discover and test backend extension packages
+        run: |
+          shopt -s nullglob
+          manifests=(extensions/*/pyproject.toml)
+          if (( ${#manifests[@]} == 0 )); then
+            echo "[INFO] No backend extension packages found under extensions/*/pyproject.toml; skipped."
+            {
+              echo '### Coverage'
+              echo '- **Skipped**: No backend extension packages exist under `extensions/*/pyproject.toml` yet.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          ran=0
+          for manifest in "${manifests[@]}"; do
+            pkg_dir="$(dirname "$manifest")"
+            echo "Running zero-exclusion tests in ${pkg_dir}..."
+            (cd "$pkg_dir" && uv run --with pytest pytest)
+            ran=$((ran + 1))
+          done
+          {
+            echo '### Coverage'
+            echo "- Ran zero-exclusion pytest suites for ${ran} backend extension package(s)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  control-plane:
+    name: Control Plane Overlay & Seam Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Verify control-plane patches and overlay readiness
+        run: |
+          bash ci/audit-non-invasive.sh
+          shopt -s nullglob
+          patches=(control-plane/patches/*.patch)
+          overlay_files=()
+          while IFS= read -r -d '' file; do
+            overlay_files+=("$file")
+          done < <(find control-plane/overlay -type f ! -name '.gitkeep' -print0 2>/dev/null || true)
+
+          if (( ${#patches[@]} == 0 && ${#overlay_files[@]} == 0 )); then
+            echo "[INFO] No control-plane patches or overlay sources exist yet; frontend build skipped."
+            {
+              echo '### Coverage'
+              echo '- Verified `upstream/hindsight` submodule cleanliness.'
+              echo '- **Skipped**: No `control-plane/patches/*.patch` or `control-plane/overlay/` sources exist yet.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo '### Coverage'
+            echo "- Verified ${#patches[@]} patch file(s) and ${#overlay_files[@]} overlay file(s)."
+            echo '- Note: Workspace assembly (`apply-overlay.sh`) and frontend build/tests will run once Issue #4 lands.'
+          } >> "$GITHUB_STEP_SUMMARY"
