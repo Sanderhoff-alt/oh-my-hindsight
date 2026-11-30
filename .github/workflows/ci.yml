@@ -30,7 +30,7 @@ jobs:
           python3 -m unittest -v scripts/test_check_extension_manifests.py
           python3 scripts/check-extension-manifests.py
       - name: Report coverage
-        if: always()
+        if: success()
         run: |
           {
             echo '### Coverage'
@@ -82,16 +82,27 @@ jobs:
             exit 0
           fi
 
-          ran=0
+          summary_rows=()
           for manifest in "${manifests[@]}"; do
             pkg_dir="$(dirname "$manifest")"
-            echo "Running zero-exclusion tests in ${pkg_dir}..."
-            (cd "$pkg_dir" && uv run --with pytest pytest)
-            ran=$((ran + 1))
+            pkg_name="$(basename "$pkg_dir")"
+            cov_json="${RUNNER_TEMP:-/tmp}/omh-cov-${pkg_name}.json"
+            cov_data="${RUNNER_TEMP:-/tmp}/omh-coverage-${pkg_name}"
+            echo "Running zero-exclusion tests with coverage in ${pkg_dir}..."
+            (
+              cd "$pkg_dir"
+              COVERAGE_FILE="$cov_data" uv run --with pytest --with pytest-cov pytest \
+                --cov=src --cov-report=term-missing --cov-report="json:${cov_json}"
+            )
+            row="$(python3 scripts/format-coverage-summary.py backend-row --json "$cov_json" --package "$pkg_name")"
+            summary_rows+=("$row")
+            rm -f "$cov_json" "$cov_data"
           done
           {
-            echo '### Coverage'
-            echo "- Ran zero-exclusion pytest suites for ${ran} backend extension package(s)."
+            echo '### Backend Extensions Coverage (`extensions/*/src`)'
+            echo '| Package | Statements Covered | Line Coverage |'
+            echo '| --- | ---: | ---: |'
+            printf '%s\n' "${summary_rows[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
 
   control-plane:
@@ -128,13 +139,17 @@ jobs:
           fi
 
           WORK="${RUNNER_TEMP:-/tmp}/omh-cp-build"
-          bash scripts/apply-overlay.sh --clean --target "${WORK}" --test --build
+          bash scripts/apply-overlay.sh --clean --target "${WORK}" --test --coverage --build
           bash ci/audit-non-invasive.sh --cleanliness-only
 
           {
-            echo '### Coverage'
+            echo '### Control Plane Overlay Coverage (Full 77-file Vitest run on OMH sources)'
             echo "- Assembled ${#patches[@]} seam patch(es), ${#overlay_files[@]} overlay file(s), and any isolated extension UI folders via \`scripts/apply-overlay.sh\`."
-            echo '- Executed full Control Plane Vitest suite (upstream + extension seam/proxy tests), TypeScript check, and Next.js standalone production build.'
+            echo '- Executed full Control Plane Vitest suite with scoped V8 coverage (`src/extensions/**`, `src/app/api/ext/**`, `src/app/**/ext/**`), TypeScript check, and Next.js standalone production build.'
+            echo ''
+            python3 scripts/format-coverage-summary.py frontend-table \
+              --json "${WORK}/hindsight-control-plane/coverage/coverage-summary.json" \
+              --cp-root "${WORK}/hindsight-control-plane"
           } >> "$GITHUB_STEP_SUMMARY"
 
   docker-packaging:
@@ -174,7 +189,7 @@ jobs:
       - name: Smoke test omh-bootstrap wrapper and live API + Control Plane runtime
         run: bash scripts/smoke-docker.sh --standalone omh-standalone:ci --cp omh-cp:ci --cleanup-images
       - name: Report coverage
-        if: always()
+        if: success()
         run: |
           {
             echo '### Coverage'
