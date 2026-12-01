@@ -1,5 +1,5 @@
 diff --git a/src/app/[locale]/banks/[bankId]/page.tsx b/src/app/[locale]/banks/[bankId]/page.tsx
-index 2e2c41a..f10915a 100644
+index 2e2c41a..14d3b6c 100644
 --- a/src/app/[locale]/banks/[bankId]/page.tsx
 +++ b/src/app/[locale]/banks/[bankId]/page.tsx
 @@ -70,6 +70,8 @@ import {
@@ -7,7 +7,7 @@ index 2e2c41a..f10915a 100644
  import { Spinner } from "@/components/ui/spinner";
  import { LlmHealthDialog } from "@/components/llm-health-dialog";
 +import { BANK_EXTENSION_TABS, findBankExtensionTab } from "@/extensions/registry";
-+import { useEnabledExtensions } from "@/extensions/runtime";
++import { useEnabledExtensionsState } from "@/extensions/runtime";
  
  type NavItem =
    | "home"
@@ -25,11 +25,11 @@ index 2e2c41a..f10915a 100644
    const t = useTranslations("bank");
    const tCommon = useTranslations("common");
    const { features } = useFeatures();
-+  const enabledExtensions = useEnabledExtensions();
++  const { enabledExtensions, isLoading: isExtLoading } = useEnabledExtensionsState();
    const { currentBank: bankId, setCurrentBank, loadBanks } = useBank();
  
    // "knowledge" / knowledgeTab are the tab's old names, still in bookmarked links.
-@@ -735,6 +739,21 @@ export default function BankPage() {
+@@ -735,6 +739,34 @@ export default function BankPage() {
                {view === "home" && bankId && (
                  <HomeView bankId={bankId} onNavigate={(tab) => handleTabChange(tab as NavItem)} />
                )}
@@ -44,9 +44,22 @@ index 2e2c41a..f10915a 100644
 +                    enabledExtensions,
 +                    bankId
 +                  );
-+                  if (!activeExtTab) return null;
-+                  const ExtComponent = activeExtTab.component;
-+                  return <ExtComponent bankId={bankId} />;
++                  if (activeExtTab) {
++                    const ExtComponent = activeExtTab.component;
++                    return <ExtComponent bankId={bankId} />;
++                  }
++                  if (isExtLoading) {
++                    return (
++                      <div className="flex items-center justify-center py-12">
++                        <Spinner className="h-6 w-6" />
++                      </div>
++                    );
++                  }
++                  return (
++                    <div className="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
++                      Extension tab not found or not enabled in this deployment.
++                    </div>
++                  );
 +                })()}
              </div>
            </div>

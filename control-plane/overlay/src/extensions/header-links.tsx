@@ -7,24 +7,17 @@ import {
   filterEnabledGlobalPages,
   resolveExtensionLabel,
 } from "./registry";
-import { useEnabledExtensions } from "./runtime";
+import { useEnabledExtensions, useExtensionLocale } from "./runtime";
 
 interface ExtensionHeaderLinksProps {
   variant: "desktop" | "mobile";
-}
-
-function currentDocumentLocale(): string {
-  if (typeof document !== "undefined" && document.documentElement?.lang) {
-    return document.documentElement.lang;
-  }
-  return "en";
 }
 
 /**
  * Seam 5: Renders active GLOBAL_EXTENSION_PAGES entries in the top navigation bar and mobile menu.
  */
 export function ExtensionHeaderLinks({ variant }: ExtensionHeaderLinksProps) {
-  const locale = currentDocumentLocale();
+  const locale = useExtensionLocale();
   const enabledExtensions = useEnabledExtensions();
   const visiblePages = filterEnabledGlobalPages(GLOBAL_EXTENSION_PAGES, enabledExtensions);
 

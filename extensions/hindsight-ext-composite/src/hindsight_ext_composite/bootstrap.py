@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import heapq
 import os
 import re
 import sys
@@ -11,11 +10,15 @@ from pathlib import Path
 
 from dotenv import dotenv_values, find_dotenv
 
+from hindsight_ext_composite.lifecycle import BRIDGE_HTTP_CLASS
 from hindsight_ext_composite.manifest import (
     EXCLUSIVE_KINDS,
     EXTENSION_KIND_SPECS,
     ExtensionPackageManifest,
+    ManifestError,
     discover_manifests,
+    parse_enabled_extensions,
+    toposort_manifests,
 )
 
 ENV_ENABLED_EXTENSIONS = "OMH_ENABLED_EXTENSIONS"
@@ -30,57 +33,19 @@ class BootstrapError(RuntimeError):
     """Raised when OMH_ENABLED_EXTENSIONS validation or expansion fails."""
 
 
-def parse_enabled_extensions(raw: str | None) -> list[str]:
-    """Parse comma-separated package IDs, stripping whitespace and preserving order."""
-    if not raw or not raw.strip():
-        return []
-    seen: list[str] = []
-    for part in raw.split(","):
-        pkg_id = part.strip()
-        if pkg_id and pkg_id not in seen:
-            seen.append(pkg_id)
-    return seen
-
-
 def _find_manual_override_keys(mapping: Mapping[str, str | None]) -> list[str]:
     return sorted(
         key for key, value in mapping.items() if _MANUAL_OVERRIDE_RE.match(key) and value and str(value).strip()
     )
 
 
-def _toposort_manifests(
-    enabled_ids: list[str],
-    manifests: Mapping[str, ExtensionPackageManifest],
-) -> list[ExtensionPackageManifest]:
-    """Topologically order active manifests by `requires`, preserving declared order on ties."""
-    order = {pkg_id: idx for idx, pkg_id in enumerate(enabled_ids)}
-    enabled_set = set(enabled_ids)
-
-    indegree: dict[str, int] = {pkg_id: 0 for pkg_id in enabled_ids}
-    dependents: dict[str, list[str]] = {pkg_id: [] for pkg_id in enabled_ids}
-    for pkg_id in enabled_ids:
-        for dep in manifests[pkg_id].requires:
-            if dep in enabled_set:
-                indegree[pkg_id] += 1
-                dependents[dep].append(pkg_id)
-
-    heap: list[tuple[int, str]] = [(order[pkg_id], pkg_id) for pkg_id, deg in indegree.items() if deg == 0]
-    heapq.heapify(heap)
-
-    ordered: list[ExtensionPackageManifest] = []
-    while heap:
-        _, current = heapq.heappop(heap)
-        ordered.append(manifests[current])
-        for child_id in dependents[current]:
-            indegree[child_id] -= 1
-            if indegree[child_id] == 0:
-                heapq.heappush(heap, (order[child_id], child_id))
-
-    if len(ordered) != len(enabled_ids):
-        remaining = [pkg_id for pkg_id in enabled_ids if indegree[pkg_id] > 0]
-        raise BootstrapError(f"Cyclic package dependency detected among: {', '.join(remaining)}")
-
-    return ordered
+def _needs_lifecycle_bridge(active_manifests: Sequence[ExtensionPackageManifest]) -> bool:
+    return any(
+        m.has_migrations
+        or "operation_validator" in m.extensions
+        or "memory_defense" in m.extensions
+        for m in active_manifests
+    )
 
 
 def resolve_bootstrap_env(
@@ -129,7 +94,10 @@ def resolve_bootstrap_env(
     if missing_deps:
         raise BootstrapError(f"Unsatisfied extension dependencies: {'; '.join(missing_deps)}")
 
-    active_manifests = _toposort_manifests(enabled_ids, manifests)
+    try:
+        active_manifests = toposort_manifests(enabled_ids, manifests)
+    except ManifestError as exc:
+        raise BootstrapError(str(exc)) from exc
 
     for kind in sorted(EXCLUSIVE_KINDS):
         owners = [m.id for m in active_manifests if kind in m.extensions]
@@ -146,8 +114,11 @@ def resolve_bootstrap_env(
     if missing_envs:
         raise BootstrapError(f"Missing required environment variable(s): {'; '.join(missing_envs)}")
 
+    inject_bridge = _needs_lifecycle_bridge(active_manifests)
     for kind, (prefix, composite_path) in EXTENSION_KIND_SPECS.items():
         targets = [m.extensions[kind] for m in active_manifests if kind in m.extensions]
+        if kind == "http" and inject_bridge and BRIDGE_HTTP_CLASS not in targets:
+            targets.insert(0, BRIDGE_HTTP_CLASS)
         if not targets:
             continue
         ext_var = f"HINDSIGHT_API_{prefix}_EXTENSION"

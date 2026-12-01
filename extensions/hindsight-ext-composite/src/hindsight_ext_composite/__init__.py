@@ -9,6 +9,7 @@ from hindsight_ext_composite.composites import (
     CompositeModelCallExtension,
     CompositeOperationValidator,
 )
+from hindsight_ext_composite.lifecycle import BRIDGE_HTTP_CLASS, OmhLifecycleBridgeHttpExtension
 from hindsight_ext_composite.manifest import (
     ENTRY_POINT_GROUP,
     EXCLUSIVE_KINDS,
@@ -26,6 +27,7 @@ from hindsight_ext_composite.migrations import (
 )
 
 __all__ = [
+    "BRIDGE_HTTP_CLASS",
     "BootstrapError",
     "CompositeHttpExtension",
     "CompositeLLMRequestExtension",
@@ -39,6 +41,7 @@ __all__ = [
     "ExtensionPackageManifest",
     "ManifestError",
     "OMH_ADVISORY_LOCK_CLASSID",
+    "OmhLifecycleBridgeHttpExtension",
     "compute_advisory_lock_objid",
     "discover_manifests",
     "main",

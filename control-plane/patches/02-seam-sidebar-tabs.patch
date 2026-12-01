@@ -1,5 +1,5 @@
 diff --git a/src/components/sidebar.tsx b/src/components/sidebar.tsx
-index bc4bf6e..3b6dd9a 100644
+index bc4bf6e..8708538 100644
 --- a/src/components/sidebar.tsx
 +++ b/src/components/sidebar.tsx
 @@ -23,6 +23,12 @@ import {
@@ -11,7 +11,7 @@ index bc4bf6e..3b6dd9a 100644
 +  filterEnabledBankTabs,
 +  resolveExtensionLabel,
 +} from "@/extensions/registry";
-+import { useEnabledExtensions } from "@/extensions/runtime";
++import { useEnabledExtensions, useExtensionLocale } from "@/extensions/runtime";
  
  type NavItem =
    | "home"
@@ -25,25 +25,24 @@ index bc4bf6e..3b6dd9a 100644
  
  export interface SidebarItem<T extends string> {
    id: T;
-@@ -90,6 +97,7 @@ export function Sidebar<T extends string = NavItem>({
+@@ -89,7 +96,9 @@ export function Sidebar<T extends string = NavItem>({
+   const { currentBank, currentBankName } = useBank();
    const [isCollapsed, setIsCollapsed] = useState(true);
    const [drawerOpen, setDrawerOpen] = useState(false);
++  const locale = useExtensionLocale();
    const [apiVersion, setApiVersion] = useState<string | null>(null);
 +  const enabledExtensions = useEnabledExtensions();
  
    useEffect(() => {
      client
-@@ -117,6 +125,16 @@ export function Sidebar<T extends string = NavItem>({
+@@ -117,6 +126,13 @@ export function Sidebar<T extends string = NavItem>({
      { id: "documents" as NavItem, label: t("documents"), icon: FileText },
      { id: "entities" as NavItem, label: t("entities"), icon: Users },
      { id: "profile" as NavItem, label: tBank("bankConfiguration"), icon: Settings },
 +    ...filterEnabledBankTabs(BANK_EXTENSION_TABS, enabledExtensions, currentBank ?? "").map(
 +      (tab) => ({
 +        id: tab.id as NavItem,
-+        label: resolveExtensionLabel(
-+          tab.label,
-+          typeof document !== "undefined" ? document.documentElement.lang || "en" : "en"
-+        ),
++        label: resolveExtensionLabel(tab.label, locale),
 +        icon: tab.icon,
 +      })
 +    ),

@@ -6,7 +6,7 @@ An independent extension project for Hindsight that adds capabilities on top of 
 
 ## Current Status
 
-The repository is currently scaffolded with its baseline structure and documentation; no extension packages or overlay glue code have been implemented yet. The project is under active design and may undergo breaking structural changes without backward compatibility guarantees.
+The shared extension infrastructure is implemented—including [`hindsight-ext-composite`](extensions/hindsight-ext-composite/README.md) (`omh-bootstrap`, 6 composite wrappers, post-`pg0` lifecycle bridge, and isolated PG migrations), Control Plane build-time seams + `/api/ext` proxy overlay, unified Docker packaging, upstream sync checks, and CI hygiene gates. No concrete domain extension packages have been added under `extensions/` yet, and the project remains under active evolution without backward-compatibility guarantees.
 
 ## Upstream Baseline
 

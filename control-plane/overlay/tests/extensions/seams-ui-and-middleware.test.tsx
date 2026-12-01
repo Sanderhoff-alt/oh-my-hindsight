@@ -6,8 +6,11 @@ import { NextRequest, NextResponse } from "next/server";
 
 const setCurrentBankMock = vi.fn();
 
+let mockLocale = "en";
+
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
+  useLocale: () => mockLocale,
 }));
 vi.mock("next-intl/middleware", () => ({
   default: () => () => NextResponse.next(),
@@ -38,6 +41,7 @@ import {
   resolveExtensionLabel,
 } from "@/extensions/registry";
 import { ExtensionHeaderLinks } from "@/extensions/header-links";
+import { EXTENSION_MIDDLEWARES } from "@/extensions/middleware-registry";
 import { registerExtensionMiddleware } from "@/extensions/middleware-hook";
 import { Sidebar } from "@/components/sidebar";
 import GlobalExtensionPageRoute from "@/app/[locale]/ext/[...slug]/page";
@@ -45,8 +49,10 @@ import { middleware } from "@/middleware";
 
 describe("Seams 3, 4 & 5: extension registry, slots, and middleware hook", () => {
   beforeEach(() => {
+    mockLocale = "en";
     BANK_EXTENSION_TABS.length = 0;
     GLOBAL_EXTENSION_PAGES.length = 0;
+    EXTENSION_MIDDLEWARES.length = 0;
     registerExtensionMiddleware(undefined);
     setCurrentBankMock.mockReset();
   });
@@ -55,6 +61,7 @@ describe("Seams 3, 4 & 5: extension registry, slots, and middleware hook", () =>
     cleanup();
     BANK_EXTENSION_TABS.length = 0;
     GLOBAL_EXTENSION_PAGES.length = 0;
+    EXTENSION_MIDDLEWARES.length = 0;
     registerExtensionMiddleware(undefined);
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
@@ -252,6 +259,74 @@ describe("Seams 3, 4 & 5: extension registry, slots, and middleware hook", () =>
     await waitFor(() => {
       expect(setCurrentBankMock).toHaveBeenCalledWith(null);
       expect(screen.getByTestId("global-ext-page").textContent).toBe("Rendered:org-billing");
+    });
+  });
+
+  it("runs EXTENSION_MIDDLEWARES entries gated by OMH_ENABLED_EXTENSIONS", async () => {
+    EXTENSION_MIDDLEWARES.push({
+      extensionId: "oidc-auth",
+      handler: async (req) => {
+        if (!req.headers.get("authorization")) {
+          return NextResponse.json({ error: "auth required" }, { status: 401 });
+        }
+        return null;
+      },
+    });
+
+    // Disabled by default -> middleware registry entry is skipped.
+    vi.stubEnv("OMH_ENABLED_EXTENSIONS", "");
+    const passRes = await middleware(new NextRequest("http://localhost:9999/api/banks"));
+    expect(passRes.status).toBe(200);
+
+    // Enabled -> middleware registry entry enforces auth.
+    vi.stubEnv("OMH_ENABLED_EXTENSIONS", "oidc-auth");
+    const blockedRes = await middleware(new NextRequest("http://localhost:9999/api/banks"));
+    expect(blockedRes.status).toBe(401);
+  });
+
+  it("shows loading state before /api/ext resolves and resolves localized header labels via useLocale", async () => {
+    mockLocale = "zh-CN";
+    GLOBAL_EXTENSION_PAGES.push({
+      slug: "org-billing",
+      extensionId: "billing",
+      label: { en: "Org Billing", "zh-CN": "组织账单" },
+      icon: CreditCard,
+      component: ({ slug }: { slug: string[] }) => <div>{slug.join("/")}</div>,
+    });
+
+    const resolvers: Array<(res: Response) => void> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolvers.push(resolve);
+          })
+      )
+    );
+
+    render(
+      <>
+        <ExtensionHeaderLinks variant="desktop" />
+        <GlobalExtensionPageRoute />
+      </>
+    );
+
+    expect(screen.getByText("Loading extension page...")).toBeTruthy();
+    expect(screen.queryByText("Extension page not found or not enabled in this deployment.")).toBeNull();
+
+    for (const resolve of resolvers) {
+      resolve(
+        new Response(JSON.stringify({ enabledExtensions: ["billing"] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    }
+
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: "组织账单" })).toBeTruthy();
+      expect(screen.getByText("org-billing")).toBeTruthy();
     });
   });
 });

@@ -8,7 +8,7 @@ import {
   GLOBAL_EXTENSION_PAGES,
   findGlobalExtensionPage,
 } from "@/extensions/registry";
-import { useEnabledExtensions } from "@/extensions/runtime";
+import { useEnabledExtensionsState } from "@/extensions/runtime";
 
 /**
  * Seam 5: Generic route rendering compiled GLOBAL_EXTENSION_PAGES gated by OMH_ENABLED_EXTENSIONS.
@@ -24,7 +24,7 @@ export default function GlobalExtensionPageRoute() {
   }, [setCurrentBank]);
   const rawSlug = params?.slug;
   const slugSegments = Array.isArray(rawSlug) ? rawSlug : rawSlug ? [rawSlug] : [];
-  const enabledExtensions = useEnabledExtensions();
+  const { enabledExtensions, isLoading } = useEnabledExtensionsState();
   const matched = findGlobalExtensionPage(slugSegments, GLOBAL_EXTENSION_PAGES, enabledExtensions);
 
   return (
@@ -41,6 +41,10 @@ export default function GlobalExtensionPageRoute() {
                 const PageComponent = matched.component;
                 return <PageComponent slug={slugSegments} />;
               })()
+            ) : isLoading ? (
+              <div className="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
+                Loading extension page...
+              </div>
             ) : (
               <div className="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
                 Extension page not found or not enabled in this deployment.

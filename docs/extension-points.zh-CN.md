@@ -21,7 +21,8 @@ HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
 - **配置自动收集**：所有匹配 `HINDSIGHT_API_<TYPE>_*`（排除 `*_EXTENSION`）的环境变量会被剥离前缀并转小写，作为 `config: dict[str, str]` 传入 `__init__(self, config)`。
 - **生命周期与迁移**：
   - `async def on_startup(self) -> None` / `async def on_shutdown(self) -> None`。
-  - 基类虽提供 `@classmethod def alembic_version_locations(cls) -> list[str]`，但 `oh-my-hindsight` 可插拔扩展**严禁**将分支写入内核共享 `alembic_version`（日后下线扩展会触发 `migrations.py` 的 `ResolutionError` 并导致内核与其余扩展迁移全部被静默跳过）。扩展建表应在 `on_startup()` 中使用独立 `version_table` 自管迁移（见[多扩展包自由组合与打包规范](extension-composition.zh-CN.md)）。
+  - 上游 `v1.3.0` 仅会在 HTTP API lifespan 中（`pg0` 启动后）直接调用 `TenantExtension` 与 `HttpExtension` 的 `on_startup()`/`on_shutdown()`，在 `MemoryEngine.initialize()`/`close()` 中（`pg0` 启动**前**）调用 `LLMRequestExtension` 与 `ModelCallExtension`；`OperationValidatorExtension` 与 `MemoryDefenseExtension` 在 API 进程中由 `OmhLifecycleBridgeHttpExtension` 负责桥接（独立 Worker 进程中应使用惰性初始化），而 `MCPExtension` 在上游既不会收到 `ExtensionContext` 也不会触发 `on_startup()`/`on_shutdown()`。
+  - 基类虽提供 `@classmethod def alembic_version_locations(cls) -> list[str]`，但 `oh-my-hindsight` 可插拔扩展**严禁**将分支写入内核共享 `alembic_version`（日后下线扩展会触发 `migrations.py` 的 `ResolutionError` 并导致内核与其余扩展迁移全部被静默跳过）。扩展建表应在 `ExtensionPackageManifest` 上声明 `migration_versions` / `migration_script_location` / `migration_hook`，由 `OmhLifecycleBridgeHttpExtension` 在 `pg0`/DB 就绪后使用独立 `version_table` 统一执行（见[多扩展包自由组合与打包规范](extension-composition.zh-CN.md)）。
 - **系统上下文（`ExtensionContext`）**：
   - `await self.context.run_migration(schema)`：创建并迁移指定 PostgreSQL Schema（含扩展自带的 Alembic 分支）。
   - `self.context.get_memory_engine()`：获取 `MemoryEngineInterface` 执行 retain/recall/reflect 等操作。

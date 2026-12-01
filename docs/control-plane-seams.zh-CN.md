@@ -17,7 +17,7 @@
 
 - **目标**：在不改动官方 19 个 `/api/*` Route 文件的前提下，让现有页面与扩展页面均以当前用户凭证访问后端。
 - **Next.js 16 异步陷阱**：Next.js 16 中 `headers()` 与 `cookies()` 均为 **`async`**。由于原生 `getDataplaneHeaders()` 是同步函数，补丁必须为 `lowLevelClient` 与 `hindsightClient` 注入**异步 `fetch` 包装**，并将少数直接调用 `getDataplaneHeaders()` + `fetch()` 的路由迁移为异步 `dataplaneFetch()`。
-- **约束**：严禁在模块级缓存用户凭证，仅在每次请求作用域内解析，无用户凭证时才回退 `HINDSIGHT_CP_DATAPLANE_API_KEY`。
+- **约束**：严禁在模块级缓存用户凭证，仅在每次请求作用域内解析，无用户凭证时才回退 `HINDSIGHT_CP_DATAPLANE_API_KEY`。优先由切口 4 中间件在请求头注入 `x-omh-dataplane-authorization`；若需在无中间件时于 Node 侧解析凭证，可在 `src/extensions/token-resolvers.ts` 注册受 `OMH_ENABLED_EXTENSIONS` 控制的解析器。
 
 ### 切口 2：通用 `HttpExtension` 转发代理（`control-plane/overlay/src/app/api/ext/[...path]/route.ts`）
 
@@ -44,6 +44,7 @@ export interface BankExtensionTab {
 ### 切口 4：多租户会话拦截（`src/middleware.ts`，可选）
 
 - **目标**：当登录态由 `control-plane` 自身承担（而非外层反向代理网关）时，在 `middleware.ts` 接入自定义会话校验与 `/login` 放行。
+- **Edge 安全注册入口**：将校验处理器注册在纯逻辑的 `src/extensions/middleware-registry.ts`（严禁引入 React/UI 依赖，运行时受 `OMH_ENABLED_EXTENSIONS` 门控）。入口会自动剥离客户端伪造的 `x-omh-dataplane-authorization` 请求头。
 
 ### 切口 5：跨 Bank 全局扩展页面槽位（`src/components/bank-selector.tsx` + `src/app/[locale]/ext/[...slug]/page.tsx`）
 
@@ -59,4 +60,4 @@ export interface BankExtensionTab {
 1. 拷贝 `upstream/hindsight/hindsight-control-plane` 至 `build/hindsight-control-plane`。
 2. 执行 `git apply --check control-plane/patches/*.patch && git apply control-plane/patches/*.patch`。
 3. 拷贝 `control-plane/overlay/*` 与各独立扩展前端目录至 `build/hindsight-control-plane`。
-4. 执行 `pnpm install --frozen-lockfile && pnpm build`。
+4. 执行 `scripts/apply-overlay.sh --test --build`（或 `npm ci --ignore-scripts --workspace=hindsight-clients/typescript --workspace=hindsight-control-plane && npm run build --workspace=hindsight-control-plane`）。
