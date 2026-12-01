@@ -71,6 +71,13 @@ def _write_registry(repo_root: Path, body: str) -> Path:
     return reg
 
 
+def _write_ext_overlay_file(repo_root: Path, filename: str, body: str) -> Path:
+    path = repo_root / "control-plane" / "overlay" / "src" / "extensions" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
 class ManifestConsistencyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.actual_repo_root = Path(__file__).resolve().parent.parent
@@ -167,6 +174,93 @@ export const BANK_EXTENSION_TABS = [
   { id: "ext-quota", extensionId: "quota" }
 ];
 """,
+            )
+            self.assertEqual(MOD.main(["--repo-root", str(root)]), 1)
+
+    def test_non_ui_middleware_token_resolver_and_proxy_prefixes_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._symlink_composite(root)
+            _write_backend_ext(root, "hindsight-ext-auth", "oidc-auth", has_ui=False)
+            _write_registry(
+                root,
+                """
+export const BANK_EXTENSION_TABS = [];
+export const GLOBAL_EXTENSION_PAGES = [];
+export const EXTENSION_PROXY_PREFIXES: Record<string, string[]> = {
+  "oidc-auth": ["auth"]
+};
+""",
+            )
+            _write_ext_overlay_file(
+                root,
+                "middleware-registry.ts",
+                """
+export const EXTENSION_MIDDLEWARES = [
+  { extensionId: "oidc-auth", handler: async () => null }
+];
+""",
+            )
+            _write_ext_overlay_file(
+                root,
+                "token-resolvers.ts",
+                """
+export const DATAPLANE_TOKEN_RESOLVERS = [
+  { extensionId: "oidc-auth", resolver: async () => undefined }
+];
+""",
+            )
+            self.assertEqual(MOD.main(["--repo-root", str(root)]), 0)
+
+            # Unknown extensionId in middleware-registry.ts -> fails
+            _write_ext_overlay_file(
+                root,
+                "middleware-registry.ts",
+                'export const EXTENSION_MIDDLEWARES = [{ extensionId: "ghost-mw", handler: async () => null }];\n',
+            )
+            self.assertEqual(MOD.main(["--repo-root", str(root)]), 1)
+
+            # Fix middleware, break token-resolvers.ts -> fails
+            _write_ext_overlay_file(root, "middleware-registry.ts", "export const EXTENSION_MIDDLEWARES = [];\n")
+            _write_ext_overlay_file(
+                root,
+                "token-resolvers.ts",
+                'export const DATAPLANE_TOKEN_RESOLVERS = [{ extensionId: "ghost-tr", resolver: async () => undefined }];\n',
+            )
+            self.assertEqual(MOD.main(["--repo-root", str(root)]), 1)
+
+            # Fix token-resolvers, break EXTENSION_PROXY_PREFIXES -> fails (both annotated and unannotated)
+            _write_ext_overlay_file(root, "token-resolvers.ts", "export const DATAPLANE_TOKEN_RESOLVERS = [];\n")
+            _write_registry(
+                root,
+                """
+export const EXTENSION_PROXY_PREFIXES: Record<string, string[]> = {};
+EXTENSION_PROXY_PREFIXES["ghost-proxy"] = ["ghost"];
+""",
+            )
+            self.assertEqual(MOD.main(["--repo-root", str(root)]), 1)
+
+            _write_registry(
+                root,
+                """
+export const EXTENSION_PROXY_PREFIXES = {
+  "ghost-unannotated": ["ghost"],
+};
+""",
+            )
+            self.assertEqual(MOD.main(["--repo-root", str(root)]), 1)
+
+            # Semicolonless side-effect import in middleware-registry.ts must still be traversed
+            _write_registry(root, "export const EXTENSION_PROXY_PREFIXES = {};\n")
+            _write_ext_overlay_file(
+                root,
+                "auth-side-effect.ts",
+                'export const AUTH_MW = { extensionId: "ghost-side-effect" };\n',
+            )
+            _write_ext_overlay_file(
+                root,
+                "middleware-registry.ts",
+                'import "./auth-side-effect"\nimport { isExtensionEnabled } from "./runtime-config"\nexport const X = isExtensionEnabled;\n',
             )
             self.assertEqual(MOD.main(["--repo-root", str(root)]), 1)
 

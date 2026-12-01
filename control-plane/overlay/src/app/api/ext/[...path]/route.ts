@@ -100,7 +100,13 @@ async function handleExtProxy(
       responseHeaders.set("Cache-Control", "no-cache, no-transform");
     }
 
-    return new NextResponse(upstream.body, {
+    const isNullBodyStatus =
+      upstream.status === 204 ||
+      upstream.status === 205 ||
+      upstream.status === 304 ||
+      request.method === "HEAD";
+
+    return new NextResponse(isNullBodyStatus ? null : upstream.body, {
       status: upstream.status,
       headers: responseHeaders,
     });
@@ -116,6 +122,7 @@ async function handleExtProxy(
 }
 
 export const GET = handleExtProxy;
+export const HEAD = handleExtProxy;
 export const POST = handleExtProxy;
 export const PUT = handleExtProxy;
 export const PATCH = handleExtProxy;
