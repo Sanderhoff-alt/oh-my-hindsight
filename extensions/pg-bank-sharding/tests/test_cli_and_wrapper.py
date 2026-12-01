@@ -564,3 +564,52 @@ def test_cli_migrate_supports_pg0_marker(pg_server_url: str, monkeypatch: pytest
         assert schemas == ["public"]
     finally:
         clear_config_cache()
+
+
+def test_check_backup_defaults_to_public_even_when_env_schema_differs(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`check-backup` must inspect `public` by default to match upstream `backup`/`restore`."""
+    from hindsight_api.migrations import run_migrations_for_schemas
+    from hindsight_ext_composite.migrations import run_extension_migrations
+    from typer.testing import CliRunner
+
+    from pg_bank_sharding.cli import app
+    from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
+    from pg_bank_sharding.router import BankRoute, RouteStore, ShardingConfig
+
+    async def _seed() -> None:
+        await asyncio.to_thread(
+            run_migrations_for_schemas, pg_db_url, ["public", "tenant_clean"], embedding_dimension=384, store_owned_memories=False
+        )
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+        conn = await asyncpg.connect(pg_db_url)
+        store = RouteStore(ShardingConfig(mode="all_new", route_cache_ttl_seconds=0.0))
+        try:
+            route = await store.ensure_route(conn, "public", "sharded-backup-bank")
+            assert isinstance(route, BankRoute) and route.is_sharded
+        finally:
+            store.close()
+            await conn.close()
+
+    asyncio.run(_seed())
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_SCHEMA", "tenant_clean")
+    clear_config_cache()
+    runner = CliRunner()
+    try:
+        # No --schema flag -> upstream `backup` targets `public`, so `check-backup` MUST block!
+        res_default = runner.invoke(app, ["check-backup", "backup", "out.zip"])
+        assert res_default.exit_code == 1
+        assert "public" in res_default.output
+
+        # Explicit `-stenant_clean` targets clean schema -> allowed!
+        res_clean = runner.invoke(app, ["check-backup", "backup", "out.zip", "-stenant_clean"])
+        assert res_clean.exit_code == 0
+    finally:
+        clear_config_cache()

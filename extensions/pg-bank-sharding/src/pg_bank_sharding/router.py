@@ -31,8 +31,11 @@ ENV_DATABASE_URL = "EXT_PG_BANK_SHARDING_DATABASE_URL"
 DEFAULT_MODE: Literal["none", "all_new", "allowlist"] = "all_new"
 DEFAULT_ROUTE_CACHE_TTL_SECONDS = 30.0
 DEFAULT_ROUTE_CACHE_MAX_ENTRIES = 4096
+_DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS = 5.0
 _VALID_MODES = frozenset({"none", "all_new", "allowlist"})
 _MAX_PREFIX_ATTEMPTS = 32
+_MISSING_ROUTE = object()
+_SYNC_UNAVAILABLE = object()
 
 
 def quote_ident(identifier: str) -> str:
@@ -131,38 +134,52 @@ class RouteCache:
         self._ttl = float(ttl_seconds)
         self._max_entries = max(0, int(max_entries))
         self._now = now_fn
-        self._entries: OrderedDict[tuple[str, str], tuple[float, BankRoute]] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str], tuple[float, BankRoute | object]] = OrderedDict()
         self._lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
         return self._ttl > 0 and self._max_entries > 0
 
-    def get(self, tenant_schema: str, bank_id: str) -> BankRoute | None:
+    def get_entry(self, tenant_schema: str, bank_id: str) -> tuple[bool, BankRoute | None]:
+        """Return ``(cache_hit, route_or_none)`` supporting both positive and negative cache hits."""
         if not self.enabled:
-            return None
+            return False, None
         key = (tenant_schema, bank_id)
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
-                return None
-            expires_at, route = entry
+                return False, None
+            expires_at, value = entry
             if expires_at <= self._now():
                 self._entries.pop(key, None)
-                return None
+                return False, None
             self._entries.move_to_end(key)
-            return route
+            if value is _MISSING_ROUTE:
+                return True, None
+            return True, value  # type: ignore[return-value]
 
-    def put(self, route: BankRoute) -> None:
-        if not self.enabled:
+    def get(self, tenant_schema: str, bank_id: str) -> BankRoute | None:
+        _, route = self.get_entry(tenant_schema, bank_id)
+        return route
+
+    def _put_raw(self, key: tuple[str, str], value: BankRoute | object, ttl: float) -> None:
+        if not self.enabled or ttl <= 0:
             return
-        key = (route.tenant_schema, route.bank_id)
-        expires_at = self._now() + self._ttl
+        expires_at = self._now() + ttl
         with self._lock:
-            self._entries[key] = (expires_at, route)
+            self._entries[key] = (expires_at, value)
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
+
+    def put(self, route: BankRoute) -> None:
+        self._put_raw((route.tenant_schema, route.bank_id), route, self._ttl)
+
+    def put_missing(self, tenant_schema: str, bank_id: str) -> None:
+        """Negative-cache absent routes for a short window to avoid miss storms."""
+        neg_ttl = min(self._ttl, _DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS)
+        self._put_raw((tenant_schema, bank_id), _MISSING_ROUTE, neg_ttl)
 
     def invalidate(self, tenant_schema: str, bank_id: str) -> None:
         with self._lock:
@@ -190,12 +207,26 @@ class RouteStore:
         self._sync_db_url_provider = sync_db_url_provider
         self._sync_executor: ThreadPoolExecutor | None = None
         self._executor_lock = threading.Lock()
+        self._sync_conn: Any = None
+        self._sync_conn_url: str | None = None
+        self._sync_conn_lock = threading.Lock()
+
+    def _close_sync_conn(self) -> None:
+        with self._sync_conn_lock:
+            if self._sync_conn is not None:
+                try:
+                    self._sync_conn.close()
+                except Exception:
+                    pass
+                self._sync_conn = None
+                self._sync_conn_url = None
 
     def close(self) -> None:
         with self._executor_lock:
             if self._sync_executor is not None:
                 self._sync_executor.shutdown(wait=True)
                 self._sync_executor = None
+        self._close_sync_conn()
         self.cache.clear()
 
     def _get_sync_executor(self) -> ThreadPoolExecutor:
@@ -245,8 +276,8 @@ class RouteStore:
         use_cache: bool = True,
     ) -> BankRoute | None:
         if use_cache:
-            cached = self.cache.get(tenant_schema, bank_id)
-            if cached is not None:
+            hit, cached = self.cache.get_entry(tenant_schema, bank_id)
+            if hit:
                 return cached
         row = await self._run_ignoring_missing_table(
             conn,
@@ -259,7 +290,10 @@ class RouteStore:
             None,
         )
         if row is None:
-            self.cache.invalidate(tenant_schema, bank_id)
+            if use_cache and not conn.is_in_transaction():
+                self.cache.put_missing(tenant_schema, bank_id)
+            else:
+                self.cache.invalidate(tenant_schema, bank_id)
             return None
         route = self._row_to_route(tenant_schema, bank_id, row)
         self._cache_if_committed(conn, route)
@@ -453,52 +487,109 @@ class RouteStore:
         finally:
             self.cache.invalidate(tenant_schema, bank_id)
 
-    def _sync_query_route(self, db_url: str, tenant_schema: str, bank_id: str) -> BankRoute | None:
-        libpq_url = to_libpq_url(db_url)
-        conn = psycopg2.connect(libpq_url, connect_timeout=5)
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                    "WHERE tenant_schema = %s AND bank_id = %s",
-                    (tenant_schema, bank_id),
-                )
-                row = cur.fetchone()
-            if row is None:
-                return None
-            return BankRoute(
-                tenant_schema=tenant_schema,
-                bank_id=bank_id,
-                backend=row[0],
-                table_prefix=row[1],
-            )
-        except psycopg2.errors.UndefinedTable:
+    @staticmethod
+    def _resolve_sync_libpq_url(db_url: str) -> str | None:
+        if not db_url:
             return None
-        finally:
-            conn.close()
+        if db_url.startswith("pg0"):
+            try:
+                from hindsight_api.pg0 import parse_pg0_url
+                from pg0 import Pg0
+            except ImportError:
+                return None
+            parsed = parse_pg0_url(db_url)
+            if not parsed.is_pg0:
+                return None
+            kwargs: dict[str, Any] = {"name": parsed.instance_name or "hindsight"}
+            if parsed.port is not None:
+                kwargs["port"] = parsed.port
+            if parsed.username is not None:
+                kwargs["username"] = parsed.username
+            if parsed.password is not None:
+                kwargs["password"] = parsed.password
+            if parsed.config is not None:
+                kwargs["config"] = parsed.config
+            try:
+                info = Pg0(**kwargs).info()
+            except Exception:
+                return None
+            if not info or not getattr(info, "running", False) or not getattr(info, "uri", None):
+                return None
+            return to_libpq_url(info.uri)
+        return to_libpq_url(db_url)
+
+    def _sync_query_route(self, db_url: str, tenant_schema: str, bank_id: str) -> BankRoute | None | object:
+        libpq_url = self._resolve_sync_libpq_url(db_url)
+        if not libpq_url:
+            return _SYNC_UNAVAILABLE
+        with self._sync_conn_lock:
+            for attempt in range(2):
+                if self._sync_conn is None or self._sync_conn.closed or self._sync_conn_url != libpq_url:
+                    if self._sync_conn is not None:
+                        try:
+                            self._sync_conn.close()
+                        except Exception:
+                            pass
+                        self._sync_conn = None
+                    self._sync_conn = psycopg2.connect(libpq_url, connect_timeout=5)
+                    self._sync_conn.autocommit = True
+                    self._sync_conn_url = libpq_url
+                try:
+                    with self._sync_conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
+                            "WHERE tenant_schema = %s AND bank_id = %s",
+                            (tenant_schema, bank_id),
+                        )
+                        row = cur.fetchone()
+                    if row is None:
+                        return None
+                    return BankRoute(
+                        tenant_schema=tenant_schema,
+                        bank_id=bank_id,
+                        backend=row[0],
+                        table_prefix=row[1],
+                    )
+                except psycopg2.errors.UndefinedTable:
+                    return None
+                except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                    try:
+                        self._sync_conn.close()
+                    except Exception:
+                        pass
+                    self._sync_conn = None
+                    self._sync_conn_url = None
+                    if attempt == 1:
+                        raise
+            return _SYNC_UNAVAILABLE
 
     def get_route_sync(self, tenant_schema: str, bank_id: str) -> BankRoute | None:
         """Synchronous route lookup for ``MemoriesExtension.store_owned_for``.
 
-        Reads the in-process LRU/TTL cache first and offloads cache misses to a
-        dedicated worker thread with psycopg2 so an active asyncio loop is never
-        blocked by nested event-loop execution.
+        Reads the in-process LRU/TTL cache first (including negative entries) and
+        offloads cache misses onto a worker thread with a persistent psycopg2
+        connection.
         """
-        cached = self.cache.get(tenant_schema, bank_id)
-        if cached is not None:
+        hit, cached = self.cache.get_entry(tenant_schema, bank_id)
+        if hit:
             return cached
 
         db_url = self.config.database_url or (
             self._sync_db_url_provider() if self._sync_db_url_provider is not None else None
         )
-        if not db_url or db_url.startswith("pg0"):
+        if not db_url:
             return None
 
         executor = self._get_sync_executor()
-        route = executor.submit(self._sync_query_route, db_url, tenant_schema, bank_id).result(timeout=10.0)
-        if route is not None:
+        result = executor.submit(self._sync_query_route, db_url, tenant_schema, bank_id).result(timeout=10.0)
+        if result is _SYNC_UNAVAILABLE:
+            return None
+        if result is not None:
+            route = result  # type: ignore[assignment]
             self.cache.put(route)
-        return route
+            return route
+        self.cache.put_missing(tenant_schema, bank_id)
+        return None
 
     def is_sharded_sync(self, tenant_schema: str, bank_id: str) -> bool:
         route = self.get_route_sync(tenant_schema, bank_id)

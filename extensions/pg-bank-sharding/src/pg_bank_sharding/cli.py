@@ -883,6 +883,8 @@ def _extract_schema_flag(args: list[str], default_schema: str) -> str:
             return args[idx + 1]
         if arg.startswith("--schema="):
             return arg.split("=", 1)[1]
+        if arg.startswith("-s") and len(arg) > 2:
+            return arg[2:]
         idx += 1
     return default_schema
 
@@ -897,8 +899,8 @@ def check_backup(
 ) -> None:
     """Block `backup` / `restore` on sharded schemas with actionable guidance."""
     config = HindsightConfig.from_env()
-    default_schema = config.database_schema or DEFAULT_DATABASE_SCHEMA
-    target_schema = _extract_schema_flag(ctx.args, default_schema)
+    # Upstream `backup` / `restore` commands default `--schema` to `"public"`, not `config.database_schema`.
+    target_schema = _extract_schema_flag(ctx.args, DEFAULT_DATABASE_SCHEMA)
 
     if config.database_url and not is_oracle_url(config.database_url):
         has_shards = asyncio.run(_has_sharded_routes_for_schema(config.database_url, target_schema))

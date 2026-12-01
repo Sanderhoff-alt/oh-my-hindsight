@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from pg_bank_sharding._pg_sharded import links as sharded_links
 from pg_bank_sharding._pg_sharded import writes as sharded_writes
 from pg_bank_sharding._pg_sharded.entity_resolver import EntityResolver
 from pg_bank_sharding._pg_sharded.ops import ShardedBackendProxy, ShardedPostgreSQLOps
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -616,7 +619,14 @@ class ShardedRetainSession(RetainSession):
                         threshold=sem_thresh,
                         fq_table=fq_table,
                     )
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Failed to precompute sharded semantic ANN links for bank=%s document=%s: %s",
+                    self._bank_id,
+                    doc_id,
+                    exc,
+                    exc_info=True,
+                )
                 ann_by_doc[doc_id] = []
 
         unit_ids_out: dict[str, list[str]] = {}

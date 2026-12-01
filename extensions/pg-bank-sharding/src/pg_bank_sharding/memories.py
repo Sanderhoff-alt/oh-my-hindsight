@@ -8,7 +8,9 @@ import hashlib
 import json
 import logging
 import os
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -16,7 +18,7 @@ from typing import Any
 
 import asyncpg
 from hindsight_api._vector_index import configured_vector_extension
-from hindsight_api.config import DEFAULT_DATABASE_SCHEMA, get_config
+from hindsight_api.config import DEFAULT_DATABASE_SCHEMA, DEFAULT_EMBEDDING_DIMENSION, get_config
 from hindsight_api.engine.chunk_ids import build_chunk_id
 from hindsight_api.engine.db import create_data_access_ops
 from hindsight_api.engine.db.ops_postgresql import pg_search_vector_expr
@@ -79,6 +81,7 @@ from pg_bank_sharding.ddl import (
     drop_bank_tables,
     get_column_vector_dimension,
     provision_bank_tables,
+    shard_tables_and_vector_index_ready,
 )
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.retain_session import (
@@ -123,6 +126,20 @@ def _decode_write_cursor(token: str) -> tuple[datetime, str] | None:
         return None
 
 
+_CONFIG_DIM_FIELDS_BY_PROVIDER: dict[str, str] = {
+    "onnx": "embeddings_onnx_dimensions",
+    "openai": "embeddings_openai_dimensions",
+    "openrouter": "embeddings_openai_dimensions",
+    "requesty": "embeddings_openai_dimensions",
+    "zeroentropy": "embeddings_zeroentropy_dimensions",
+    "nvidia": "embeddings_nvidia_dimensions",
+    "cohere": "embeddings_cohere_output_dimensions",
+    "litellm": "embeddings_litellm_dimensions",
+    "litellm-sdk": "embeddings_litellm_sdk_output_dimensions",
+    "google": "embeddings_gemini_output_dimensionality",
+}
+
+
 def _unwrap_asyncpg_conn(conn: Any) -> Any:
     return getattr(conn, "_conn", conn)
 
@@ -147,6 +164,8 @@ class ShardedPostgresMemories(MemoriesExtension):
         self._route_pool: asyncpg.Pool | None = None
         self._init_lock: asyncio.Lock | None = None
         self._route_schema_ready = False
+        self._ensured_banks: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._ensured_banks_max = 4096
 
     def _get_lock(self) -> asyncio.Lock:
         if self._init_lock is None:
@@ -367,7 +386,49 @@ class ShardedPostgresMemories(MemoriesExtension):
         # Must remain connection-free here because MemoryEngine runs init_memories() in parallel with start_pg0().
         return None
 
+    def _configured_embedding_dimension(self) -> int | None:
+        engine = self._resolve_engine()
+        embeddings = getattr(engine, "embeddings", None) if engine is not None else None
+        dim = getattr(embeddings, "dimension", None) if embeddings is not None else None
+        if isinstance(dim, int) and dim > 0:
+            return int(dim)
+
+        cfg = get_config()
+        passage_cfg = getattr(cfg, "passage_embeddings", None) or cfg
+        provider = str(getattr(passage_cfg, "embeddings_provider", "") or "").strip().lower()
+        attr = _CONFIG_DIM_FIELDS_BY_PROVIDER.get(provider)
+        if attr:
+            explicit = getattr(passage_cfg, attr, None)
+            if isinstance(explicit, int) and explicit > 0:
+                return int(explicit)
+        return None
+
+    def _is_bank_ensured(self, tenant_schema: str, bank_id: str) -> bool:
+        ttl = float(self._sharding_config.route_cache_ttl_seconds)
+        if ttl <= 0:
+            return False
+        key = (tenant_schema, bank_id)
+        ts = self._ensured_banks.get(key)
+        if ts is None:
+            return False
+        if (time.monotonic() - ts) >= ttl:
+            self._ensured_banks.pop(key, None)
+            return False
+        self._ensured_banks.move_to_end(key)
+        return True
+
+    def _mark_bank_ensured(self, tenant_schema: str, bank_id: str) -> None:
+        ttl = float(self._sharding_config.route_cache_ttl_seconds)
+        if ttl <= 0:
+            return
+        key = (tenant_schema, bank_id)
+        self._ensured_banks[key] = time.monotonic()
+        self._ensured_banks.move_to_end(key)
+        while len(self._ensured_banks) > self._ensured_banks_max:
+            self._ensured_banks.popitem(last=False)
+
     async def shutdown(self) -> None:
+        self._ensured_banks.clear()
         self._route_store.close()
         if self._route_pool is not None:
             await self._route_pool.close()
@@ -382,6 +443,8 @@ class ShardedPostgresMemories(MemoriesExtension):
 
     async def ensure_bank_storage(self, bank_id: str) -> None:
         tenant_schema = self._schema()
+        if self._is_bank_ensured(tenant_schema, bank_id):
+            return
         backend = await self._ensure_core_backend()
         await self._ensure_route_table_ready()
 
@@ -411,19 +474,35 @@ class ShardedPostgresMemories(MemoriesExtension):
                     route = existing or await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
 
             if not route.is_sharded:
+                self._mark_bank_ensured(tenant_schema, bank_id)
+                return
+
+            dim = (
+                self._configured_embedding_dimension()
+                or await get_column_vector_dimension(raw_core, tenant_schema, "memory_units")
+                or DEFAULT_EMBEDDING_DIMENSION
+            )
+            if route.table_prefix and await shard_tables_and_vector_index_ready(
+                raw_core,
+                tenant_schema,
+                route.table_prefix,
+                expected_dimension=int(dim),
+            ):
+                self._mark_bank_ensured(tenant_schema, bank_id)
                 return
 
             async with raw_core.transaction():
-                dim = await get_column_vector_dimension(raw_core, tenant_schema, "memory_units") or 384
                 await provision_bank_tables(
                     raw_core,
                     route,
                     embedding_dimension=int(dim),
                     vector_extension=configured_vector_extension(),
                 )
+            self._mark_bank_ensured(tenant_schema, bank_id)
 
     async def drop_bank_storage(self, bank_id: str) -> None:
         tenant_schema = self._schema()
+        self._ensured_banks.pop((tenant_schema, bank_id), None)
         backend = await self._ensure_core_backend()
         async with acquire_with_retry(backend) as core_conn:
             raw_core = _unwrap_asyncpg_conn(core_conn)
@@ -496,7 +575,13 @@ class ShardedPostgresMemories(MemoriesExtension):
                             threshold=sem_thresh,
                             fq_table=fq_table,
                         )
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to precompute sharded semantic ANN links for bank=%s: %s",
+                        bank_id,
+                        exc,
+                        exc_info=True,
+                    )
                     ann_links = []
 
             entity_lookup = str(getattr(get_config(), "retain_entity_lookup", "full") or "full")
@@ -517,7 +602,9 @@ class ShardedPostgresMemories(MemoriesExtension):
                     keep_set = set(replace_keep_chunk_ids)
                     to_drop = [r["chunk_id"] for r in rows if r["chunk_id"] not in keep_set]
                     if to_drop:
-                        await _delete_units_for_chunks(conn, ops, fq_table, bank_id, to_drop)
+                        await _delete_units_for_chunks(
+                            conn, ops, fq_table, bank_id, to_drop, delete_chunks=False
+                        )
                 elif replace_document_id:
                     await delete_document_with_cleanup(conn, ops, fq_table, bank_id, replace_document_id)
 
@@ -1314,7 +1401,8 @@ class ShardedPostgresMemories(MemoriesExtension):
     ) -> None:
         del file_bytes  # Stored via FileStorage separately when configured
         async with self._with_conn(None) as conn:
-            fq_table, _ = await self._fq_and_route(bank_id, conn=conn)
+            fq_table, route = await self._fq_and_route(bank_id, conn=conn)
+            ops = self._ops_for(None, fq_table, route)
             docs_table = fq_table("documents")
             chunks_table = fq_table("chunks")
             retain_params, _, file_storage_key = parse_document_metadata(metadata)
@@ -1376,11 +1464,25 @@ class ShardedPostgresMemories(MemoriesExtension):
                     existing["created_at"] if existing else None,
                 )
 
-                await conn.execute(
-                    f"DELETE FROM {chunks_table} WHERE bank_id = $1 AND document_id = $2",
+                # Upsert chunks rather than deleting all prior chunks upfront: chunks.chunk_id
+                # carries memory_units_chunk_fkey (ON DELETE CASCADE), so deleting live chunks
+                # before upsert would wipe existing facts on delta/append/sub-batch writes.
+                trailing_rows = await conn.fetch(
+                    f"SELECT chunk_id FROM {chunks_table} "
+                    "WHERE bank_id = $1 AND document_id = $2 AND chunk_index >= $3",
                     bank_id,
                     document_id,
+                    len(chunk_texts),
                 )
+                if trailing_rows:
+                    await _delete_units_for_chunks(
+                        conn,
+                        ops,
+                        fq_table,
+                        bank_id,
+                        [r["chunk_id"] for r in trailing_rows],
+                        delete_chunks=True,
+                    )
                 if chunk_texts:
                     indices = list(range(len(chunk_texts)))
                     c_ids = [build_chunk_id(bank_id, document_id, idx) for idx in indices]
@@ -1400,6 +1502,10 @@ class ShardedPostgresMemories(MemoriesExtension):
                         SELECT u.chunk_id, $2, $1, u.chunk_index, u.chunk_text, u.content_hash
                         FROM unnest($3::text[], $4::int[], $5::text[], $6::text[])
                             AS u(chunk_id, chunk_index, chunk_text, content_hash)
+                        ON CONFLICT (chunk_id) DO UPDATE
+                        SET chunk_index = EXCLUDED.chunk_index,
+                            chunk_text = EXCLUDED.chunk_text,
+                            content_hash = EXCLUDED.content_hash
                         """,
                         bank_id,
                         document_id,
@@ -1643,24 +1749,39 @@ class ShardedPostgresMemories(MemoriesExtension):
         if not bank_ids:
             return {}
         tenant_schema = self._schema()
+        batch_size = 50
         async with self._with_conn(None) as conn:
             async with self._acquire_route_conn(conn) as rconn:
                 routes = await self._route_store.get_routes_many(rconn, tenant_schema, bank_ids)
-            out: dict[str, datetime] = {}
-            for bid in bank_ids:
+            sharded_targets: list[tuple[str, str, str]] = []
+            for bid in dict.fromkeys(bank_ids):
                 route = routes.get(bid)
                 if not (route and route.is_sharded):
                     continue
                 fq_table = make_table_resolver(tenant_schema, route.table_prefix)
-                mu_at = await conn.fetchval(
-                    f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE bank_id = $1", bid
+                sharded_targets.append((bid, fq_table("memory_units"), fq_table("documents")))
+
+            out: dict[str, datetime] = {}
+            for start in range(0, len(sharded_targets), batch_size):
+                batch = sharded_targets[start : start + batch_size]
+                selects: list[str] = []
+                params: list[Any] = []
+                for bid, mu_table, docs_table in batch:
+                    param_idx = len(params) + 1
+                    params.append(bid)
+                    selects.append(
+                        f"SELECT ${param_idx}::text AS bank_id, "
+                        f"GREATEST("
+                        f"(SELECT MAX(updated_at) FROM {mu_table} WHERE bank_id = ${param_idx}), "
+                        f"(SELECT MAX(updated_at) FROM {docs_table} WHERE bank_id = ${param_idx})"
+                        f") AS ts"
+                    )
+                rows = await conn.fetch(
+                    f"SELECT bank_id, ts FROM ({' UNION ALL '.join(selects)}) sub WHERE ts IS NOT NULL",
+                    *params,
                 )
-                doc_at = await conn.fetchval(
-                    f"SELECT MAX(updated_at) FROM {fq_table('documents')} WHERE bank_id = $1", bid
-                )
-                candidates = [t for t in (mu_at, doc_at) if t is not None]
-                if candidates:
-                    out[bid] = max(candidates)
+                for row in rows:
+                    out[str(row["bank_id"])] = row["ts"]
             return out
 
     async def last_document_at_many(self, *, bank_ids: list[str]) -> dict[str, datetime]:
@@ -1694,13 +1815,19 @@ class ShardedPostgresMemories(MemoriesExtension):
                 return BankWritePage()
             sharded_ids = {r.bank_id for r in sharded_routes}
             base_fq = make_table_resolver(tenant_schema, None)
-            all_bank_rows = await conn.fetch(f"SELECT bank_id FROM {base_fq('banks')}")
+            all_bank_rows = await conn.fetch(f"SELECT bank_id, created_at FROM {base_fq('banks')}")
             # Per bank_utils.list_banks_page contract, return empty on mixed tenants so caller falls back to _ranked().
-            if any(row["bank_id"] not in sharded_ids for row in all_bank_rows):
+            if not all_bank_rows or any(row["bank_id"] not in sharded_ids for row in all_bank_rows):
                 return BankWritePage()
             times = await self.last_write_at_many(bank_ids=list(sharded_ids))
+            entries: list[BankWriteTime] = []
+            for row in all_bank_rows:
+                bid = str(row["bank_id"])
+                ts = times.get(bid) or row["created_at"]
+                if ts is not None:
+                    entries.append(BankWriteTime(bank_id=bid, last_write_at=ts))
             ordered = sorted(
-                (BankWriteTime(bank_id=bid, last_write_at=ts) for bid, ts in times.items()),
+                entries,
                 key=lambda item: (item.last_write_at, item.bank_id),
                 reverse=True,
             )

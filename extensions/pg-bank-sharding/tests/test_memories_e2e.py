@@ -14,12 +14,14 @@ import asyncpg
 import httpx
 import pytest
 from hindsight_api.api.http import create_app
+from hindsight_api.engine.chunk_ids import build_chunk_id
 from hindsight_api.engine.cross_encoder import CrossEncoderModel
 from hindsight_api.engine.embeddings import Embeddings
 from hindsight_api.engine.memories import PageEntry, get_memories, set_memories
 from hindsight_api.engine.memories.base import DeletePredicate, MemoryPatch
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
+from hindsight_api.engine.retain.types import ProcessedFact
 from hindsight_api.engine.search.retrieval import set_default_graph_retriever
 from hindsight_api.engine.task_backend import SyncTaskBackend
 from hindsight_api.engine.transfer import stream_export_bank
@@ -685,6 +687,238 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
                         _current_schema.reset(t_read)
                 finally:
                     await peer_store.shutdown()
+        finally:
+            await _cleanup_engine(mem)
+
+    asyncio.run(_run())
+
+
+def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cover chunk-preserve upsert, replace_keep_chunk_ids, engine dim precedence, ensure cache, list_banks_by_write, and ANN log."""
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "30")
+
+    async def _run() -> None:
+        # Shared public.memory_units starts at 384, while running engine uses 768!
+        await asyncio.to_thread(
+            run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384, store_owned_memories=False
+        )
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+
+        rc = RequestContext(internal=True)
+        mem = await _make_engine(pg_db_url, dim=768, mode="all_new", ttl=30.0)
+        try:
+            store = get_memories()
+            assert isinstance(store, ShardedPostgresMemories)
+            store.set_context(mem._ext_ctx)
+
+            bank_id = "reg-bank-written"
+            unwritten_bank = "reg-bank-unwritten"
+            await mem.ensure_bank_profile(bank_id, request_context=rc)
+            await mem.ensure_bank_profile(unwritten_bank, request_context=rc)
+
+            # 1) ensure_bank_storage honored engine.embeddings.dimension (768), NOT shared table 384!
+            #    Also verify config fallback when _context is None (e.g. worker without HttpExtension).
+            from hindsight_api.config import clear_config_cache
+
+            monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "openai")
+            monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS", "1024")
+            clear_config_cache()
+            no_ctx_store = ShardedPostgresMemories()
+            try:
+                assert no_ctx_store._configured_embedding_dimension() == 1024
+            finally:
+                await no_ctx_store.shutdown()
+                monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", raising=False)
+                monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS", raising=False)
+                clear_config_cache()
+            backend = await mem._get_backend()
+            async with backend.acquire() as conn:
+                fq, route = await store._fq_and_route(bank_id, conn=conn)
+                assert route is not None and route.is_sharded
+                shard_dim = await conn.fetchval(
+                    """
+                    SELECT a.atttypmod FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = 'embedding' AND NOT a.attisdropped
+                    """,
+                    f"{route.table_prefix}_memory_units",
+                )
+                assert shard_dim == 768
+
+            # 2) ensure_bank_storage per-bank cache short-circuits repeat calls AND cold shard check skips provision_bank_tables
+            provision_calls = 0
+            import pg_bank_sharding.memories as mem_mod
+
+            orig_prov = mem_mod.provision_bank_tables
+
+            async def _counting_prov(*args, **kwargs):
+                nonlocal provision_calls
+                provision_calls += 1
+                return await orig_prov(*args, **kwargs)
+
+            monkeypatch.setattr(mem_mod, "provision_bank_tables", _counting_prov)
+            await store.ensure_bank_storage(bank_id)
+            store._ensured_banks.clear()
+            await store.ensure_bank_storage(bank_id)
+            assert provision_calls == 0
+            monkeypatch.undo()
+
+            # 3) put_document must preserve existing memory_units on append/update and clean trailing shrunk chunks
+            doc_id = "doc-upsert"
+            c0 = build_chunk_id(bank_id, doc_id, 0)
+            c1 = build_chunk_id(bank_id, doc_id, 1)
+            await store.put_document(
+                bank_id=bank_id,
+                document_id=doc_id,
+                content_hash="h1",
+                original_text="chunk0\nchunk1",
+                chunk_texts=["chunk0 text", "chunk1 text"],
+            )
+            e0 = (await mem.embeddings.encode(["Fact in chunk zero"]))[0]
+            e1 = (await mem.embeddings.encode(["Fact in chunk one"]))[0]
+            res = await store.retain(
+                bank_id,
+                [str(uuid.uuid4()), str(uuid.uuid4())],
+                [
+                    ProcessedFact(
+                        fact_text="Fact in chunk zero",
+                        fact_type="world",
+                        embedding=e0,
+                        occurred_start=None,
+                        occurred_end=None,
+                        mentioned_at=None,
+                        context="",
+                        metadata={},
+                        chunk_id=c0,
+                    ),
+                    ProcessedFact(
+                        fact_text="Fact in chunk one",
+                        fact_type="world",
+                        embedding=e1,
+                        occurred_start=None,
+                        occurred_end=None,
+                        mentioned_at=None,
+                        context="",
+                        metadata={},
+                        chunk_id=c1,
+                    ),
+                ],
+                document_id=doc_id,
+            )
+            assert len(res["unit_ids"]) == 2
+
+            # Append a 3rd chunk via put_document -> c0/c1 memory_units MUST survive!
+            await store.put_document(
+                bank_id=bank_id,
+                document_id=doc_id,
+                content_hash="h2",
+                original_text="chunk0\nchunk1\nchunk2",
+                chunk_texts=["chunk0 text", "chunk1 text", "chunk2 text"],
+            )
+            async with backend.acquire() as conn:
+                surviving = await conn.fetchval(
+                    f"SELECT COUNT(*) FROM {fq('memory_units')} WHERE bank_id = $1 AND document_id = $2",
+                    bank_id,
+                    doc_id,
+                )
+                assert int(surviving) == 2
+
+            # 4) replace_keep_chunk_ids keeps c1's newly updated chunk row (`delete_chunks=False`)
+            await store.retain(
+                bank_id,
+                [str(uuid.uuid4())],
+                [
+                    ProcessedFact(
+                        fact_text="Updated fact in chunk one",
+                        fact_type="world",
+                        embedding=e1,
+                        occurred_start=None,
+                        occurred_end=None,
+                        mentioned_at=None,
+                        context="",
+                        metadata={},
+                        chunk_id=c1,
+                    )
+                ],
+                document_id=doc_id,
+                replace_keep_chunk_ids=[c0],
+            )
+            async with backend.acquire() as conn:
+                texts = await conn.fetch(
+                    f"SELECT text, chunk_id FROM {fq('memory_units')} WHERE bank_id = $1 AND document_id = $2 ORDER BY text",
+                    bank_id,
+                    doc_id,
+                )
+                assert [(r["text"], r["chunk_id"]) for r in texts] == [
+                    ("Fact in chunk zero", c0),
+                    ("Updated fact in chunk one", c1),
+                ]
+
+            # Shrinking chunk_texts via put_document cleanly removes trailing chunks (>= len) and their units
+            await store.put_document(
+                bank_id=bank_id,
+                document_id=doc_id,
+                content_hash="h3",
+                original_text="chunk0",
+                chunk_texts=["chunk0 text"],
+            )
+            async with backend.acquire() as conn:
+                chunk_cnt = await conn.fetchval(
+                    f"SELECT COUNT(*) FROM {fq('chunks')} WHERE bank_id = $1 AND document_id = $2",
+                    bank_id,
+                    doc_id,
+                )
+                unit_cnt = await conn.fetchval(
+                    f"SELECT COUNT(*) FROM {fq('memory_units')} WHERE bank_id = $1 AND document_id = $2",
+                    bank_id,
+                    doc_id,
+                )
+                assert int(chunk_cnt) == 1 and int(unit_cnt) == 1
+
+            # 5) list_banks_by_write includes unwritten sharded banks and last_write_at_many returns written banks
+            page = await store.list_banks_by_write(limit=10)
+            listed_ids = {entry.bank_id for entry in page.banks}
+            assert {bank_id, unwritten_bank}.issubset(listed_ids)
+            write_times = await store.last_write_at_many(bank_ids=[bank_id, unwritten_bank])
+            assert bank_id in write_times and unwritten_bank not in write_times
+
+            # 6) Semantic ANN link computation failure logs warning instead of silently swallowing
+            from pg_bank_sharding import _pg_sharded
+
+            async def _boom(*args, **kwargs):
+                raise RuntimeError("simulated ann failure")
+
+            monkeypatch.setattr(_pg_sharded.links, "compute_semantic_links_ann", _boom)
+            with caplog.at_level("WARNING"):
+                await store.retain(
+                    bank_id,
+                    [str(uuid.uuid4())],
+                    [
+                        ProcessedFact(
+                            fact_text="Log check fact",
+                            fact_type="world",
+                            embedding=e0,
+                            occurred_start=None,
+                            occurred_end=None,
+                            mentioned_at=None,
+                            context="",
+                            metadata={},
+                            chunk_id=c0,
+                        )
+                    ],
+                    document_id=doc_id,
+                )
+            assert any("Failed to precompute sharded semantic ANN links" in rec.message for rec in caplog.records)
         finally:
             await _cleanup_engine(mem)
 

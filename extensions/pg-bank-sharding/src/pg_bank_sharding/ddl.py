@@ -532,6 +532,66 @@ async def ensure_mental_models_vector_index(
     )
 
 
+async def shard_tables_and_vector_index_ready(
+    conn: asyncpg.Connection,
+    schema: str,
+    prefix: str,
+    *,
+    expected_dimension: int | None = None,
+) -> bool:
+    """Fast check returning True when all 8 shard tables and a valid vector index already exist."""
+    candidates = [f"{prefix}_{t}" for t in SHARD_TABLE_ORDER]
+    mu_name = f"{prefix}_memory_units"
+    row = await conn.fetchrow(
+        """
+        SELECT
+            (
+                SELECT COUNT(DISTINCT c.relname)
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND c.relkind IN ('r', 'p')
+                  AND c.relname = ANY($2::text[])
+            ) AS table_count,
+            EXISTS (
+                SELECT 1
+                FROM pg_index ix
+                JOIN pg_class t ON t.oid = ix.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_class ci ON ci.oid = ix.indexrelid
+                JOIN pg_am am ON am.oid = ci.relam
+                WHERE n.nspname = $1
+                  AND t.relname = $3
+                  AND am.amname = ANY($4::text[])
+                  AND ix.indisvalid
+            ) AS has_vector_idx,
+            (
+                SELECT a.atttypmod
+                FROM pg_attribute a
+                JOIN pg_class t ON t.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                WHERE n.nspname = $1
+                  AND t.relname = $3
+                  AND a.attname = 'embedding'
+                  AND NOT a.attisdropped
+                  AND a.atttypmod > 0
+                LIMIT 1
+            ) AS embedding_dim
+        """,
+        schema,
+        candidates,
+        mu_name,
+        list(_VECTOR_AM_NAMES),
+    )
+    if row is None or int(row["table_count"] or 0) != len(SHARD_TABLE_ORDER):
+        return False
+    if not bool(row["has_vector_idx"]):
+        return False
+    if expected_dimension is not None and row["embedding_dim"] != int(expected_dimension):
+        return False
+    return True
+
+
 async def provision_bank_tables(
     conn: asyncpg.Connection,
     route: BankRoute,

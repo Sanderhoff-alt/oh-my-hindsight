@@ -291,6 +291,49 @@ async def test_route_store_lifecycle_legacy_isolation_and_sync_lookup(
         store_a.cache.put(BankRoute("tenant_a", "deleted_elsewhere", "shared", None))
         assert await store_a.get_route(conn, "tenant_a", "deleted_elsewhere", use_cache=False) is None
         assert store_a.cache.get("tenant_a", "deleted_elsewhere") is None
+
+        # Negative cache avoids repeated DB queries for un-routed banks while cache.get() stays None
+        cached_store = RouteStore(
+            ShardingConfig(mode="all_new", route_cache_ttl_seconds=30.0, database_url=pg_db_url)
+        )
+        try:
+            sync_calls = 0
+            orig_sync_query = cached_store._sync_query_route
+
+            def _counting_sync_query(url: str, schema: str, bid: str):
+                nonlocal sync_calls
+                sync_calls += 1
+                return orig_sync_query(url, schema, bid)
+
+            cached_store._sync_query_route = _counting_sync_query  # type: ignore[method-assign]
+            assert cached_store.get_route_sync("tenant_a", "never_created_bank") is None
+            assert cached_store.cache.get("tenant_a", "never_created_bank") is None
+            assert cached_store.get_route_sync("tenant_a", "never_created_bank") is None
+            assert sync_calls == 1
+
+            # Persistent psycopg2 connection is reused across distinct bank misses
+            assert cached_store.get_route_sync("tenant_a", "shared_name") == route_a
+            conn_after_first = cached_store._sync_conn
+            assert conn_after_first is not None and not conn_after_first.closed
+            assert cached_store.get_route_sync("tenant_a", "legacy_bank") == legacy_route
+            assert cached_store._sync_conn is conn_after_first
+        finally:
+            cached_store.close()
+            assert cached_store._sync_conn is None
+
+        # pg0:// URLs resolve synchronously when the embedded pg0 instance is running
+        fake_pg0_info = type("_Pg0Info", (), {"running": True, "uri": pg_db_url})()
+        fake_pg0_cls = lambda **_: type("_FakePg0", (), {"info": lambda self: fake_pg0_info})()  # noqa: E731
+        monkeypatch.setattr("pg0.Pg0", fake_pg0_cls)
+        store_pg0 = RouteStore(
+            ShardingConfig(mode="all_new", route_cache_ttl_seconds=0.0),
+            sync_db_url_provider=lambda: "pg0://live-instance",
+        )
+        try:
+            assert store_pg0.is_sharded_sync("tenant_a", "shared_name") is True
+        finally:
+            store_pg0.close()
+            monkeypatch.undo()
     finally:
         store_a.close()
         store_b.close()

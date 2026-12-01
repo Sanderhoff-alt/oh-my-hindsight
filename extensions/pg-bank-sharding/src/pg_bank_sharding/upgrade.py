@@ -376,6 +376,18 @@ async def run_migrations_and_sync(context: Any | None, manifest: Any | None = No
     route_libpq = to_libpq_url(await resolve_database_url(route_raw_url))
 
     engine = getattr(context, "_memory_engine", None) if context is not None else None
+    if context is not None:
+        from hindsight_api.engine.memories import get_memories
+
+        try:
+            active_store = get_memories()
+        except Exception:
+            active_store = None
+        if active_store is not None and getattr(active_store, "_context", None) is None:
+            set_ctx = getattr(active_store, "set_context", None)
+            if callable(set_ctx):
+                set_ctx(context)
+
     core_raw_url = _resolve_core_db_url(context, engine) or route_raw_url
     core_libpq = to_libpq_url(await resolve_database_url(core_raw_url))
 
