@@ -9,7 +9,7 @@ vi.mock("next/headers", () => ({
   }),
 }));
 
-import { DELETE, GET, POST } from "@/app/api/ext/[...path]/route";
+import { DELETE, GET, HEAD, POST } from "@/app/api/ext/[...path]/route";
 import { GET as GET_ENABLED } from "@/app/api/ext/route";
 import { DATAPLANE_URL } from "@/lib/hindsight-client";
 
@@ -124,5 +124,41 @@ describe("Seam 2: /api/ext/* proxy and enabled extension discovery", () => {
       params: Promise.resolve({ path: ["billing", "item"] }),
     });
     expect(failRes.status).toBe(502);
+  });
+
+  it("handles null-body statuses (204/304) and HEAD requests without throwing", async () => {
+    vi.stubEnv("OMH_ENABLED_EXTENSIONS", "billing");
+
+    for (const status of [204, 304]) {
+      fetchSpy.mockResolvedValueOnce({
+        status,
+        headers: new Headers({ etag: '"v1"' }),
+        body: new ReadableStream(),
+      } as unknown as Response);
+
+      const res = await DELETE(
+        new NextRequest("http://localhost:9999/api/ext/billing/item", { method: "DELETE" }),
+        { params: Promise.resolve({ path: ["billing", "item"] }) }
+      );
+      expect(res.status).toBe(status);
+      expect(res.headers.get("etag")).toBe('"v1"');
+      expect(res.body).toBeNull();
+    }
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    );
+    const headRes = await HEAD(
+      new NextRequest("http://localhost:9999/api/ext/billing/status", { method: "HEAD" }),
+      { params: Promise.resolve({ path: ["billing", "status"] }) }
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.body).toBeNull();
+    const [, headInit] = fetchSpy.mock.calls.at(-1) as [string, RequestInit];
+    expect(headInit.method).toBe("HEAD");
+    expect(headInit.body).toBeUndefined();
   });
 });

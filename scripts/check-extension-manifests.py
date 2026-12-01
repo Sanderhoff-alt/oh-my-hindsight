@@ -26,11 +26,25 @@ _COMMENT_OR_STR_RE = re.compile(
 _EXTENSION_ID_RE = re.compile(
     r"""\bextensionId\s*:\s*(?:"([^"\\]+)"|'([^'\\]+)'|`([^`$\\]+)`)"""
 )
+_PROXY_PREFIXES_OBJ_RE = re.compile(
+    r"""\bEXTENSION_PROXY_PREFIXES\b(?:\s*:\s*[^=]+)?\s*=\s*\{([\s\S]*?)\}"""
+)
+_OBJ_KEY_RE = re.compile(
+    r"""(?:^|[,{])\s*(?:"([^"\\]+)"|'([^'\\]+)'|([A-Za-z0-9_-]+))\s*:""",
+    re.MULTILINE,
+)
+_PROXY_PREFIXES_ASSIGN_RE = re.compile(
+    r"""\bEXTENSION_PROXY_PREFIXES(?:\[\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\]|\.([A-Za-z0-9_$-]+))\s*=(?!=)"""
+)
+_ES_BINDING = (
+    r"(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\}|"
+    r"[A-Za-z_$][\w$]*(?:\s*,\s*(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\}))?)"
+)
 _TS_IMPORT_RE = re.compile(
-    r"""
-    import\s+(?:type\s+)?[^;]*?\bfrom\s+["']([^"']+)["']
-    |export\s+(?:type\s+)?(?:\*|\{[^}]*\})[^;]*?\bfrom\s+["']([^"']+)["']
-    |import\s+["']([^"']+)["']
+    rf"""
+    (?<![.$\w])import\s+(?:type\s+)?{_ES_BINDING}\s+from\s+["']([^"']+)["']
+    |(?<![.$\w])export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{{[^}}]*\}})\s+from\s+["']([^"']+)["']
+    |(?<![.$\w])import\s+["']([^"']+)["']
     """,
     re.VERBOSE,
 )
@@ -217,28 +231,20 @@ def _resolve_ts_import(specifier: str, current_file: Path, repo_root: Path, over
     return None
 
 
-def extract_frontend_extension_ids(repo_root: Path, registry_path: Path | None = None) -> set[str]:
-    """Extract extensionId values reachable from Control Plane registry.ts imports."""
-    overlay_src = repo_root / "control-plane" / "overlay" / "src"
-    reg_file = (registry_path or (overlay_src / "extensions" / "registry.ts")).resolve()
-    if not reg_file.is_file():
-        raise FileNotFoundError(f"Control Plane registry file not found: {reg_file}")
-
-    found: set[str] = set()
+def _walk_ts_files(entry_file: Path, repo_root: Path, overlay_src: Path) -> list[tuple[Path, str]]:
+    """Traverse local TS/TSX files reachable from ``entry_file``, returning ``(path, cleaned_source)``."""
+    collected: list[tuple[Path, str]] = []
     visited: set[Path] = set()
-    queue: list[Path] = [reg_file]
+    queue: list[Path] = [entry_file.resolve()]
 
     while queue:
         path = queue.pop(0)
-        if path in visited or _is_test_or_vendor_path(path):
+        if path in visited or _is_test_or_vendor_path(path) or not path.is_file():
             continue
         visited.add(path)
 
         cleaned = _strip_ts_comments(path.read_text(encoding="utf-8"))
-        for match in _EXTENSION_ID_RE.finditer(cleaned):
-            ext_id = match.group(1) or match.group(2) or match.group(3)
-            if ext_id:
-                found.add(ext_id)
+        collected.append((path, cleaned))
 
         for imp in _TS_IMPORT_RE.finditer(cleaned):
             specifier = imp.group(1) or imp.group(2) or imp.group(3)
@@ -248,12 +254,73 @@ def extract_frontend_extension_ids(repo_root: Path, registry_path: Path | None =
             if target is not None and target not in visited:
                 queue.append(target)
 
+    return collected
+
+
+def _extract_extension_ids_from_sources(sources: list[tuple[Path, str]]) -> set[str]:
+    found: set[str] = set()
+    for _, cleaned in sources:
+        for match in _EXTENSION_ID_RE.finditer(cleaned):
+            ext_id = match.group(1) or match.group(2) or match.group(3)
+            if ext_id:
+                found.add(ext_id)
+    return found
+
+
+def _extract_proxy_prefix_ids(sources: list[tuple[Path, str]]) -> set[str]:
+    found: set[str] = set()
+    for _, cleaned in sources:
+        for block in _PROXY_PREFIXES_OBJ_RE.finditer(cleaned):
+            for key_match in _OBJ_KEY_RE.finditer(block.group(1)):
+                ext_id = key_match.group(1) or key_match.group(2) or key_match.group(3)
+                if ext_id:
+                    found.add(ext_id)
+        for assign in _PROXY_PREFIXES_ASSIGN_RE.finditer(cleaned):
+            ext_id = assign.group(1) or assign.group(2) or assign.group(3)
+            if ext_id:
+                found.add(ext_id)
+    return found
+
+
+def extract_frontend_extension_ids(repo_root: Path, registry_path: Path | None = None) -> set[str]:
+    """Extract UI extensionId values reachable from Control Plane registry.ts imports."""
+    overlay_src = repo_root / "control-plane" / "overlay" / "src"
+    reg_file = (registry_path or (overlay_src / "extensions" / "registry.ts")).resolve()
+    if not reg_file.is_file():
+        raise FileNotFoundError(f"Control Plane registry file not found: {reg_file}")
+
+    sources = _walk_ts_files(reg_file, repo_root, overlay_src)
+    return _extract_extension_ids_from_sources(sources)
+
+
+def extract_non_ui_frontend_extension_ids(
+    repo_root: Path,
+    registry_path: Path | None = None,
+) -> set[str]:
+    """Extract extensionId values from middleware-registry.ts, token-resolvers.ts, and EXTENSION_PROXY_PREFIXES."""
+    overlay_src = repo_root / "control-plane" / "overlay" / "src"
+    ext_dir = overlay_src / "extensions"
+    found: set[str] = set()
+
+    reg_file = (registry_path or (ext_dir / "registry.ts")).resolve()
+    if reg_file.is_file():
+        found.update(_extract_proxy_prefix_ids(_walk_ts_files(reg_file, repo_root, overlay_src)))
+
+    for filename in ("middleware-registry.ts", "token-resolvers.ts"):
+        entry = (ext_dir / filename).resolve()
+        if entry.is_file():
+            found.update(
+                _extract_extension_ids_from_sources(_walk_ts_files(entry, repo_root, overlay_src))
+            )
+
     return found
 
 
 def validate_manifest_consistency(
     manifests: Mapping[str, object],
     frontend_extension_ids: set[str],
+    *,
+    non_ui_extension_ids: set[str] | None = None,
 ) -> list[str]:
     """Return human-readable consistency errors; empty list means valid 1:1 alignment."""
     errors: list[str] = []
@@ -276,6 +343,13 @@ def validate_manifest_consistency(
             errors.append(
                 f"Backend package {pkg_id!r} declares has_ui=True, "
                 "but no matching extensionId entry was found in Control Plane registry.ts."
+            )
+
+    for ext_id in sorted(non_ui_extension_ids or ()):
+        if ext_id not in manifests:
+            errors.append(
+                f"Control Plane non-UI registry references extensionId={ext_id!r}, "
+                "but no matching backend ExtensionPackageManifest was found."
             )
 
     return errors
@@ -312,7 +386,12 @@ def main(argv: list[str] | None = None) -> int:
         manifests = discover_repo_manifests(repo_root)
 
     frontend_ids = extract_frontend_extension_ids(repo_root, registry_path=args.registry)
-    errors = validate_manifest_consistency(manifests, frontend_ids)
+    non_ui_ids = extract_non_ui_frontend_extension_ids(repo_root, registry_path=args.registry)
+    errors = validate_manifest_consistency(
+        manifests,
+        frontend_ids,
+        non_ui_extension_ids=non_ui_ids,
+    )
 
     if errors:
         print("[FAIL] Extension manifest consistency check failed:", file=sys.stderr)
@@ -322,7 +401,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[PASS] Extension manifest consistency verified "
-        f"({len(frontend_ids)} UI extension(s), {len(manifests)} backend manifest(s))."
+        f"({len(frontend_ids)} UI extension(s), {len(non_ui_ids)} non-UI CP hook(s), "
+        f"{len(manifests)} backend manifest(s))."
     )
     return 0
 
