@@ -148,6 +148,42 @@ copy_overlays() {
 }
 
 assemble_source() {
+  local preserved_cp_nm=""
+  local preserved_client_nm=""
+  local preserved_next_cache=""
+  local lockfile_matches=true
+  if [[ -f "${TARGET_DIR}/package-lock.json" ]] && ! cmp -s "${TARGET_DIR}/package-lock.json" "${UPSTREAM_DIR}/package-lock.json"; then
+    lockfile_matches=false
+  fi
+
+  cleanup_assemble_tmp() {
+    rm -rf "${TARGET_DIR}/.omh-tmp-cp-node-modules.$$" \
+      "${TARGET_DIR}/.omh-tmp-client-node-modules.$$" \
+      "${TARGET_DIR}/.omh-tmp-next-cache.$$"
+  }
+  trap cleanup_assemble_tmp EXIT RETURN
+
+  if [[ "${lockfile_matches}" == "true" ]]; then
+    if [[ -d "${CP_TARGET}/node_modules" ]]; then
+      preserved_cp_nm="${TARGET_DIR}/.omh-tmp-cp-node-modules.$$"
+      rm -rf "${preserved_cp_nm}"
+      mv "${CP_TARGET}/node_modules" "${preserved_cp_nm}"
+    fi
+    if [[ -d "${TARGET_DIR}/hindsight-clients/typescript/node_modules" ]]; then
+      preserved_client_nm="${TARGET_DIR}/.omh-tmp-client-node-modules.$$"
+      rm -rf "${preserved_client_nm}"
+      mv "${TARGET_DIR}/hindsight-clients/typescript/node_modules" "${preserved_client_nm}"
+    fi
+    if [[ -d "${CP_TARGET}/.next/cache" ]]; then
+      preserved_next_cache="${TARGET_DIR}/.omh-tmp-next-cache.$$"
+      rm -rf "${preserved_next_cache}"
+      mv "${CP_TARGET}/.next/cache" "${preserved_next_cache}"
+    fi
+  elif [[ -f "${TARGET_DIR}/package-lock.json" ]]; then
+    echo "[apply-overlay] Upstream package-lock.json changed; invalidating cached node_modules and .next/cache"
+    rm -rf "${TARGET_DIR}/node_modules"
+  fi
+
   rm -rf "${TARGET_DIR}/hindsight-control-plane" "${TARGET_DIR}/hindsight-clients" \
     "${TARGET_DIR}/hindsight-api-slim" "${TARGET_DIR}/hindsight-docs" \
     "${TARGET_DIR}/package.json" "${TARGET_DIR}/package-lock.json"
@@ -179,6 +215,19 @@ assemble_source() {
   fi
 
   copy_overlays
+  if [[ -n "${preserved_cp_nm}" ]]; then
+    rm -rf "${CP_TARGET}/node_modules"
+    mv "${preserved_cp_nm}" "${CP_TARGET}/node_modules"
+  fi
+  if [[ -n "${preserved_client_nm}" ]]; then
+    rm -rf "${TARGET_DIR}/hindsight-clients/typescript/node_modules"
+    mv "${preserved_client_nm}" "${TARGET_DIR}/hindsight-clients/typescript/node_modules"
+  fi
+  if [[ -n "${preserved_next_cache}" ]]; then
+    mkdir -p "${CP_TARGET}/.next"
+    rm -rf "${CP_TARGET}/.next/cache"
+    mv "${preserved_next_cache}" "${CP_TARGET}/.next/cache"
+  fi
   echo "[apply-overlay] Assembled source tree at ${TARGET_DIR} (${#patches[@]} patch(es))"
 }
 
@@ -204,7 +253,7 @@ fi
 
 (
   cd "${TARGET_DIR}"
-  if [[ ! -d node_modules ]]; then
+  if [[ ! -d node_modules ]] || { [[ ! -x node_modules/.bin/tsup ]] && [[ ! -x hindsight-clients/typescript/node_modules/.bin/tsup ]]; }; then
     npm ci --ignore-scripts --workspace=hindsight-clients/typescript --workspace=hindsight-control-plane --include-workspace-root=false
   fi
   npm run build --workspace=hindsight-clients/typescript

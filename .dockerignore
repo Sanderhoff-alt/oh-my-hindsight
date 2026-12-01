@@ -1,7 +1,15 @@
 .git
 .env
 .env.*
+/.github
+/ci
+/docs
+/README*.md
+/AGENTS.md
+/CLAUDE.md
 /build
+/scripts/test_*.py
+**/tests
 **/node_modules
 **/.next
 **/hindsight-control-plane/standalone
