@@ -16,6 +16,9 @@ dependencies = [
 [project.entry-points."oh_my_hindsight.extensions"]
 pg_bank_sharding = "pg_bank_sharding:MANIFEST"
 
+[project.scripts]
+pg-bank-sharding-admin = "pg_bank_sharding.cli:main"
+
 [dependency-groups]
 dev = [
     "pg0-embedded>=0.17.0",

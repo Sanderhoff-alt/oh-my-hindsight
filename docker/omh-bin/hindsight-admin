@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VENV_BIN="${OMH_VENV_BIN:-/app/api/.venv/bin}"
+ADMIN_BIN="${VENV_BIN}/hindsight-admin"
+BOOTSTRAP_BIN="${VENV_BIN}/omh-bootstrap"
+SHARD_ADMIN_BIN="${VENV_BIN}/pg-bank-sharding-admin"
+
+_run_cmd() {
+  if [[ "${_OMH_BOOTSTRAPPED:-0}" = "1" ]]; then
+    exec "$@"
+  fi
+  exec "${BOOTSTRAP_BIN}" "$@"
+}
+
+_call_cmd() {
+  if [[ "${_OMH_BOOTSTRAPPED:-0}" = "1" ]]; then
+    "$@"
+  else
+    "${BOOTSTRAP_BIN}" "$@"
+  fi
+}
+
+_sharding_enabled() {
+  local raw="${OMH_ENABLED_EXTENSIONS:-}"
+  [[ -z "${raw}" ]] && return 1
+  local normalized
+  normalized="$(printf '%s' "${raw}" | tr '[:upper:]-' '[:lower:]_' | tr -d '[:space:]')"
+  case ",${normalized}," in
+    *,pg_bank_sharding,*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_has_help_flag() {
+  local arg
+  for arg in "$@"; do
+    if [[ "${arg}" = "--help" || "${arg}" = "-h" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! _sharding_enabled; then
+  _run_cmd "${ADMIN_BIN}" "$@"
+fi
+
+subcommand=""
+subcmd_index=-1
+idx=0
+args=("$@")
+while [[ ${idx} -lt ${#args[@]} ]]; do
+  arg="${args[${idx}]}"
+  if [[ "${arg}" != -* ]]; then
+    subcommand="${arg}"
+    subcmd_index=${idx}
+    break
+  fi
+  idx=$((idx + 1))
+done
+
+if [[ -z "${subcommand}" || "${subcmd_index}" -lt 0 ]]; then
+  _run_cmd "${ADMIN_BIN}" "$@"
+fi
+
+if _has_help_flag "$@"; then
+  _run_cmd "${ADMIN_BIN}" "$@"
+fi
+
+remaining_args=("${args[@]:$((subcmd_index + 1))}")
+
+case "${subcommand}" in
+  run-db-migration)
+    _run_cmd "${SHARD_ADMIN_BIN}" migrate "${remaining_args[@]}"
+    ;;
+  rename-bank)
+    _run_cmd "${SHARD_ADMIN_BIN}" rename-bank "${remaining_args[@]}"
+    ;;
+  reembed)
+    _run_cmd "${SHARD_ADMIN_BIN}" reembed "${remaining_args[@]}"
+    ;;
+  backup|restore)
+    _call_cmd "${SHARD_ADMIN_BIN}" check-backup "${subcommand}" "${remaining_args[@]}"
+    _run_cmd "${ADMIN_BIN}" "$@"
+    ;;
+  *)
+    _run_cmd "${ADMIN_BIN}" "$@"
+    ;;
+esac

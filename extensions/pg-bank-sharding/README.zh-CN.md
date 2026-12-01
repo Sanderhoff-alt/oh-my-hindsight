@@ -4,7 +4,27 @@
 
 面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内按 Bank 拆分 8 张核心数据面表（`STORE_TABLES`），保持存量 Bank 留在原共享表不动，仅对新建 Bank 或新客户通过 `MemoriesExtension` 进行混合分流。
 
-> **当前状态**：已完成架构设计，待编码实现。
+> **当前状态**：已完成 Phase 1 实现（`MemoriesExtension` 按 Bank 分表路由 + 运维 CLI + Docker wrapper）。
+
+## 使用方式
+
+通过 `omh-bootstrap` 启用扩展：
+
+```sh
+OMH_ENABLED_EXTENSIONS=pg_bank_sharding
+EXT_PG_BANK_SHARDING_MODE=all_new   # none | all_new | allowlist
+```
+
+主要环境变量：
+- `EXT_PG_BANK_SHARDING_MODE`：`all_new`（默认）、`none` 或 `allowlist`
+- `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下逗号分隔的租户 Schema 列表
+- `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`：Phase 1 路由缓存 TTL（秒，默认 `30.0`，`<= 0` 关闭缓存）
+- `EXT_PG_BANK_SHARDING_DATABASE_URL`：可选独立路由元数据数据库 URL
+
+运维 CLI（启用 `pg_bank_sharding` 时 `docker/omh-bin/hindsight-admin` 会自动桥接以下子命令）：
+- `pg-bank-sharding-admin migrate`：执行核心迁移、扩展迁移及分表模板增量同步
+- `pg-bank-sharding-admin rename-bank --from <old> --to <new>`：重命名共享或分表 Bank 并同步路由表
+- `pg-bank-sharding-admin reembed --schema <schema>`：对核心表与各 `<prefix>_memory_units` 分表执行在线 `embedding_next` 重嵌入
 
 ## 文档
 

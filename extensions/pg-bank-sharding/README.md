@@ -4,7 +4,27 @@
 
 Per-bank PostgreSQL table sharding extension for **oh-my-hindsight**. It keeps all tables inside the tenant's existing PostgreSQL schema, leaves existing banks untouched on shared core tables, and routes newly created banks (or newly onboarded customers) to dedicated per-bank `STORE_TABLES` via `MemoriesExtension`.
 
-> **Status**: Design complete; implementation pending.
+> **Status**: Phase 1 implemented (`MemoriesExtension` per-bank PostgreSQL shard router + CLI + Docker wrapper).
+
+## Usage
+
+Activate the extension through `omh-bootstrap`:
+
+```sh
+OMH_ENABLED_EXTENSIONS=pg_bank_sharding
+EXT_PG_BANK_SHARDING_MODE=all_new   # none | all_new | allowlist
+```
+
+Key environment variables:
+- `EXT_PG_BANK_SHARDING_MODE`: `all_new` (default), `none`, or `allowlist`
+- `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated schemas for `allowlist` mode
+- `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: Phase-1 route cache TTL in seconds (default `30.0`, `<= 0` disables caching)
+- `EXT_PG_BANK_SHARDING_DATABASE_URL`: optional separate PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes`
+
+Maintenance CLI (also bridged automatically by `docker/omh-bin/hindsight-admin` when `pg_bank_sharding` is enabled):
+- `pg-bank-sharding-admin migrate` — runs core + extension migrations and template-diff shard sync
+- `pg-bank-sharding-admin rename-bank --from <old> --to <new>` — renames shared or sharded banks + route metadata
+- `pg-bank-sharding-admin reembed --schema <schema>` — online `embedding_next` re-embed across core tables and `<prefix>_memory_units` shards
 
 ## Documentation
 

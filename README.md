@@ -6,7 +6,7 @@ An independent extension project for Hindsight that adds capabilities on top of 
 
 ## Current Status
 
-The shared extension infrastructure is implemented—including [`hindsight-ext-composite`](extensions/hindsight-ext-composite/README.md) (`omh-bootstrap`, 6 composite wrappers, post-`pg0` lifecycle bridge, and isolated PG migrations), Control Plane build-time seams + `/api/ext` proxy overlay, unified Docker packaging, upstream sync checks, and CI hygiene gates. No concrete domain extension packages have been added under `extensions/` yet, and the project remains under active evolution without backward-compatibility guarantees.
+The shared extension infrastructure and first domain extension are implemented—including [`hindsight-ext-composite`](extensions/hindsight-ext-composite/README.md) (`omh-bootstrap`, 6 composite wrappers, post-`pg0` lifecycle bridge, and isolated PG migrations), [`pg-bank-sharding`](extensions/pg-bank-sharding/README.md) (Phase-1 per-bank PostgreSQL shard router, template-diff sync, and CLI wrappers), Control Plane build-time seams + `/api/ext` proxy overlay, unified Docker packaging, upstream sync checks, and CI hygiene gates. The project remains under active evolution without backward-compatibility guarantees.
 
 ## Upstream Baseline
 

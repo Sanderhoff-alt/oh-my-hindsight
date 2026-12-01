@@ -72,10 +72,16 @@ flowchart TD
 ```
 
 ### Key Hybrid-Router Contract
-- **Class attribute `store_owned = True`**: Tells Hindsight's maintenance loop (`engine/maintenance.py`) to invoke `count_consolidation_backlog(...)` for sharded banks in addition to running `banks_needing_consolidation()` for shared banks.
+- **Class attribute `store_owned = False`**: Follows upstream's per-bank router convention (`bank_utils.py`) so mixed schemas holding both shared and sharded banks keep `mental_models` vector/BM25 indexes intact during core `migrations.py` runs.
 - **Per-bank `store_owned_for(bank_id)`**:
   - Returns `False` for `'shared'` banks → delegates to core `sql_memories()` (`PostgresMemories`), and core handles per-bank vector indexes according to `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`.
   - Returns `True` for `'sharded'` banks → skips creating empty partial vector indexes on the shared `memory_units` table and routes all `STORE_TABLES` reads/writes/recalls to `<prefix>_*`.
+
+### Design Choice: In-Process Extension Routing vs. External DB Sharding Proxy
+From first principles, putting a generic SQL-rewriting database proxy in front of PostgreSQL is a poor fit for Hindsight's workload and `oh-my-hindsight`'s non-invasive rules:
+1. **Two-way coupling trap**: A proxy either has to internalize Hindsight-specific lifecycle semantics (`LIKE` shard provisioning, intra-group cascade FKs, `pg_catalog` template-diff upgrades, online `embedding_next` `reembed` swaps, and guard triggers), turning the proxy into a parallel re-implementation of Hindsight, **or** Hindsight's DDL and SQL must be rewritten to fit fixed proxy sharding buckets—violating the non-invasive upstream constraint and losing `DROP TABLE` instant space reclamation and zero-migration legacy coexistence.
+2. **PG extension & SQL sensitivity**: Four-arm recall and maintenance rely heavily on PostgreSQL-specific operators (`pgvector` / `vchord` / `pgvectorscale`, `pg_textsearch` / `pgroonga`), generated `tsvector` columns, `unnest(...)` batch CTEs, `SET LOCAL` session toggles, `CONCURRENTLY`, `xmin` checks, and `pg_catalog` introspection, which L7 SQL proxies frequently break or misroute.
+3. **Scale-out evolution without an SQL proxy**: Single-PG sharding isolates indexes, data, and `VACUUM` cleanly with zero extra network hop. When horizontal multi-node scale-out is actually needed later, extending `bank_storage_routes` with a `node_id` / `shard_dsn` (in-process multi-pool routing inside `ShardedPostgresMemories`, or tenant-level PG cells) scales cleanly with native PG fidelity and no SQL-parsing middleware.
 
 ## 4. Routing Metadata & Anti-Split-Brain Design
 

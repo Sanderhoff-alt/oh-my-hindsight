@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-当前已完成共享基础设施层建设——包括 [`hindsight-ext-composite`](extensions/hindsight-ext-composite/README.zh-CN.md)（`omh-bootstrap`、6 类组合包装器、后置 `pg0` 生命周期桥与独立 PG 迁移底座）、Control Plane 前端切口与 `/api/ext` 代理 Overlay、统一 Docker 打包、上游同步检查及 CI 卫生门禁。`extensions/` 下暂未落地具体业务扩展包，项目仍处于演进期，暂不承诺向后兼容性。
+当前已完成共享基础设施层及首个业务扩展建设——包括 [`hindsight-ext-composite`](extensions/hindsight-ext-composite/README.zh-CN.md)（`omh-bootstrap`、6 类组合包装器、后置 `pg0` 生命周期桥与独立 PG 迁移底座）、[`pg-bank-sharding`](extensions/pg-bank-sharding/README.zh-CN.md)（Phase 1 PostgreSQL 按 Bank 分表路由、模板增量同步及运维 CLI）、Control Plane 前端切口与 `/api/ext` 代理 Overlay、统一 Docker 打包、上游同步检查及 CI 卫生门禁。项目仍处于演进期，暂不承诺向后兼容性。
 
 ## 适配基线
 

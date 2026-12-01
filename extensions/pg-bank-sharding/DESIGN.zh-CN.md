@@ -72,10 +72,16 @@ flowchart TD
 ```
 
 ### 混合路由的关键契约
-- **类属性 `store_owned = True`**：使后台维护循环（`engine/maintenance.py`）在继续通过 `banks_needing_consolidation()` 扫描存量共享表 Bank 的同时，也会调用扩展的 `count_consolidation_backlog(...)` 发现分表 Bank 中的待合并记忆。
+- **类属性 `store_owned = False`**：遵循上游混合路由约定（`bank_utils.py`），确保同一个租户 Schema 内同时存在共享与分表 Bank 时，内核 `migrations.py` 保留 `mental_models` 的全文与向量索引不被误删。
 - **实例方法 `store_owned_for(bank_id)`**：
   - 存量 `'shared'` Bank 返回 `False` → 直接委托给内核 `sql_memories()`（`PostgresMemories`），向量索引行为遵循内核 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`。
   - 分表 `'sharded'` Bank 返回 `True` → 内核自动跳过在共享 `memory_units` 表上为其建空局部向量索引，所有 `STORE_TABLES` 的读写与 4 路召回路由到 `<prefix>_*`。
+
+### 架构选型探讨：应用层扩展分表 vs 外挂分库分表 DB Proxy
+从第一性原理出发，在 PostgreSQL 前外套一层通用 SQL 改写式分库分表 Proxy 并不适合 Hindsight 的负载特征与 `oh-my-hindsight` 的非侵入原则：
+1. **双向耦合困境**：使用 Proxy 时，要么 Proxy 必须深度耦合 Hindsight 专属语义（`LIKE` 动态建表、组内级联外键、`pg_catalog` 模板增量同步、`embedding_next` 在线重嵌入与触发器守卫），沦为用另一套中间件重写的半个引擎；要么就必须反过来修改 Hindsight 的建表 DDL 与查询去适配 Proxy 的固定分桶语法——不仅直接违背“不修改 `upstream/hindsight/` 内核”的约束，也丧失了 `DROP TABLE` 物理回收与存量免迁移平滑共存的能力。
+2. **对 PG 原生扩展与复杂 SQL 脆弱**：四路召回和运维大量依赖 `pgvector`/`vchord`/`pg_search`/`pgroonga` 专有操作符、`tsvector` 生成列、`unnest(...)` CTE 批量写、`SET LOCAL` 会话参数、`CONCURRENTLY`、`xmin` 乐观锁以及 `pg_catalog` 自省查询，通用 L7 SQL Proxy 极易在此类语法上解析失败或散射广播退化。
+3. **跨节点演进无需引入 SQL 改写 Proxy**：在单机算力上限内，应用层分表实现了零额外网络跳数与零解析损耗的物理隔离；未来真正突破单台 PG 上限时，只需做**租户级 PG Cell 拆分**，或在 `bank_storage_routes` 增加 `node_id`/`shard_dsn` 由扩展维护**应用层直连多池映射**，即可在不引入 SQL Proxy 的前提下水平扩展。
 
 ## 4. 路由元信息与防脑裂设计
 

@@ -1,0 +1,566 @@
+"""Real PostgreSQL tests for pg-bank-sharding CLI and /app/omh-bin/hindsight-admin wrapper."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import subprocess
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+
+import asyncpg
+import pytest
+from hindsight_api.admin.cli import RenameBankError
+from hindsight_api.config import clear_config_cache
+from hindsight_api.engine.cross_encoder import CrossEncoderModel
+from hindsight_api.engine.embeddings import Embeddings
+from hindsight_api.engine.memories import get_memories, set_memories
+from hindsight_api.engine.memory_engine import MemoryEngine
+from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
+from hindsight_api.engine.search.retrieval import set_default_graph_retriever
+from hindsight_api.engine.task_backend import SyncTaskBackend
+from hindsight_api.models import RequestContext
+from hindsight_api.pg0 import EmbeddedPostgres
+
+from pg_bank_sharding.cli import run_sharded_reembed, run_sharded_rename_bank
+from pg_bank_sharding.memories import ShardedPostgresMemories
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+WRAPPER_PATH = REPO_ROOT / "docker" / "omh-bin" / "hindsight-admin"
+VENV_BIN = Path(__file__).resolve().parents[1] / ".venv" / "bin"
+
+
+@pytest.fixture(scope="module")
+def pg_server_url() -> Iterator[str]:
+    env_url = os.getenv("OMH_TEST_POSTGRES_URL", "").strip()
+    if env_url:
+        yield env_url
+        return
+    pg0 = EmbeddedPostgres(name=f"omh-sharding-cli-{os.getpid()}")
+    url = asyncio.run(pg0.start())
+    try:
+        yield url
+    finally:
+        try:
+            asyncio.run(pg0.stop())
+        finally:
+            try:
+                pg0._get_pg0().drop()
+            except Exception:
+                pass
+
+
+@pytest.fixture
+def pg_db_url(pg_server_url: str) -> Iterator[str]:
+    db_name = f"omh_sharding_cli_{uuid.uuid4().hex[:10]}"
+
+    async def _create_db() -> str:
+        conn = await asyncpg.connect(pg_server_url)
+        try:
+            await conn.execute(f'CREATE DATABASE "{db_name}"')
+        finally:
+            await conn.close()
+        prefix, _, _ = pg_server_url.rpartition("/")
+        return f"{prefix}/{db_name}"
+
+    async def _drop_db() -> None:
+        conn = await asyncpg.connect(pg_server_url)
+        try:
+            await conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = $1 AND pid <> pg_backend_pid()",
+                db_name,
+            )
+            await conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
+        finally:
+            await conn.close()
+
+    test_url = asyncio.run(_create_db())
+    try:
+        yield test_url
+    finally:
+        clear_config_cache()
+        asyncio.run(_drop_db())
+
+
+class _HashEmbeddings(Embeddings):
+    def __init__(self, dim: int) -> None:
+        self._dim = dim
+
+    @property
+    def provider_name(self) -> str:
+        return "hash"
+
+    @property
+    def dimension(self) -> int:
+        return self._dim
+
+    async def initialize(self) -> None:
+        return None
+
+    async def encode(self, texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for text in texts:
+            vec = [0.0] * self._dim
+            for tok in (text or "empty").lower().split():
+                b = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little") % self._dim
+                vec[b] += 1.0
+            norm = sum(v * v for v in vec) ** 0.5 or 1.0
+            out.append([v / norm for v in vec])
+        return out
+
+
+class _NoopCrossEncoder(CrossEncoderModel):
+    @property
+    def provider_name(self) -> str:
+        return "noop"
+
+    async def initialize(self) -> None:
+        return None
+
+    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [0.5 for _ in pairs]
+
+
+def _base_env(db_url: str, *, enabled: str = "pg_bank_sharding", mode: str = "all_new") -> dict[str, str]:
+    env = os.environ.copy()
+    env["HINDSIGHT_API_DATABASE_URL"] = db_url
+    env["OMH_VENV_BIN"] = str(VENV_BIN)
+    env["OMH_ENABLED_EXTENSIONS"] = enabled
+    env["EXT_PG_BANK_SHARDING_MODE"] = mode
+    env["EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS"] = "0"
+    env.pop("_OMH_BOOTSTRAPPED", None)
+    return env
+
+
+def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
+    pg_db_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise wrapper routing, pg-bank-sharding-admin migrate/rename-bank/reembed, and backup blocking."""
+    env = _base_env(pg_db_url, enabled="pg_bank_sharding", mode="all_new")
+
+    # 1. --help passes through both with extension enabled and disabled
+    help_proc = subprocess.run([str(WRAPPER_PATH), "--help"], env=env, capture_output=True, text=True, check=False)
+    assert help_proc.returncode == 0
+    assert "run-db-migration" in help_proc.stdout
+    disabled_help = subprocess.run(
+        [str(WRAPPER_PATH), "--help"],
+        env=_base_env(pg_db_url, enabled="", mode="none"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert disabled_help.returncode == 0
+    assert "run-db-migration" in disabled_help.stdout
+
+    # 2. run-db-migration via wrapper invokes pg-bank-sharding-admin migrate and provisions routes table
+    mig_proc = subprocess.run(
+        [str(WRAPPER_PATH), "run-db-migration", "--schema", "public"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mig_proc.returncode == 0, mig_proc.stderr
+    assert "Migrated and synced pg_bank_sharding" in mig_proc.stdout
+
+    # 3. Backup check passes BEFORE any sharded bank exists on schema
+    safe_zip = tmp_path / "empty_schema.zip"
+    safe_backup = subprocess.run(
+        [str(WRAPPER_PATH), "backup", str(safe_zip), "--schema", "public"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert safe_backup.returncode == 0, safe_backup.stderr
+    assert safe_zip.exists()
+
+    # 4. Create both a legacy shared bank and a sharded bank via MemoryEngine
+    async def _seed_banks() -> tuple[str, str]:
+        monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "0")
+        rc = RequestContext(internal=True)
+
+        # Shared bank first (mode=none)
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "none")
+        clear_config_cache()
+        set_memories(ShardedPostgresMemories())
+        set_default_graph_retriever(None)
+        mem_shared = MemoryEngine(
+            db_url=pg_db_url,
+            memory_llm_provider="mock",
+            memory_llm_api_key="",
+            memory_llm_model="mock",
+            embeddings=_HashEmbeddings(384),
+            cross_encoder=_NoopCrossEncoder(),
+            query_analyzer=DateparserQueryAnalyzer(),
+            run_migrations=False,
+            task_backend=SyncTaskBackend(),
+        )
+        await mem_shared.initialize()
+        try:
+            await mem_shared.retain_batch_async(
+                "legacy-shared-bank",
+                [{"content": "Legacy shared satellite telemetry in Bern."}],
+                document_id="legacy-doc",
+                request_context=rc,
+            )
+        finally:
+            await get_memories().shutdown()
+            await mem_shared.close()
+            set_memories(None)
+
+        # Sharded bank next (mode=all_new)
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
+        clear_config_cache()
+        set_memories(ShardedPostgresMemories())
+        set_default_graph_retriever(None)
+        mem_sharded = MemoryEngine(
+            db_url=pg_db_url,
+            memory_llm_provider="mock",
+            memory_llm_api_key="",
+            memory_llm_model="mock",
+            embeddings=_HashEmbeddings(384),
+            cross_encoder=_NoopCrossEncoder(),
+            query_analyzer=DateparserQueryAnalyzer(),
+            run_migrations=False,
+            task_backend=SyncTaskBackend(),
+        )
+        await mem_sharded.initialize()
+        try:
+            await mem_sharded.retain_batch_async(
+                "shard-old-id",
+                [{"content": "Sharded rocket nozzle telemetry in Munich."}],
+                document_id="shard-doc",
+                request_context=rc,
+            )
+            async with (await mem_sharded._get_backend()).acquire() as conn:
+                prefix = await conn.fetchval(
+                    "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'public' AND bank_id = 'shard-old-id'"
+                )
+            return str(prefix), "shard-old-id"
+        finally:
+            await get_memories().shutdown()
+            await mem_sharded.close()
+            set_memories(None)
+
+    shard_prefix, _ = asyncio.run(_seed_banks())
+
+    # 5. Now that a sharded bank exists, backup AND restore via wrapper are blocked cleanly
+    blocked_backup = subprocess.run(
+        [str(WRAPPER_PATH), "backup", str(tmp_path / "blocked.zip"), "-s", "public"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert blocked_backup.returncode != 0
+    assert "pg_dump" in blocked_backup.stderr and "export-bank" in blocked_backup.stderr
+
+    blocked_restore = subprocess.run(
+        [str(WRAPPER_PATH), "restore", str(safe_zip), "--schema=public", "--yes"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert blocked_restore.returncode != 0
+    assert "pg_dump" in blocked_restore.stderr
+
+    # 6. rename-bank via wrapper: dry-run preserves route, live rename updates shard + routes table
+    dry_proc = subprocess.run(
+        [str(WRAPPER_PATH), "rename-bank", "--from", "shard-old-id", "--to", "shard-new-id", "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_proc.returncode == 0, dry_proc.stderr
+    assert "rolled back cleanly" in dry_proc.stdout
+
+    live_proc = subprocess.run(
+        [str(WRAPPER_PATH), "rename-bank", "--from", "shard-old-id", "--to", "shard-new-id"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert live_proc.returncode == 0, live_proc.stderr
+
+    async def _verify_rename_and_collision() -> None:
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            old_route = await conn.fetchval(
+                "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                "WHERE tenant_schema = 'public' AND bank_id = 'shard-old-id'"
+            )
+            new_route = await conn.fetchval(
+                "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                "WHERE tenant_schema = 'public' AND bank_id = 'shard-new-id'"
+            )
+            assert old_route is None and new_route == shard_prefix
+            moved_rows = await conn.fetchval(
+                f'SELECT COUNT(*) FROM "public"."{shard_prefix}_memory_units" WHERE bank_id = $1',
+                "shard-new-id",
+            )
+            assert int(moved_rows or 0) >= 1
+        finally:
+            await conn.close()
+
+        # Target collision must be rejected cleanly
+        with pytest.raises(RenameBankError):
+            await run_sharded_rename_bank(
+                pg_db_url, "public", "legacy-shared-bank", "shard-new-id", dry_run=False
+            )
+
+    asyncio.run(_verify_rename_and_collision())
+
+    # Shared legacy bank rename also succeeds cleanly through wrapper
+    shared_rename = subprocess.run(
+        [str(WRAPPER_PATH), "rename-bank", "--from", "legacy-shared-bank", "--to", "legacy-renamed"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert shared_rename.returncode == 0, shared_rename.stderr
+
+    # 7. Online reembed from 384 -> 768 dims re-embeds BOTH core and sharded tables + --finish via wrapper
+    monkeypatch.setattr("pg_bank_sharding.cli.create_embeddings_from_env", lambda: _HashEmbeddings(768))
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+    clear_config_cache()
+
+    res_swap = asyncio.run(run_sharded_reembed(pg_db_url, ["public"], finish=False))
+    assert len(res_swap) == 1
+    assert res_swap[0].status == "swapped"
+    assert res_swap[0].rows_embedded >= 2  # at least 1 shared + 1 sharded row re-embedded
+
+    finish_proc = subprocess.run(
+        [str(WRAPPER_PATH), "reembed", "--schema", "public", "--finish"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert finish_proc.returncode == 0, finish_proc.stderr
+    assert "public: finished" in finish_proc.stdout
+
+    async def _verify_reembed_768() -> None:
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            for tbl_name in ("memory_units", "mental_models", f"{shard_prefix}_memory_units"):
+                dim_val = await conn.fetchval(
+                    """
+                    SELECT a.atttypmod FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = $1 AND a.attname = 'embedding' AND NOT a.attisdropped
+                    """,
+                    tbl_name,
+                )
+                assert dim_val == 768, f"{tbl_name} expected 768 dims, got {dim_val}"
+
+            # Ensure NO partial vector indexes were created on public.memory_units for the sharded bank (#4615)
+            leaked_partials = await conn.fetchval(
+                """
+                SELECT COUNT(*) FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename = 'memory_units'
+                  AND (indexdef LIKE '%shard-new-id%' OR indexdef LIKE '%shard-old-id%')
+                """
+            )
+            assert int(leaked_partials or 0) == 0
+
+            # Shard table must have a valid vector index over the new embedding column
+            valid_shard_idx = await conn.fetchval(
+                """
+                SELECT COUNT(*) FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indexrelid
+                JOIN pg_class t ON t.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey)
+                WHERE n.nspname = 'public' AND t.relname = $1 AND a.attname = 'embedding' AND i.indisvalid
+                """,
+                f"{shard_prefix}_memory_units",
+            )
+            assert int(valid_shard_idx or 0) >= 1
+
+            trig_exists = await conn.fetchval(
+                """
+                SELECT 1 FROM pg_trigger tg
+                JOIN pg_class c ON c.oid = tg.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = $1 AND tg.tgname = 'hindsight_reembed'
+                """,
+                f"{shard_prefix}_memory_units",
+            )
+            assert trig_exists is None
+        finally:
+            await conn.close()
+
+    asyncio.run(_verify_reembed_768())
+
+    # 8. Non-default tenant schema (`tenant_b`): shared bank sharing public's sharded bank_id + sharded reembed
+    async def _seed_and_verify_tenant_b() -> None:
+        from hindsight_api.config import HindsightConfig
+        from hindsight_api.schema_context import _current_schema
+
+        from pg_bank_sharding.cli import _run_cli_migrate
+
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            await conn.execute('CREATE SCHEMA IF NOT EXISTS "tenant_b"')
+        finally:
+            await conn.close()
+
+        monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+        clear_config_cache()
+        await _run_cli_migrate(
+            HindsightConfig.from_env(),
+            schema="tenant_b",
+            embedding_dimension=384,
+            skip_extension_reconcile=False,
+        )
+
+        rc = RequestContext(internal=True)
+        # Create a SHARED bank in tenant_b named 'shard-new-id' (same id as a SHARDED bank in public!)
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "none")
+        clear_config_cache()
+        set_memories(ShardedPostgresMemories())
+        set_default_graph_retriever(None)
+        mem_tb_shared = MemoryEngine(
+            db_url=pg_db_url,
+            memory_llm_provider="mock",
+            memory_llm_api_key="",
+            memory_llm_model="mock",
+            embeddings=_HashEmbeddings(384),
+            cross_encoder=_NoopCrossEncoder(),
+            query_analyzer=DateparserQueryAnalyzer(),
+            run_migrations=False,
+            task_backend=SyncTaskBackend(),
+        )
+        await mem_tb_shared.initialize()
+        tok = _current_schema.set("tenant_b")
+        try:
+            await mem_tb_shared.retain_batch_async(
+                "shard-new-id",
+                [{"content": "Tenant B shared bank reusing public sharded id."}],
+                document_id="tb-shared-doc",
+                request_context=rc,
+            )
+        finally:
+            _current_schema.reset(tok)
+            await get_memories().shutdown()
+            await mem_tb_shared.close()
+            set_memories(None)
+
+        # Create a SHARDED bank in tenant_b
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
+        clear_config_cache()
+        set_memories(ShardedPostgresMemories())
+        set_default_graph_retriever(None)
+        mem_tb_sharded = MemoryEngine(
+            db_url=pg_db_url,
+            memory_llm_provider="mock",
+            memory_llm_api_key="",
+            memory_llm_model="mock",
+            embeddings=_HashEmbeddings(384),
+            cross_encoder=_NoopCrossEncoder(),
+            query_analyzer=DateparserQueryAnalyzer(),
+            run_migrations=False,
+            task_backend=SyncTaskBackend(),
+        )
+        await mem_tb_sharded.initialize()
+        tok = _current_schema.set("tenant_b")
+        try:
+            await mem_tb_sharded.retain_batch_async(
+                "tb-sharded-old",
+                [{"content": "Tenant B sharded bank fact for rename and reembed."}],
+                document_id="tb-shard-doc",
+                request_context=rc,
+            )
+            async with (await mem_tb_sharded._get_backend()).acquire() as c:
+                tb_prefix = await c.fetchval(
+                    "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'tenant_b' AND bank_id = 'tb-sharded-old'"
+                )
+        finally:
+            _current_schema.reset(tok)
+            await get_memories().shutdown()
+            await mem_tb_sharded.close()
+            set_memories(None)
+
+        # Renaming the shared bank in tenant_b succeeds despite 'shard-new-id' being sharded in public!
+        await run_sharded_rename_bank(
+            pg_db_url, "tenant_b", "shard-new-id", "tb-shared-renamed", dry_run=False
+        )
+        await run_sharded_rename_bank(
+            pg_db_url, "tenant_b", "tb-sharded-old", "tb-sharded-new", dry_run=False
+        )
+
+        # Reembed tenant_b only and confirm zero partial indexes on tenant_b.memory_units for tb-sharded-new
+        res_tb = await run_sharded_reembed(pg_db_url, ["tenant_b"], finish=False)
+        assert res_tb[0].status == "swapped"
+        await run_sharded_reembed(pg_db_url, ["tenant_b"], finish=True)
+
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            leaked_tb = await conn.fetchval(
+                """
+                SELECT COUNT(*) FROM pg_indexes
+                WHERE schemaname = 'tenant_b' AND tablename = 'memory_units'
+                  AND indexdef LIKE '%tb-sharded-new%'
+                """
+            )
+            assert int(leaked_tb or 0) == 0
+            tb_dim = await conn.fetchval(
+                """
+                SELECT a.atttypmod FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'tenant_b' AND c.relname = $1 AND a.attname = 'embedding' AND NOT a.attisdropped
+                """,
+                f"{tb_prefix}_memory_units",
+            )
+            assert tb_dim == 768
+        finally:
+            await conn.close()
+
+    asyncio.run(_seed_and_verify_tenant_b())
+
+
+def test_cli_migrate_supports_pg0_marker(pg_server_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `_run_cli_migrate` and `_with_sharded_store` resolve `pg0://` markers cleanly."""
+    from hindsight_api.config import HindsightConfig
+
+    from pg_bank_sharding.cli import _run_cli_migrate, _with_sharded_store
+
+    if not pg_server_url.startswith("postgresql://"):
+        pytest.skip("Requires local pg0 server")
+
+    pg0_url = f"pg0://omh-sharding-cli-{os.getpid()}/postgres"
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg0_url)
+    monkeypatch.delenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", raising=False)
+    monkeypatch.delenv("EXT_PG_BANK_SHARDING_DATABASE_URL", raising=False)
+    clear_config_cache()
+
+    async def _verify_pg0() -> list[str]:
+        schemas = await _run_cli_migrate(
+            HindsightConfig.from_env(),
+            schema="public",
+            embedding_dimension=None,
+            skip_extension_reconcile=True,
+        )
+        # Ensure `_with_sharded_store` propagates the resolved libpq DSN (not `pg0://`) to `get_memories()`
+        async with _with_sharded_store(pg_server_url) as active_store:
+            assert active_store._resolve_core_db_url() == pg_server_url
+        return schemas
+
+    try:
+        schemas = asyncio.run(_verify_pg0())
+        assert schemas == ["public"]
+    finally:
+        clear_config_cache()
