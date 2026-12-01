@@ -72,10 +72,16 @@ flowchart TD
 ```
 
 ### Key Hybrid-Router Contract
-- **Class attribute `store_owned = True`**: Tells Hindsight's maintenance loop (`engine/maintenance.py`) to invoke `count_consolidation_backlog(...)` for sharded banks in addition to running `banks_needing_consolidation()` for shared banks.
+- **Class attribute `store_owned = False`**: Follows upstream's per-bank router convention (`bank_utils.py`) so mixed schemas holding both shared and sharded banks keep `mental_models` vector/BM25 indexes intact during core `migrations.py` runs.
 - **Per-bank `store_owned_for(bank_id)`**:
   - Returns `False` for `'shared'` banks → delegates to core `sql_memories()` (`PostgresMemories`), and core handles per-bank vector indexes according to `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`.
   - Returns `True` for `'sharded'` banks → skips creating empty partial vector indexes on the shared `memory_units` table and routes all `STORE_TABLES` reads/writes/recalls to `<prefix>_*`.
+
+### Design Choice: In-Process Extension Routing vs. External DB Sharding Proxy
+From first principles, putting a generic SQL-rewriting database proxy in front of PostgreSQL is a poor fit for Hindsight's workload and `oh-my-hindsight`'s non-invasive rules:
+1. **Two-way coupling trap**: A proxy either has to internalize Hindsight-specific lifecycle semantics (`LIKE` shard provisioning, intra-group cascade FKs, `pg_catalog` template-diff upgrades, online `embedding_next` `reembed` swaps, and guard triggers), turning the proxy into a parallel re-implementation of Hindsight, **or** Hindsight's DDL and SQL must be rewritten to fit fixed proxy sharding buckets—violating the non-invasive upstream constraint and losing `DROP TABLE` instant space reclamation and zero-migration legacy coexistence.
+2. **PG extension & SQL sensitivity**: Four-arm recall and maintenance rely heavily on PostgreSQL-specific operators (`pgvector` / `vchord` / `pgvectorscale`, `pg_textsearch` / `pgroonga`), generated `tsvector` columns, `unnest(...)` batch CTEs, `SET LOCAL` session toggles, `CONCURRENTLY`, `xmin` checks, and `pg_catalog` introspection, which L7 SQL proxies frequently break or misroute.
+3. **Scale-out evolution without an SQL proxy**: Single-PG sharding isolates indexes, data, and `VACUUM` cleanly with zero extra network hop. When horizontal multi-node scale-out is actually needed later, extending `bank_storage_routes` with a `node_id` / `shard_dsn` (in-process multi-pool routing inside `ShardedPostgresMemories`, or tenant-level PG cells) scales cleanly with native PG fidelity and no SQL-parsing middleware.
 
 ## 4. Routing Metadata & Anti-Split-Brain Design
 
@@ -122,8 +128,8 @@ Because route assignments live in PostgreSQL (`_omh_pg_bank_sharding.bank_storag
   - **Design**:
     - Maintain a per-process `OrderedDict` LRU cache keyed on `(tenant_schema, bank_id)` (e.g. `max_entries = 4096`) with a configurable short TTL (`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`, default `30.0`, aligned with upstream `DEFAULT_BANK_INFO_CACHE_TTL_SECONDS`; `<= 0` disables retention and falls back on miss to a bounded thread-offloaded sync DB lookup for tests/emergencies).
     - Do **not** run background polling loops or `LISTEN/NOTIFY` (note `asyncpg` pool release executes `UNLISTEN *`).
-    - Call `invalidate()` locally on `drop_bank_storage` and route writes, and refresh stale `'shared'` entries inside `async ensure_bank_storage(bank_id)` (which upstream `await`s before bank writes/creations).
-  - **Operational constraint**: Avoid deleting an existing `'shared'` bank and recreating the exact same `bank_id` as `'sharded'` within the TTL window (prefer UUID-style `bank_id`s); otherwise another pod holding a stale `'shared'` cache entry during that window could write to shared tables silently or skip `drop_bank_storage` teardown.
+    - Call `invalidate()` locally on `drop_bank_storage` and route writes, and mark deleted sharded routes with a `'deleted'` tombstone (`table_prefix = NULL`) so concurrent workers recreating a deleted sharded bank never mistake it for a pre-sharding legacy `'shared'` bank.
+  - **Operational constraint**: In Phase 1 (before `#7072`), committed `'shared'` routes remain immutable even after `delete_bank` so another pod holding a stale 30s `'shared'` cache entry can never permanently split writes across shared and sharded tables. Reusing an old deleted `'shared'` `bank_id` stays `'shared'` until Phase 2 removes the cross-process cache (prefer fresh/UUID-style `bank_id`s when migrating off shared storage).
 
 - **Phase 2 (Post Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072) — Direct Async Lookup on Active `conn`, Cache Removed)**:
   - Once upstream exposes `async def table_resolver_for(bank_id, *, conn=None)` and decouples shared-table assumptions (per-bank vector indexes, `list_banks` aggregation, delete cleanup) from synchronous `store_owned_for(bank_id)`:
@@ -182,7 +188,7 @@ For `backend = 'sharded'`, `ensure_bank_storage(bank_id)` runs idempotently insi
 ### 5.3 Teardown (`drop_bank_storage`)
 When deleting a sharded bank, `drop_bank_storage(bank_id)`:
 1. Drops the 8 `<prefix>_*` tables in reverse dependency order (`DROP TABLE IF EXISTS "<schema>"."<prefix>_<table>" CASCADE`), reclaiming disk space immediately without dead-tuple bloat or `VACUUM` overhead.
-2. Deletes the corresponding row from `_omh_pg_bank_sharding.bank_storage_routes` and clears the in-process cache entry.
+2. Marks the corresponding row in `_omh_pg_bank_sharding.bank_storage_routes` with `backend = 'deleted'` (`table_prefix = NULL`, `synced_core_revision = NULL`) and clears the in-process cache entry so subsequent recreation re-shards cleanly.
 
 ## 6. SQL Execution Layer & Upstream Transition Path
 

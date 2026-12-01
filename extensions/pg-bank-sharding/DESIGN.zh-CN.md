@@ -72,10 +72,16 @@ flowchart TD
 ```
 
 ### 混合路由的关键契约
-- **类属性 `store_owned = True`**：使后台维护循环（`engine/maintenance.py`）在继续通过 `banks_needing_consolidation()` 扫描存量共享表 Bank 的同时，也会调用扩展的 `count_consolidation_backlog(...)` 发现分表 Bank 中的待合并记忆。
+- **类属性 `store_owned = False`**：遵循上游混合路由约定（`bank_utils.py`），确保同一个租户 Schema 内同时存在共享与分表 Bank 时，内核 `migrations.py` 保留 `mental_models` 的全文与向量索引不被误删。
 - **实例方法 `store_owned_for(bank_id)`**：
   - 存量 `'shared'` Bank 返回 `False` → 直接委托给内核 `sql_memories()`（`PostgresMemories`），向量索引行为遵循内核 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`。
   - 分表 `'sharded'` Bank 返回 `True` → 内核自动跳过在共享 `memory_units` 表上为其建空局部向量索引，所有 `STORE_TABLES` 的读写与 4 路召回路由到 `<prefix>_*`。
+
+### 架构选型探讨：应用层扩展分表 vs 外挂分库分表 DB Proxy
+从第一性原理出发，在 PostgreSQL 前外套一层通用 SQL 改写式分库分表 Proxy 并不适合 Hindsight 的负载特征与 `oh-my-hindsight` 的非侵入原则：
+1. **双向耦合困境**：使用 Proxy 时，要么 Proxy 必须深度耦合 Hindsight 专属语义（`LIKE` 动态建表、组内级联外键、`pg_catalog` 模板增量同步、`embedding_next` 在线重嵌入与触发器守卫），沦为用另一套中间件重写的半个引擎；要么就必须反过来修改 Hindsight 的建表 DDL 与查询去适配 Proxy 的固定分桶语法——不仅直接违背“不修改 `upstream/hindsight/` 内核”的约束，也丧失了 `DROP TABLE` 物理回收与存量免迁移平滑共存的能力。
+2. **对 PG 原生扩展与复杂 SQL 脆弱**：四路召回和运维大量依赖 `pgvector`/`vchord`/`pg_search`/`pgroonga` 专有操作符、`tsvector` 生成列、`unnest(...)` CTE 批量写、`SET LOCAL` 会话参数、`CONCURRENTLY`、`xmin` 乐观锁以及 `pg_catalog` 自省查询，通用 L7 SQL Proxy 极易在此类语法上解析失败或散射广播退化。
+3. **跨节点演进无需引入 SQL 改写 Proxy**：在单机算力上限内，应用层分表实现了零额外网络跳数与零解析损耗的物理隔离；未来真正突破单台 PG 上限时，只需做**租户级 PG Cell 拆分**，或在 `bank_storage_routes` 增加 `node_id`/`shard_dsn` 由扩展维护**应用层直连多池映射**，即可在不引入 SQL Proxy 的前提下水平扩展。
 
 ## 4. 路由元信息与防脑裂设计
 
@@ -122,8 +128,8 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
   - **实现方案**：
     - 维护按 `(tenant_schema, bank_id)` 分键的进程内 `OrderedDict` LRU 缓存（如 `max_entries = 4096`），并配置可调短 TTL（`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`，默认 `30.0`，对齐上游 `DEFAULT_BANK_INFO_CACHE_TTL_SECONDS`；设 `<= 0` 则关闭缓存，在 miss 时退化为独立线程兜底同步点查，供测试与紧急止血使用）。
     - **不引入** 后台定时轮询或 `LISTEN/NOTIFY`（注意 `asyncpg` 归还连接池时会执行 `UNLISTEN *`）。
-    - 在 `drop_bank_storage` 与路由写入时主动对本进程调用 `invalidate()`；同时利用上游在建库/写入前必先 `await ensure_bank_storage(bank_id)` 的特性，在 `ensure_bank_storage` 中对陈旧 `'shared'` 命中做一次刷新校对。
-  - **运维约束**：避免删除老的 `'shared'` Bank 后在 TTL 窗口内用完全相同的 `bank_id` 立刻重建为 `'sharded'`（生产推荐使用 UUID 类 `bank_id`）；否则另一节点在窗口期内命中陈旧 `'shared'` 缓存，会把新写入静默落入共享表，或跳过 `drop_bank_storage` 删表清理。
+    - 在 `drop_bank_storage` 与路由写入时主动对本进程调用 `invalidate()`，并将已删分片路由改写为 `backend = 'deleted'` 墓碑（清空 `table_prefix`），防止并发 Worker 在删除重建窗口期将其误判为历史 `'shared'` Bank。
+  - **运维约束**：阶段一（`#7072` 合入前）对已提交的 `'shared'` 路由保持不可变（即使删库重建同名 `bank_id` 仍留在共享表，待阶段二取消跨进程缓存后再放开），以彻底避免另一节点在 30s TTL 缓存窗口内静默将新写入劈叉进共享表；需迁出共享表的场景建议使用新的 UUID 类 `bank_id`。
 
 - **阶段二（上游 [#7072](https://github.com/vectorize-io/hindsight/issues/7072) 合入后 —— 复用活跃 `conn` 异步直查，移除路由缓存）**：
   - 待上游开放 `async def table_resolver_for(bank_id, *, conn=None)`，并将共享表假定（局部向量索引、`list_banks` 聚合、删库清理）从同步 `store_owned_for(bank_id)` 解耦后：
@@ -175,7 +181,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 ### 5.3 删表回收（`drop_bank_storage`）
 删除 `'sharded'` Bank 时：
 1. 按依赖逆序执行 `DROP TABLE IF EXISTS "<schema>"."<prefix>_<table>" CASCADE`，物理空间秒级回收，无死元组和 `VACUUM` 残留压力。
-2. 删除 `_omh_pg_bank_sharding.bank_storage_routes` 对应记录并清理进程内缓存。
+2. 将 `_omh_pg_bank_sharding.bank_storage_routes` 对应记录标记为 `backend = 'deleted'`（置空 `table_prefix` 与 `synced_core_revision`）并清理进程内缓存。
 
 ## 6. SQL 执行适配层与上游演进路线
 
