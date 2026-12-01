@@ -211,8 +211,9 @@ Because `upstream/hindsight/` must remain unmodified:
 Instead of hand-authoring per-release migration scripts for every dynamic `<prefix>_*` table:
 
 1. **Revision anchor**: Store the tenant's latest synced core Alembic revision (`"<schema>".alembic_version.version_num`) in `bank_storage_routes.synced_core_revision`. When unchanged on startup, sync is skipped in $O(1)$.
-2. **Reuse `hindsight-ext-composite` lifecycle hook**: Register `migration_hook = "pg_bank_sharding.upgrade:run_migrations_and_sync"` on `ExtensionPackageManifest`. Because `OmhLifecycleBridgeHttpExtension` skips default `run_extension_migrations(...)` when `migration_hook` is provided, the hook should:
-   - First invoke `await run_extension_migrations(manifest.id, ...)` from `hindsight_ext_composite.migrations` to upgrade `_omh_pg_bank_sharding.bank_storage_routes` (reusing the shared `_alembic_env`, `alembic_version_ext_pg_bank_sharding`, and `(0x4F4D48, objid)` advisory lock);
+2. **Reuse `hindsight-ext-composite` lifecycle hook**: Register `migration_hook = "pg_bank_sharding.upgrade:run_migrations_and_sync"` and `migration_schema = "_omh_pg_bank_sharding"` on `ExtensionPackageManifest` (without setting `migration_versions`, as `migration_hook` and `migration_versions` are mutually exclusive in `ExtensionPackageManifest`). Because `OmhLifecycleBridgeHttpExtension` skips default `run_extension_migrations(...)` when `migration_hook` is provided, the hook should:
+   - First invoke `await run_extension_migrations(manifest.id, version_locations=..., schema=manifest.migration_schema, ...)` from `hindsight_ext_composite.migrations` to upgrade `_omh_pg_bank_sharding.bank_storage_routes` (reusing the shared `_alembic_env`, `alembic_version_ext_pg_bank_sharding`, and `(0x4F4D48, objid)` advisory lock);
+   - Reconcile non-default embedding dimensions on empty core `memory_units` and preserve `mental_models` vector indexes when needed (because Phase 1 sets `store_owned = True`, upstream `ensure_embedding_dimension(..., store_owned_memories=True)` skips `memory_units`—leaving new clusters at `vector(384)` even with 768/1536-dim models—and drops `mental_models` vector indexes);
    - Then run the template-diff DDL sync across existing `'sharded'` banks.
 3. **Template-diff DDL sync**: Because core Alembic has already upgraded the 8 template tables in the same schema, an upgrade runner inspects `pg_attribute`, `pg_attrdef`, `pg_constraint`, and `pg_index` comparing `"<schema>"."<table>"` against `"<schema>"."<prefix>_<table>"`:
    - Idempotently adds new columns (including defaults and generated columns such as `search_vector`) via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`.
@@ -226,11 +227,12 @@ Instead of hand-authoring per-release migration scripts for every dynamic `<pref
    - Implement `count_memories_many`, `last_write_at_many`, and `last_document_at_many` for mixed-page `list_banks` rendering.
    - Implement `count_consolidation_backlog` so `engine/maintenance.py` discovers unconsolidated facts across sharded banks.
    - Implement `backend_name_for(bank_id)` (e.g., `"pg_sharded"` for sharded banks, `""` for shared banks) for observability metrics.
-2. **Backup, Restore & Admin CLI Caveats**:
-   - Use PostgreSQL-native `pg_dump` or physical snapshots/PITR for production backups.
-   - **Do NOT run `hindsight-admin restore`** on schemas containing sharded banks, as it truncates and restores only static `BACKUP_TABLES`.
-   - Bank-level export/import (`bank_transfer`) operates through `MemoriesExtension` (`scan_memories` + `begin_retain`) and works transparently across shared and sharded banks.
-   - **`hindsight-admin rename-bank` caveat**: `rename-bank` rewrites `bank_id` across `<tenant_schema>` tables, which does not automatically update `_omh_pg_bank_sharding.bank_storage_routes`. Reject or update `bank_storage_routes` before/during renames for sharded banks.
+2. **Backup, Restore & `hindsight-admin` CLI Compatibility**:
+   - **Backup & Restore (`backup` / `restore`)**: Both operate strictly on static `BACKUP_TABLES` (+ `bank_stats_cache`); `backup` omits `<prefix>_*` and `_omh_pg_bank_sharding.bank_storage_routes`, while `restore` breaks sharded schemas. Use PostgreSQL-native `pg_dump` or physical snapshots/PITR for production backups, and `export-bank` / `import-bank` (`bank_transfer` via `MemoriesExtension`) for portable per-bank transfers.
+   - **`hindsight-admin reembed`**: Hardcoded to static `("memory_units", "mental_models")` (`admin/reembed.py`) and ignores `<prefix>_memory_units` shards. Use the extension's per-shard re-embed subcommand (same `embedding_next` + `CONCURRENTLY` strategy per shard) when changing embedding models or dimensions online.
+   - **`hindsight-admin rename-bank`**: Scans `<tenant_schema>` tables having a `bank_id` column (which rewrites rows inside `<prefix>_*`) but does **not** update `_omh_pg_bank_sharding.bank_storage_routes`. Reject or run through extension-aware rename handling that updates `bank_storage_routes` in the same operation.
+   - **`hindsight-admin run-db-migration`**: Runs core Alembic migrations only and skips `OmhLifecycleBridgeHttpExtension`'s `migration_hook`. Safe when API boots with auto-migration enabled (`run_migrations=True`), whereas deployments setting `HINDSIGHT_API_RUN_MIGRATIONS=false` / `OMH_SKIP_MIGRATIONS=true` with a pre-deploy migration job must invoke the extension migration hook as well.
+   - **Extension-loading requirement & two-layer CLI wrapper (`cli.py` + `/app/omh-bin/hindsight-admin`)**: Upstream commands calling `get_memories()` (`export-bank`, `import-bank`, `repair-bank`, `run-db-migration`) require extension expansion via `omh-bootstrap` (running raw `hindsight-admin` without `omh-bootstrap` falls back to `PostgresMemories`, causing `export-bank` to emit empty archives and `repair-bank` to create unwanted partial vector indexes on shared `memory_units`). Expose sharding maintenance subcommands in `pg_bank_sharding` (`cli.py` / `[project.scripts]`) and add a thin `/app/omh-bin/hindsight-admin` wrapper alongside `hindsight-api` and `hindsight-worker` that passes compatible subcommands through `omh-bootstrap`, delegates `run-db-migration` / `rename-bank` / `reembed` cleanly when `pg_bank_sharding` is enabled, and blocks unsafe `backup` / `restore` calls on sharded schemas without modifying `upstream/hindsight/`.
    - **Standalone `hindsight-worker` startup ordering**: `OmhLifecycleBridgeHttpExtension` runs `migration_hook` inside the HTTP API lifespan, whereas `hindsight-worker` does not mount HTTP lifespan hooks. Route lookups in `router.py` should treat a missing `_omh_pg_bank_sharding.bank_storage_routes` relation (e.g., `UndefinedTableError` if a worker boots before the API runs migrations) gracefully as `'shared'` rather than crashing the worker, while production deployments should ensure migrations/API initialize before workers serve traffic.
 3. **Companion settings for remaining `shared` banks**:
    - Set `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` to a positive threshold so small legacy banks on shared `memory_units` do not accumulate unnecessary partial vector indexes.
@@ -256,7 +258,8 @@ extensions/pg-bank-sharding/
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
 │   ├── router.py            # RouteStore, Phase 1 LRU/TTL cache -> Phase 2 async conn lookup, legacy detection
 │   ├── ddl.py               # LIKE template provisioning, intra-group FKs, vector index, drop
-│   ├── upgrade.py           # synced_core_revision check & pg_catalog template-diff sync
+│   ├── upgrade.py           # synced_core_revision check, dim align, pg_catalog template-diff sync
+│   ├── cli.py               # Extension maintenance CLI (migrate, rename-bank, shard-aware reembed)
 │   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) hybrid dispatcher
 │   ├── _pg_sharded/         # Phase-1 PG SQL adapter (removed once upstream #7072 lands)
 │   └── migrations/
@@ -271,7 +274,7 @@ extensions/pg-bank-sharding/
   pg_bank_sharding = "pg_bank_sharding:MANIFEST"
   ```
   (`docker/Dockerfile` automatically installs every `extensions/*/` package.)
-- **`ExtensionPackageManifest`**: Set `id="pg_bank_sharding"`, `extensions={"memories": "pg_bank_sharding:ShardedPostgresMemories"}`, `migration_versions=...`, `migration_schema="_omh_pg_bank_sharding"`, `migration_hook="pg_bank_sharding.upgrade:run_migrations_and_sync"`, `has_ui=False`.
+- **`ExtensionPackageManifest`**: Set `id="pg_bank_sharding"`, `extensions={"memories": "pg_bank_sharding:ShardedPostgresMemories"}`, `migration_schema="_omh_pg_bank_sharding"`, `migration_hook="pg_bank_sharding.upgrade:run_migrations_and_sync"`, `has_ui=False`. **Omit `migration_versions` and `migration_script_location`** (which are mutually exclusive with `migration_hook` in `ExtensionPackageManifest`); instead pass `version_locations` directly to `run_extension_migrations(...)` inside `run_migrations_and_sync`.
 - **Shared extension infrastructure (`hindsight-ext-composite`)**: `hindsight-ext-composite` is the shared extension infrastructure across all `extensions/*` packages (`scripts/check_extension_hygiene.py` explicitly allows importing `hindsight_ext_composite`). Do **not** ship a custom Alembic `env.py`, `alembic.ini`, or advisory-lock wrapper—reuse `ExtensionPackageManifest`, `omh-bootstrap`, `OmhLifecycleBridgeHttpExtension`, and `run_extension_migrations()` directly.
 - **Hygiene rules enforced by `scripts/check_extension_hygiene.py` & `scripts/check-extension-manifests.py`**:
   1. `ShardedPostgresMemories.alembic_version_locations()` **must return `[]`** (migrations run solely through `OmhLifecycleBridgeHttpExtension` using `alembic_version_ext_pg_bank_sharding`).
@@ -281,13 +284,14 @@ extensions/pg-bank-sharding/
 
 ## 10. Verification & Acceptance Plan
 
-Tests under `extensions/pg-bank-sharding/tests/` should run against `pg0-embedded` (or `OMH_TEST_POSTGRES_URL`) and cover:
+Tests under `extensions/pg-bank-sharding/tests/` run against real PostgreSQL (`pg0-embedded` or `OMH_TEST_POSTGRES_URL`) using upstream's deterministic `mock` LLM provider (`memory_llm_provider="mock"`) and lightweight deterministic `FakeEmbeddings` / `FakeCrossEncoder` (requiring zero external LLM/embedding API keys or heavy ML downloads in slim CI), and cover:
 1. **Legacy preservation**: Pre-existing bank created before extension activation remains `backend = 'shared'` even under `EXT_PG_BANK_SHARDING_MODE=all_new`, and continues reading/writing shared tables.
 2. **Sharded provisioning & concurrency**: Concurrent `ensure_bank_storage` calls for the same new `bank_id` create the 8 `<prefix>_*` tables cleanly with intra-group `ON DELETE CASCADE` FKs, a full-table vector index, zero FK to `banks`, and zero partial indexes added to shared `memory_units`.
 3. **End-to-end memory lifecycle on sharded banks**: `begin_retain` / `RetainSession` → 4-arm `recall_unified` (semantic, BM25, graph, temporal) → `count_consolidation_backlog` & consolidation → `index_pages` / `search_pages_semantic` (`mental_models` / `reflect`) → `apply_edit` & `delete_where` → `delete_document` (cascades chunks/units) → single-unit delete (cascades `unit_entities`/`memory_links`) → `bank_transfer` (`scan_memories` with `entity_ids`) → `delete_bank` (`drop_bank_storage` drops all 8 tables and route row).
-4. **Mixed-tenant, multi-tenant & worker resilience**: Mixed `list_banks` (`shared` + `sharded` in one tenant) reports accurate `fact_count` / `last_write_at` / `last_document_at`; identical `bank_id` values in two tenant schemas resolve to independent routes and tables; lazy pool initialization succeeds under `pg0://` even when `initialize()` runs concurrently with `start_pg0()`.
-5. **Rolling schema upgrade**: Alter a core template table (e.g., add column + index + bump `alembic_version`), run template-diff sync, verify `<prefix>_*` receives the new column/index and subsequent runs short-circuit via `synced_core_revision`.
-6. **Repository CI gates pass**:
+4. **Non-default embedding dimensions**: Run provisioning and `migration_hook` with a non-default dimension (e.g. `FakeEmbeddings(dimension=768)`) while `store_owned = True` to verify empty template `memory_units` and `<prefix>_memory_units` align to `vector(768)` and `mental_models` retains its vector index.
+5. **Mixed-tenant, multi-tenant, dual-process & ASGI lifecycle resilience**: Mixed `list_banks` (`shared` + `sharded` in one tenant) reports accurate `fact_count` / `last_write_at` / `last_document_at`; identical `bank_id` values in two tenant schemas resolve to independent routes and tables; dual independent `ShardedPostgresMemories` / `Router` instances verify cross-process cache refresh, `UndefinedTableError` fallback before API migrations, lazy pool init under `pg0://` (`initialize()` concurrent with `start_pg0()`), and ASGI HTTP lifecycle execution (`OmhLifecycleBridgeHttpExtension` / `migration_hook`).
+6. **Rolling schema upgrade**: Alter a core template table (e.g., add column + index + bump `alembic_version`), run template-diff sync, verify `<prefix>_*` receives the new column/index and subsequent runs short-circuit via `synced_core_revision`.
+7. **Repository CI gates pass**:
    - `uv run pytest` in `extensions/pg-bank-sharding`
    - `python3 scripts/check-extension-manifests.py`
    - `python3 scripts/check_extension_hygiene.py`
