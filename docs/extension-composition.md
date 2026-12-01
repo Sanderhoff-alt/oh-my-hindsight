@@ -57,6 +57,7 @@ Sharing Hindsight's `alembic_version` table breaks when switching packages (e.g.
 2. Run Alembic inside `on_startup()` (via `asyncio.to_thread`) against its resolved target `db_url` with an isolated `version_table="alembic_version_ext_<pkg>"` and `down_revision = None`.
 3. Coordinate multi-replica startup using a two-argument advisory lock `pg_try_advisory_lock(0x4F4D48, objid)` on the target PostgreSQL DB (with `classid=0x4F4D48` isolated from core's `classid=0`).
 4. Never declare cross-DB physical SQL `FOREIGN KEY` constraints to core tables (`banks`, `documents`); store logical `(tenant_schema, bank_id)` columns with indexes instead.
+5. Define both top-level `def upgrade()` and `def downgrade()` in every Alembic revision file (for manual rollback readiness), never escape migration transactions via `op.execute("COMMIT")`, and wrap any `CONCURRENTLY` DDL inside `with op.get_context().autocommit_block():`.
 
 ## 5. Frontend Composition & Runtime Activation
 

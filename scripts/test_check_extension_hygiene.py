@@ -320,6 +320,76 @@ class ExtensionHygieneGateTests(unittest.TestCase):
         self.assertIn("version_table='alembic_version'", mig_violations)
         self.assertIn("external symlink target", mig_violations)
 
+    def test_migration_shape_requires_downgrade_bans_commit_and_requires_autocommit(self) -> None:
+        # Non-migration directory named versions/ under src/ must NOT trigger revision checks
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/api/versions/v1.py",
+            "API_VERSION = 'v1'\n",
+        )
+        # Valid revision with upgrade(), downgrade(), helper called inside autocommit_block,
+        # and postgresql_concurrently=True inside autocommit_block
+        self._write(
+            "extensions/billing/migrations/versions/001_init.py",
+            (
+                "from alembic import op\n"
+                "revision = '001'\n"
+                "down_revision = None\n"
+                "def _create_idx():\n"
+                "    op.create_index('idx_b', 'ext_billing', ['id'], postgresql_concurrently=True)\n"
+                "def upgrade():\n"
+                "    with op.get_context().autocommit_block():\n"
+                "        _create_idx()\n"
+                "def downgrade():\n"
+                "    with op.get_context().autocommit_block():\n"
+                "        op.drop_index('idx_b', 'ext_billing', postgresql_concurrently=True)\n"
+            ),
+        )
+        # Non-migration runtime DB/storage code (e.g. MemoriesExtension) may run
+        # CONCURRENTLY or COMMIT on its own autocommit connection outside Alembic
+        self._write(
+            "extensions/memories/src/hindsight_ext_memories/store.py",
+            (
+                "from sqlalchemy import text\n"
+                "def ensure_bank_storage(conn):\n"
+                "    conn.execute(text('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_m ON ext_mem(id)'))\n"
+                "    conn.execute(text('COMMIT'))\n"
+            ),
+        )
+        self.assertEqual(check_migration_hygiene(self.root), [])
+
+        # Missing sync downgrade (async def rejected), manual COMMIT, and unguarded downgrade CONCURRENTLY
+        self._write(
+            "extensions/billing/migrations/versions/002_bad.py",
+            (
+                "from alembic import op\n"
+                "revision = '002'\n"
+                "down_revision = '001'\n"
+                "def upgrade():\n"
+                "    op.execute('-- comment\\nCOMMIT;')\n"
+                "    with op.get_context().autocommit_block():\n"
+                "        op.create_index('idx_ok', 'ext_billing', ['a'], postgresql_concurrently=True)\n"
+                "async def downgrade():\n"
+                "    op.drop_index('idx_ok', 'ext_billing', postgresql_concurrently=True)\n"
+            ),
+        )
+        # op.execute(text(...)) in src/ must still be caught while conn.execute(text(...)) passes
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/bad_op.py",
+            (
+                "import sqlalchemy as sa\n"
+                "from alembic import op\n"
+                "def run_bad():\n"
+                "    op.execute(sa.text('COMMIT'))\n"
+                "    op.execute(sa.text('CREATE INDEX CONCURRENTLY idx_x ON ext_billing(id)'))\n"
+            ),
+        )
+        violations = "\n".join(check_migration_hygiene(self.root))
+        self.assertIn("downgrade()", violations)
+        self.assertIn("manual execute('COMMIT') is forbidden", violations)
+        self.assertIn("CONCURRENTLY DDL at line(s) 9", violations)
+        self.assertIn("bad_op.py:4: manual execute('COMMIT') is forbidden", violations)
+        self.assertIn("bad_op.py:5: CONCURRENTLY DDL at line(s) 5", violations)
+
 
 if __name__ == "__main__":
     unittest.main()
