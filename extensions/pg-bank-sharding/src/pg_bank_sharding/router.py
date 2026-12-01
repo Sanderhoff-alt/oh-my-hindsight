@@ -372,11 +372,14 @@ class RouteStore:
             None,
         )
         if row is None:
+            self.cache.invalidate(tenant_schema, bank_id)
             return None, False
         if row["backend"] == "deleted":
             self.cache.invalidate(tenant_schema, bank_id)
             return None, True
-        return self._row_to_route(tenant_schema, bank_id, row), False
+        route = self._row_to_route(tenant_schema, bank_id, row)
+        self._cache_if_committed(conn, route)
+        return route, False
 
     async def ensure_route(
         self,
@@ -638,7 +641,7 @@ class RouteStore:
 
         executor = self._get_sync_executor()
         try:
-            result = executor.submit(self._sync_query_route, db_url, tenant_schema, bank_id).result(timeout=2.5)
+            result = executor.submit(self._sync_query_route, db_url, tenant_schema, bank_id).result(timeout=4.5)
         except (FuturesTimeoutError, psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             err = StoreWriteUnavailable(f"Routing lookup temporarily unavailable for bank {bank_id!r}: {exc}")
             err.retry_after = 5

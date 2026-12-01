@@ -311,6 +311,12 @@ async def test_route_store_lifecycle_legacy_isolation_and_sync_lookup(
             assert cached_store.get_route_sync("tenant_a", "never_created_bank") is None
             assert sync_calls == 1
 
+            # get_route_or_tombstone must refresh a stale negative cache entry immediately in-process
+            cached_store.cache.put_missing("tenant_a", "shared_name")
+            found_route, is_del = await cached_store.get_route_or_tombstone(conn, "tenant_a", "shared_name")
+            assert found_route == route_a and is_del is False
+            assert cached_store.cache.get("tenant_a", "shared_name") == route_a
+
             # Persistent psycopg2 connection is reused across distinct bank misses
             assert cached_store.get_route_sync("tenant_a", "shared_name") == route_a
             conn_after_first = cached_store._sync_conn

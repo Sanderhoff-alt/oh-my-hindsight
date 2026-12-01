@@ -614,6 +614,39 @@ def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_
                 )
                 is True
             )
+
+            # 4. During active shard reembed (hindsight_reembed trigger present), skip vector index rebuild
+            monkeypatch.undo()
+            await conn.execute(
+                f'ALTER TABLE "public"."{empty_route.table_prefix}_memory_units" '
+                "ADD COLUMN IF NOT EXISTS embedding_next vector(768)"
+            )
+            await conn.execute(
+                "CREATE OR REPLACE FUNCTION public._test_noop_reembed_trig() RETURNS trigger AS $$ "
+                "BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql"
+            )
+            await conn.execute(
+                f'CREATE TRIGGER hindsight_reembed BEFORE INSERT OR UPDATE ON "public"."{empty_route.table_prefix}_memory_units" '
+                "FOR EACH ROW EXECUTE FUNCTION public._test_noop_reembed_trig()"
+            )
+            assert (
+                await shard_tables_and_vector_index_ready(
+                    conn,
+                    "public",
+                    empty_route.table_prefix,
+                    expected_dimension=768,
+                )
+                is True
+            )
+            await provision_bank_tables(conn, empty_route, embedding_dimension=768)
+            recreated_idxs = await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename = $1 AND indexdef LIKE '%(embedding%'
+                """,
+                f"{empty_route.table_prefix}_memory_units",
+            )
+            assert len(recreated_idxs) == 0
         finally:
             await conn.close()
 

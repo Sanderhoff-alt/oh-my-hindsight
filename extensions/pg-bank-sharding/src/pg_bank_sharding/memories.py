@@ -91,9 +91,11 @@ from pg_bank_sharding.retain_session import (
     delete_document_with_cleanup,
     delete_units_with_cleanup,
     encode_document_metadata,
+    pack_stored_retain_params,
     parse_document_metadata,
     persist_sharded_facts,
     resolve_exact_entities,
+    unpack_stored_retain_params,
 )
 from pg_bank_sharding.router import (
     ROUTES_TABLE,
@@ -468,18 +470,7 @@ class ShardedPostgresMemories(MemoriesExtension):
                 existing, is_deleted = await self._route_store.get_route_or_tombstone(
                     rconn, tenant_schema, bank_id
                 )
-                if existing is not None and not existing.is_sharded:
-                    # A previously deleted shared bank retains its old 'shared' route because upstream only
-                    # invokes drop_bank_storage when store_owned_for() is True; re-allocate once `banks` is gone.
-                    in_core = await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
-                    if not in_core and self._sharding_config.should_shard_new_bank(tenant_schema):
-                        await self._route_store.delete_route(rconn, tenant_schema, bank_id)
-                        route = await self._route_store.ensure_route(
-                            rconn, tenant_schema, bank_id, in_core_banks=False
-                        )
-                    else:
-                        route = existing
-                elif existing is not None:
+                if existing is not None:
                     route = existing
                 else:
                     in_core = False if is_deleted else await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
@@ -1431,7 +1422,8 @@ class ShardedPostgresMemories(MemoriesExtension):
             ops = self._ops_for(None, fq_table, route)
             docs_table = fq_table("documents")
             chunks_table = fq_table("chunks")
-            retain_params, _, file_storage_key = parse_document_metadata(metadata)
+            retain_params, attachment_filenames, file_storage_key = parse_document_metadata(metadata)
+            stored_retain_params = pack_stored_retain_params(retain_params, attachment_filenames)
             stored_body = original_text if keep_chunk_text else None
 
             async with conn.transaction():
@@ -1476,7 +1468,7 @@ class ShardedPostgresMemories(MemoriesExtension):
                     bank_id,
                     stored_body,
                     content_hash,
-                    json.dumps(retain_params) if retain_params else None,
+                    stored_retain_params,
                     list(tags or []),
                     file_storage_key,
                     file_original_name or None,
@@ -1576,13 +1568,15 @@ class ShardedPostgresMemories(MemoriesExtension):
             )
             out: dict[str, dict] = {}
             for row in rows:
+                clean_retain_params, attachment_filenames = unpack_stored_retain_params(row["retain_params"])
                 out[row["id"]] = {
                     "id": row["id"],
                     "content_hash": row["content_hash"] or "",
                     "tags": list(row["tags"] or []),
-                    "retain_params": row["retain_params"],
+                    "retain_params": clean_retain_params,
                     "metadata": encode_document_metadata(
-                        row["retain_params"],
+                        clean_retain_params,
+                        attachment_filenames=attachment_filenames,
                         file_storage_key=row["file_storage_key"],
                     ),
                     "file_storage_key": row["file_storage_key"],

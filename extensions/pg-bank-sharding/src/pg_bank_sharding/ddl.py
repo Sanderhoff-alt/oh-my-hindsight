@@ -579,7 +579,17 @@ async def shard_tables_and_vector_index_ready(
                   AND NOT a.attisdropped
                   AND a.atttypmod > 0
                 LIMIT 1
-            ) AS embedding_dim
+            ) AS embedding_dim,
+            EXISTS (
+                SELECT 1
+                FROM pg_trigger tg
+                JOIN pg_class t ON t.oid = tg.tgrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                WHERE n.nspname = $1
+                  AND t.relname = $3
+                  AND tg.tgname = 'hindsight_reembed'
+                  AND NOT tg.tgisinternal
+            ) AS is_reembedding
         """,
         schema,
         candidates,
@@ -588,7 +598,7 @@ async def shard_tables_and_vector_index_ready(
     )
     if row is None or int(row["table_count"] or 0) != len(SHARD_TABLE_ORDER):
         return False
-    if not bool(row["has_vector_idx"]):
+    if not bool(row["has_vector_idx"]) and not bool(row["is_reembedding"]):
         resolved_ext = await detect_vector_extension_async(conn, configured_vector_extension())
         min_rows = minimum_rows_for_index(resolved_ext)
         if min_rows <= 0:
@@ -666,13 +676,32 @@ async def provision_bank_tables(
                 concurrently=False,
             )
 
-        await ensure_shard_vector_index(
-            conn,
-            schema,
-            prefix,
-            vector_extension=vector_extension,
-            concurrently=False,
+        reembed_active = bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_trigger tg
+                    JOIN pg_class t ON t.oid = tg.tgrelid
+                    JOIN pg_namespace n ON n.oid = t.relnamespace
+                    WHERE n.nspname = $1
+                      AND t.relname = $2
+                      AND tg.tgname = 'hindsight_reembed'
+                      AND NOT tg.tgisinternal
+                )
+                """,
+                schema,
+                f"{prefix}_memory_units",
+            )
         )
+        if not reembed_active:
+            await ensure_shard_vector_index(
+                conn,
+                schema,
+                prefix,
+                vector_extension=vector_extension,
+                concurrently=False,
+            )
 
     if conn.is_in_transaction():
         await _provision()

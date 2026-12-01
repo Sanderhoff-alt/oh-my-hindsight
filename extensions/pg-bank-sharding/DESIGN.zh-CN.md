@@ -128,8 +128,8 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
   - **实现方案**：
     - 维护按 `(tenant_schema, bank_id)` 分键的进程内 `OrderedDict` LRU 缓存（如 `max_entries = 4096`），并配置可调短 TTL（`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`，默认 `30.0`，对齐上游 `DEFAULT_BANK_INFO_CACHE_TTL_SECONDS`；设 `<= 0` 则关闭缓存，在 miss 时退化为独立线程兜底同步点查，供测试与紧急止血使用）。
     - **不引入** 后台定时轮询或 `LISTEN/NOTIFY`（注意 `asyncpg` 归还连接池时会执行 `UNLISTEN *`）。
-    - 在 `drop_bank_storage` 与路由写入时主动对本进程调用 `invalidate()`；同时利用上游在建库/写入前必先 `await ensure_bank_storage(bank_id)` 的特性，在 `ensure_bank_storage` 中对陈旧 `'shared'` 命中做一次刷新校对。
-  - **运维约束**：避免删除老的 `'shared'` Bank 后在 TTL 窗口内用完全相同的 `bank_id` 立刻重建为 `'sharded'`（生产推荐使用 UUID 类 `bank_id`）；否则另一节点在窗口期内命中陈旧 `'shared'` 缓存，会把新写入静默落入共享表，或跳过 `drop_bank_storage` 删表清理。
+    - 在 `drop_bank_storage` 与路由写入时主动对本进程调用 `invalidate()`，并将已删分片路由改写为 `backend = 'deleted'` 墓碑（清空 `table_prefix`），防止并发 Worker 在删除重建窗口期将其误判为历史 `'shared'` Bank。
+  - **运维约束**：阶段一（`#7072` 合入前）对已提交的 `'shared'` 路由保持不可变（即使删库重建同名 `bank_id` 仍留在共享表，待阶段二取消跨进程缓存后再放开），以彻底避免另一节点在 30s TTL 缓存窗口内静默将新写入劈叉进共享表；需迁出共享表的场景建议使用新的 UUID 类 `bank_id`。
 
 - **阶段二（上游 [#7072](https://github.com/vectorize-io/hindsight/issues/7072) 合入后 —— 复用活跃 `conn` 异步直查，移除路由缓存）**：
   - 待上游开放 `async def table_resolver_for(bank_id, *, conn=None)`，并将共享表假定（局部向量索引、`list_banks` 聚合、删库清理）从同步 `store_owned_for(bank_id)` 解耦后：
@@ -181,7 +181,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 ### 5.3 删表回收（`drop_bank_storage`）
 删除 `'sharded'` Bank 时：
 1. 按依赖逆序执行 `DROP TABLE IF EXISTS "<schema>"."<prefix>_<table>" CASCADE`，物理空间秒级回收，无死元组和 `VACUUM` 残留压力。
-2. 删除 `_omh_pg_bank_sharding.bank_storage_routes` 对应记录并清理进程内缓存。
+2. 将 `_omh_pg_bank_sharding.bank_storage_routes` 对应记录标记为 `backend = 'deleted'`（置空 `table_prefix` 与 `synced_core_revision`）并清理进程内缓存。
 
 ## 6. SQL 执行适配层与上游演进路线
 

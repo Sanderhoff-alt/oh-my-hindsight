@@ -101,6 +101,49 @@ def encode_document_metadata(
     return out
 
 
+_ATTACHMENT_FILENAMES_META_KEY = "__omh_attachment_filenames"
+
+
+def pack_stored_retain_params(
+    retain_params: dict | None,
+    attachment_filenames: dict[str, str] | None = None,
+) -> str | None:
+    """Serialize ``retain_params`` plus sharded ``attachment_filenames`` for ``documents.retain_params``."""
+    packed = dict(retain_params) if retain_params else {}
+    if attachment_filenames:
+        clean_names = {str(k): str(v) for k, v in attachment_filenames.items() if k and v}
+        if clean_names:
+            packed[_ATTACHMENT_FILENAMES_META_KEY] = clean_names
+    return json.dumps(packed) if packed else None
+
+
+def unpack_stored_retain_params(raw_retain_params: Any) -> tuple[Any, dict[str, str]]:
+    """Separate public ``retain_params`` from internal ``attachment_filenames`` read from ``documents``."""
+    if not raw_retain_params:
+        return None, {}
+    if isinstance(raw_retain_params, str):
+        try:
+            decoded = json.loads(raw_retain_params)
+        except ValueError:
+            return raw_retain_params, {}
+        parsed = dict(decoded) if isinstance(decoded, dict) else None
+    elif isinstance(raw_retain_params, dict):
+        parsed = dict(raw_retain_params)
+    else:
+        return raw_retain_params, {}
+    if parsed is None:
+        return raw_retain_params, {}
+    raw_names = parsed.pop(_ATTACHMENT_FILENAMES_META_KEY, None)
+    names = (
+        {str(k): str(v) for k, v in raw_names.items() if k and v}
+        if isinstance(raw_names, dict)
+        else {}
+    )
+    if not parsed:
+        return None, names
+    return (json.dumps(parsed) if isinstance(raw_retain_params, str) else parsed), names
+
+
 async def resolve_exact_entities(
     conn: Any,
     fq_table: Callable[[str], str],
@@ -599,35 +642,35 @@ class ShardedRetainSession(RetainSession):
         entity_lookup = str(getattr(get_config(), "retain_entity_lookup", "full") or "full")
         sem_thresh = float(getattr(get_config(), "semantic_link_min_similarity", 0.5))
 
-        # Precompute ANN links outside the main write transaction using unit_ids already assigned
+        # Precompute ANN links outside the main write transaction using one shared connection.
         ann_by_doc: dict[str, list[tuple]] = {}
-        for doc_id in self._doc_order:
-            doc = self._docs[doc_id]
-            if not doc.facts:
-                continue
-            unit_ids = [str(f.unit_id) for f in doc.facts]
-            embeddings = [f.embedding for f in doc.facts]
-            fact_types = [f.fact_type for f in doc.facts]
-            try:
-                async with acquire_with_retry(backend) as ann_conn:
-                    ann_by_doc[doc_id] = await sharded_links.compute_semantic_links_ann(
-                        ann_conn,
-                        self._bank_id,
-                        unit_ids,
-                        embeddings,
-                        fact_types=fact_types,
-                        threshold=sem_thresh,
-                        fq_table=fq_table,
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to precompute sharded semantic ANN links for bank=%s document=%s: %s",
-                    self._bank_id,
-                    doc_id,
-                    exc,
-                    exc_info=True,
-                )
-                ann_by_doc[doc_id] = []
+        docs_with_facts = [doc_id for doc_id in self._doc_order if self._docs[doc_id].facts]
+        if docs_with_facts:
+            async with acquire_with_retry(backend) as ann_conn:
+                for doc_id in docs_with_facts:
+                    doc = self._docs[doc_id]
+                    unit_ids = [str(f.unit_id) for f in doc.facts]
+                    embeddings = [f.embedding for f in doc.facts]
+                    fact_types = [f.fact_type for f in doc.facts]
+                    try:
+                        ann_by_doc[doc_id] = await sharded_links.compute_semantic_links_ann(
+                            ann_conn,
+                            self._bank_id,
+                            unit_ids,
+                            embeddings,
+                            fact_types=fact_types,
+                            threshold=sem_thresh,
+                            fq_table=fq_table,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to precompute sharded semantic ANN links for bank=%s document=%s: %s",
+                            self._bank_id,
+                            doc_id,
+                            exc,
+                            exc_info=True,
+                        )
+                        ann_by_doc[doc_id] = []
 
         unit_ids_out: dict[str, list[str]] = {}
         total_new_entities = 0
@@ -662,7 +705,8 @@ class ShardedRetainSession(RetainSession):
                                 conn, ops, fq_table, self._bank_id, doc.replace_chunk_ids
                             )
 
-                    retain_params, _, _ = parse_document_metadata(doc.metadata)
+                    retain_params, attachment_filenames, _ = parse_document_metadata(doc.metadata)
+                    stored_retain_params = pack_stored_retain_params(retain_params, attachment_filenames)
                     stored_body = doc.document_body if store_doc_text else None
                     preserved_created = existing_row["created_at"] if existing_row else None
 
@@ -688,7 +732,7 @@ class ShardedRetainSession(RetainSession):
                         self._bank_id,
                         stored_body,
                         doc.content_hash,
-                        json.dumps(retain_params) if retain_params else None,
+                        stored_retain_params,
                         doc.tags,
                         preserved_created,
                         doc.tags_explicit,

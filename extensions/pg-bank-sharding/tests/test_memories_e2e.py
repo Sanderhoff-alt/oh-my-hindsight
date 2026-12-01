@@ -946,7 +946,7 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
         )
         rc = RequestContext(internal=True)
 
-        # 0. Deleted shared bank must be re-evaluated and sharded when recreated under MODE=all_new
+        # 0. Phase-1 Choice B: deleted 'shared' route stays 'shared' on same-id recreation (no cross-worker split-brain)
         mem_none = await _make_engine(pg_db_url, mode="none", dim=384)
         get_memories().set_context(mem_none._ext_ctx)
         try:
@@ -962,11 +962,11 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
         try:
             await mem.retain_batch_async(
                 "recreate-shared-bank",
-                [{"content": "Deleted shared bank recreated under all_new gets sharded."}],
+                [{"content": "Deleted shared bank recreated in Phase 1 remains safely routed to shared."}],
                 document_id="doc-recreate-shared",
                 request_context=rc,
             )
-            assert get_memories().store_owned_for("recreate-shared-bank") is True
+            assert get_memories().store_owned_for("recreate-shared-bank") is False
 
             await mem.retain_batch_async(
                 "tombstone-bank",
@@ -1081,14 +1081,23 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
             finally:
                 await conn.close()
 
-            # 2b. Re-ingesting/appending without file metadata preserves existing file_original_name & file_content_type
+            # 2b. Re-ingesting/appending preserves file metadata AND attachment_filenames via put_document & RetainSession
+            from hindsight_api.engine.memories.base import (
+                RetainDocumentPart,
+                document_attachment_filenames,
+                document_record_metadata,
+            )
+
             await store.put_document(
                 bank_id="tombstone-bank",
                 document_id="doc-file-meta",
                 content_hash="hash-file-1",
                 original_text="Initial upload body.",
                 chunk_texts=["Initial upload body."],
-                metadata={"file_storage_key": "files/upload.pdf"},
+                metadata={
+                    **document_record_metadata({"context": "upload-ctx"}, {"att1": "diagram.png"}),
+                    "file_storage_key": "files/upload.pdf",
+                },
                 file_original_name="report.pdf",
                 file_content_type="application/pdf",
             )
@@ -1098,6 +1107,7 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
                 content_hash="hash-file-2",
                 original_text="Appended upload body.",
                 chunk_texts=["Appended upload body."],
+                metadata=document_record_metadata({"context": "upload-ctx"}, {"att1": "diagram.png"}),
                 file_original_name="",
                 file_content_type="",
             )
@@ -1106,6 +1116,27 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
             assert preserved_doc["file_storage_key"] == "files/upload.pdf"
             assert preserved_doc["file_original_name"] == "report.pdf"
             assert preserved_doc["file_content_type"] == "application/pdf"
+            assert document_attachment_filenames(preserved_doc) == {"att1": "diagram.png"}
+            assert "__omh_attachment_filenames" not in str(preserved_doc.get("retain_params") or "")
+
+            from hindsight_api.config import get_config
+
+            sess = await store.begin_retain(bank_id="tombstone-bank", config=get_config())
+            await sess.add(
+                RetainDocumentPart(
+                    document_id="doc-sess-att",
+                    document_body="Session attachment doc.",
+                    content_hash="hash-sess-1",
+                    chunk_offset=0,
+                    chunk_texts=["Session attachment doc."],
+                    metadata=document_record_metadata(None, {"att2": "chart.webp"}),
+                )
+            )
+            await sess.commit()
+            sess_doc = await store.get_document_record(bank_id="tombstone-bank", document_id="doc-sess-att")
+            assert sess_doc is not None
+            assert sess_doc["retain_params"] is None
+            assert document_attachment_filenames(sess_doc) == {"att2": "chart.webp"}
         finally:
             await _cleanup_engine(mem)
 
