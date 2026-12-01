@@ -6,6 +6,15 @@
  */
 
 import { NextResponse, type NextRequest } from "next/server";
+import {
+  EXTENSION_MIDDLEWARES,
+  filterEnabledMiddlewareEntries,
+  type ExtensionMiddlewareContext,
+  type ExtensionMiddlewareHandler,
+} from "./middleware-registry";
+import { parseEnabledExtensions } from "./runtime-config";
+
+export type { ExtensionMiddlewareContext, ExtensionMiddlewareHandler };
 
 export const DATAPLANE_AUTH_HEADER = "x-omh-dataplane-authorization";
 
@@ -88,16 +97,6 @@ export function finalizeExtensionMiddlewareResponse(
   return response;
 }
 
-export interface ExtensionMiddlewareContext {
-  appPathname: string;
-  intlMiddleware: (request: NextRequest) => NextResponse | Promise<NextResponse>;
-}
-
-export type ExtensionMiddlewareHandler = (
-  request: NextRequest,
-  context: ExtensionMiddlewareContext
-) => NextResponse | null | undefined | Promise<NextResponse | null | undefined>;
-
 const HANDLER_KEY = Symbol.for("omh.extensionMiddlewareHandler");
 
 type GlobalWithMiddleware = typeof globalThis & {
@@ -112,10 +111,23 @@ export async function runExtensionMiddleware(
   request: NextRequest,
   context: ExtensionMiddlewareContext
 ): Promise<NextResponse | null> {
-  const handler = (globalThis as GlobalWithMiddleware)[HANDLER_KEY];
-  if (!handler) {
+  const explicitHandler = (globalThis as GlobalWithMiddleware)[HANDLER_KEY];
+  if (explicitHandler) {
+    const result = await explicitHandler(request, context);
+    return result ?? null;
+  }
+
+  if (EXTENSION_MIDDLEWARES.length === 0) {
     return null;
   }
-  const result = await handler(request, context);
-  return result ?? null;
+
+  const enabled = parseEnabledExtensions(process.env.OMH_ENABLED_EXTENSIONS);
+  const active = filterEnabledMiddlewareEntries(EXTENSION_MIDDLEWARES, enabled);
+  for (const entry of active) {
+    const result = await entry.handler(request, context);
+    if (result) {
+      return result;
+    }
+  }
+  return null;
 }

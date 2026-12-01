@@ -472,7 +472,7 @@ class CompositeOperationValidator(_CompositeLifecycleMixin, OperationValidatorEx
             any_modified = True
             next_indices: list[int] = []
             next_items: list[Any] = []
-            for orig_idx, item, review in zip(surviving_indices, surviving_items, resolved):
+            for orig_idx, item, review in zip(surviving_indices, surviving_items, resolved, strict=True):
                 if not review.keep:
                     final_reviews[orig_idx] = MemoryReview(keep=False, tags=None)
                     continue

@@ -8,6 +8,9 @@
 
 import type { ComponentType } from "react";
 import type { LucideIcon } from "lucide-react";
+import { isExtensionEnabled, parseEnabledExtensions } from "./runtime-config";
+
+export { isExtensionEnabled, parseEnabledExtensions };
 
 export interface BankExtensionTab {
   id: `ext-${string}`;
@@ -45,27 +48,6 @@ export const GLOBAL_EXTENSION_PAGES: GlobalExtensionPage[] = [];
  * Defaults to `[extensionId]` when an extension is enabled in OMH_ENABLED_EXTENSIONS.
  */
 export const EXTENSION_PROXY_PREFIXES: Record<string, string[]> = {};
-
-export function parseEnabledExtensions(raw: string | undefined): string[] {
-  if (!raw || !raw.trim()) return [];
-  const seen = new Set<string>();
-  const ordered: string[] = [];
-  for (const part of raw.split(",")) {
-    const id = part.trim();
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      ordered.push(id);
-    }
-  }
-  return ordered;
-}
-
-export function isExtensionEnabled(
-  extensionId: string,
-  enabledExtensions: readonly string[]
-): boolean {
-  return enabledExtensions.includes(extensionId);
-}
 
 export function resolveExtensionLabel(
   label: string | Record<string, string>,

@@ -29,7 +29,16 @@ EXCLUDED_DIRS = frozenset(
 )
 FRONTEND_FILE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"})
 DEFAULT_FRONTEND_SHARED_STEMS = frozenset(
-    {"auth", "registry", "runtime", "header-links", "middleware-hook"}
+    {
+        "auth",
+        "registry",
+        "runtime",
+        "runtime-config",
+        "header-links",
+        "middleware-hook",
+        "middleware-registry",
+        "token-resolvers",
+    }
 )
 BASELINE_CORE_TABLES = frozenset(
     {
@@ -726,7 +735,7 @@ def _check_migration_ast(
                         if err:
                             violations.append(err)
             elif isinstance(node, ast.Dict):
-                for key, val in zip(node.keys, node.values):
+                for key, val in zip(node.keys, node.values, strict=False):
                     if isinstance(key, ast.Constant) and key.value == "version_table":
                         err = _validate_version_table_expr(val, rel_file, node.lineno)
                         if err:
@@ -765,7 +774,7 @@ def _env_sets_version_table(tree: ast.AST, call_node: ast.Call) -> bool:
         ):
             return True
         if isinstance(node, ast.Dict):
-            for k, v in zip(node.keys, node.values):
+            for k, v in zip(node.keys, node.values, strict=False):
                 if isinstance(k, ast.Constant) and k.value == "version_table":
                     if not (isinstance(v, ast.Constant) and v.value is None):
                         return True

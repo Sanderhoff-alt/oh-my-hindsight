@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-当前仓库仅完成基础骨架与规范文档搭建，尚未实现具体扩展包或胶水代码。项目正处于早期架构演进阶段，可能进行破坏性调整，暂不考虑向后兼容性。
+当前已完成共享基础设施层建设——包括 [`hindsight-ext-composite`](extensions/hindsight-ext-composite/README.zh-CN.md)（`omh-bootstrap`、6 类组合包装器、后置 `pg0` 生命周期桥与独立 PG 迁移底座）、Control Plane 前端切口与 `/api/ext` 代理 Overlay、统一 Docker 打包、上游同步检查及 CI 卫生门禁。`extensions/` 下暂未落地具体业务扩展包，项目仍处于演进期，暂不承诺向后兼容性。
 
 ## 适配基线
 

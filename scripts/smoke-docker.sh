@@ -134,10 +134,12 @@ verify_standalone() {
   local image="$1"
   echo "[smoke-docker] Verifying standalone image: ${image}"
 
-  # Verify PATH prioritizes omh-bin wrapper and omh-bootstrap invokes hindsight-api cleanly.
+  # Verify PATH prioritizes omh-bin wrappers and omh-bootstrap invokes hindsight-api/worker cleanly.
   docker run --rm --entrypoint /bin/bash "${image}" -c '
     test "$(command -v hindsight-api)" = "/app/omh-bin/hindsight-api" &&
+    test "$(command -v hindsight-worker)" = "/app/omh-bin/hindsight-worker" &&
     hindsight-api --help >/dev/null &&
+    hindsight-worker --help >/dev/null &&
     python -c "import hindsight_api, hindsight_ext_composite"
   '
 

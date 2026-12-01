@@ -6,7 +6,14 @@
  * request-scoped credential is available.
  */
 
-export type DataplaneTokenResolver = () => string | undefined | Promise<string | undefined>;
+import { parseEnabledExtensions } from "./runtime-config";
+import {
+  DATAPLANE_TOKEN_RESOLVERS,
+  filterEnabledTokenResolvers,
+  type DataplaneTokenResolver,
+} from "./token-resolvers";
+
+export type { DataplaneTokenResolver };
 
 const OMH_INTERCEPTOR_FN = Symbol.for("omh.interceptorFn");
 const OMH_BASE_FETCH = Symbol.for("omh.baseFetch");
@@ -46,6 +53,16 @@ export async function resolveDataplaneAuthHeader(defaultApiKey?: string): Promis
     const token = normalizeBearer(await customResolver());
     if (token) {
       return token.includes(" ") ? token : `Bearer ${token}`;
+    }
+  }
+
+  if (DATAPLANE_TOKEN_RESOLVERS.length > 0) {
+    const enabled = parseEnabledExtensions(process.env.OMH_ENABLED_EXTENSIONS);
+    for (const entry of filterEnabledTokenResolvers(DATAPLANE_TOKEN_RESOLVERS, enabled)) {
+      const token = normalizeBearer(await entry.resolver());
+      if (token) {
+        return token.includes(" ") ? token : `Bearer ${token}`;
+      }
     }
   }
 

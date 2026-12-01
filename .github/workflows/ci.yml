@@ -23,6 +23,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Run Python lint check (ruff)
+        run: uvx ruff check --isolated --select E,F,W,B --ignore E501 extensions scripts
       - name: Run non-invasive compliance audit
         run: bash ci/audit-non-invasive.sh
       - name: Run patch-drift and upstream sync checks

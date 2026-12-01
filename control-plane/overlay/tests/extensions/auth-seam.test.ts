@@ -14,6 +14,7 @@ import {
   resolveDataplaneAuthHeader,
   resolveDataplaneHeaders,
 } from "@/extensions/auth";
+import { DATAPLANE_TOKEN_RESOLVERS } from "@/extensions/token-resolvers";
 import {
   DATAPLANE_URL,
   USER_AGENT,
@@ -28,6 +29,7 @@ describe("Seam 1: per-request auth pass-through in hindsight-client", () => {
 
   beforeEach(() => {
     mockRequestHeaders.clear();
+    DATAPLANE_TOKEN_RESOLVERS.length = 0;
     registerDataplaneTokenResolver(undefined);
     fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() =>
       Promise.resolve(
@@ -42,6 +44,7 @@ describe("Seam 1: per-request auth pass-through in hindsight-client", () => {
   afterEach(() => {
     fetchSpy.mockRestore();
     mockRequestHeaders.clear();
+    DATAPLANE_TOKEN_RESOLVERS.length = 0;
     registerDataplaneTokenResolver(undefined);
     vi.unstubAllEnvs();
   });
@@ -101,5 +104,18 @@ describe("Seam 1: per-request auth pass-through in hindsight-client", () => {
     await globalThis.fetch("https://example.com/webhook");
     const [, extInit] = fetchSpy.mock.calls[2] as [string, RequestInit | undefined];
     expect(new Headers(extInit?.headers).get("authorization")).toBeNull();
+  });
+
+  it("evaluates DATAPLANE_TOKEN_RESOLVERS gated by OMH_ENABLED_EXTENSIONS", async () => {
+    DATAPLANE_TOKEN_RESOLVERS.push({
+      extensionId: "oidc-auth",
+      resolver: async () => "node-exchanged-token",
+    });
+
+    vi.stubEnv("OMH_ENABLED_EXTENSIONS", "");
+    expect(await resolveDataplaneAuthHeader("fallback-key")).toBe("Bearer fallback-key");
+
+    vi.stubEnv("OMH_ENABLED_EXTENSIONS", "oidc-auth");
+    expect(await resolveDataplaneAuthHeader("fallback-key")).toBe("Bearer node-exchanged-token");
   });
 });

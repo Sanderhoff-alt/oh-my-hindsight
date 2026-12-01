@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import os
 import subprocess
 import sys
@@ -11,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from hindsight_ext_composite.bootstrap import (
+    BRIDGE_HTTP_CLASS,
     BootstrapError,
     main as bootstrap_main,
     prepare_environment,
@@ -77,11 +77,29 @@ def test_manifest_validation_rejects_bad_inputs() -> None:
     with pytest.raises(ManifestError, match="unknown extension point"):
         ExtensionPackageManifest(id="good", extensions={"bogus": "mod:Cls"})
 
-    with pytest.raises(ManifestError, match="module.path:ClassName"):
+    with pytest.raises(ManifestError, match="module.path:attr"):
         ExtensionPackageManifest(id="good", extensions={"http": "not_a_class_path"})
 
     with pytest.raises(ManifestError, match="duplicate extension point"):
         ExtensionPackageManifest(id="good", extensions={"http": "a:B", "HTTP": "c:D"})
+
+    with pytest.raises(ManifestError, match="migration_versions"):
+        ExtensionPackageManifest(id="good", migration_versions="bad_ref")
+
+    with pytest.raises(ManifestError, match="cannot combine migration_hook"):
+        ExtensionPackageManifest(
+            id="good",
+            migration_versions="a:DIRS",
+            migration_hook="a:migrate",
+        )
+
+    m_mig = ExtensionPackageManifest(
+        id="good",
+        migration_versions="pkg.migrations:VERSIONS",
+        migration_schema="ext_good",
+    )
+    assert m_mig.has_migrations is True
+    assert m_mig.migration_schema == "ext_good"
 
 
 def test_discover_manifests_supports_instances_callables_and_rejects_duplicates(
@@ -126,7 +144,15 @@ def test_bootstrap_zero_one_and_multi_expansion_with_dependency_order() -> None:
     assert active0 == []
     assert env0["HINDSIGHT_API_HTTP_EXTENSION"] == "custom:Http"
 
-    # 1 enabled -> direct class, no Composite*
+    # Pure http-only package without migrations or validator/defense -> direct class (no bridge)
+    pure_http = {
+        "webhook": ExtensionPackageManifest(id="webhook", extensions={"http": "ext_wh:WebhookHttp"})
+    }
+    env_pure, _ = resolve_bootstrap_env({"OMH_ENABLED_EXTENSIONS": "webhook"}, pure_http)
+    assert env_pure["HINDSIGHT_API_HTTP_EXTENSION"] == "ext_wh:WebhookHttp"
+    assert "HINDSIGHT_API_HTTP_TARGETS" not in env_pure
+
+    # Package with operation_validator + http -> bridge prepended to CompositeHttpExtension
     env1, active1 = resolve_bootstrap_env(
         {"OMH_ENABLED_EXTENSIONS": "auth", "EXT_AUTH_SECRET": "s3cr3t"},
         manifests,
@@ -134,8 +160,21 @@ def test_bootstrap_zero_one_and_multi_expansion_with_dependency_order() -> None:
     assert [m.id for m in active1] == ["auth"]
     assert env1["HINDSIGHT_API_TENANT_EXTENSION"] == "ext_auth:TenantExt"
     assert env1["HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION"] == "ext_auth:AuthValidator"
-    assert env1["HINDSIGHT_API_HTTP_EXTENSION"] == "ext_auth:AuthHttp"
-    assert "HINDSIGHT_API_HTTP_TARGETS" not in env1
+    assert env1["HINDSIGHT_API_HTTP_EXTENSION"] == "hindsight_ext_composite:CompositeHttpExtension"
+    assert env1["HINDSIGHT_API_HTTP_TARGETS"] == f"{BRIDGE_HTTP_CLASS},ext_auth:AuthHttp"
+
+    # Package with operation_validator only (no http declared) -> standalone lifecycle bridge
+    val_only = {
+        "quota": ExtensionPackageManifest(
+            id="quota",
+            extensions={"operation_validator": "ext_quota:QuotaValidator"},
+            migration_versions="ext_quota.migrations:VERSIONS",
+        )
+    }
+    env_val, _ = resolve_bootstrap_env({"OMH_ENABLED_EXTENSIONS": "quota"}, val_only)
+    assert env_val["HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION"] == "ext_quota:QuotaValidator"
+    assert env_val["HINDSIGHT_API_HTTP_EXTENSION"] == BRIDGE_HTTP_CLASS
+    assert "HINDSIGHT_API_HTTP_TARGETS" not in env_val
 
     # Multiple enabled, billing declared before auth -> dependency order puts auth before billing!
     env2, active2 = resolve_bootstrap_env(
@@ -154,7 +193,7 @@ def test_bootstrap_zero_one_and_multi_expansion_with_dependency_order() -> None:
     )
     assert env2["HINDSIGHT_API_OPERATION_VALIDATOR_TARGETS"] == "ext_auth:AuthValidator,ext_billing:BillingValidator"
     assert env2["HINDSIGHT_API_HTTP_EXTENSION"] == "hindsight_ext_composite:CompositeHttpExtension"
-    assert env2["HINDSIGHT_API_HTTP_TARGETS"] == "ext_auth:AuthHttp,ext_billing:BillingHttp"
+    assert env2["HINDSIGHT_API_HTTP_TARGETS"] == f"{BRIDGE_HTTP_CLASS},ext_auth:AuthHttp,ext_billing:BillingHttp"
     assert env2["HINDSIGHT_API_MODEL_CALL_EXTENSION"] == "hindsight_ext_composite:CompositeModelCallExtension"
     assert env2["HINDSIGHT_API_MODEL_CALL_TARGETS"] == "ext_billing:BillingModelCall,ext_audit:AuditModelCall"
     assert env2["HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION"] == "ext_audit:AuditDefense"
@@ -227,7 +266,8 @@ def test_bootstrap_dotenv_loading_and_exec(
 
     resolved, active = prepare_environment(manifests=manifests, dotenv_path=env_file)
     assert [m.id for m in active] == ["auth"]
-    assert resolved["HINDSIGHT_API_HTTP_EXTENSION"] == "ext_auth:AuthHttp"
+    assert resolved["HINDSIGHT_API_HTTP_EXTENSION"] == "hindsight_ext_composite:CompositeHttpExtension"
+    assert resolved["HINDSIGHT_API_HTTP_TARGETS"] == f"{BRIDGE_HTTP_CLASS},ext_auth:AuthHttp"
 
     # Also fail fast when .env mixes OMH_ENABLED_EXTENSIONS with HINDSIGHT_API_*_EXTENSION
     bad_env = tmp_path / ".env.bad"

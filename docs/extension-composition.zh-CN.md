@@ -16,11 +16,11 @@ Hindsight 每个扩展点环境变量（`HINDSIGHT_API_<TYPE>_EXTENSION`）仅�
 OMH_ENABLED_EXTENSIONS=auth,billing,audit
 ```
 
-- **声明式 Manifest**：每个 Python 扩展包通过 `entry_points`（`"oh_my_hindsight.extensions"`）暴露 `ExtensionPackageManifest`，声明包 `id`、包含的全部后端扩展类（`http`、`operation_validator`、`model_call` 等）、`has_ui`、`requires`（包间前置依赖）与 `required_envs`。
+- **声明式 Manifest**：每个 Python 扩展包通过 `entry_points`（`"oh_my_hindsight.extensions"`）暴露 `ExtensionPackageManifest`，声明包 `id`、包含的全部后端扩展类（`http`、`operation_validator`、`model_call` 等）、可选迁移元数据（`migration_versions`、`migration_script_location`、`migration_schema`、`migration_hook`）、`has_ui`、`requires`（包间前置依赖）与 `required_envs`。
 - **启动前引导校验（`omh-bootstrap`）**：在容器 `exec hindsight-api` / `exec hindsight-worker` 前执行：
   1. 加载 `.env`（`load_dotenv_for_entrypoint()`）并读取 `OMH_ENABLED_EXTENSIONS`。
   2. Fail-fast 校验：包是否已安装、前置依赖（`requires`）与必填环境变量是否齐备、是否存在多个包同时声明互斥点（`TenantExtension` / `MemoriesExtension`），以及是否与 `.env` 中手工填写的 `HINDSIGHT_API_*_EXTENSION` 冲突（防止后续 `override=True` 覆盖）。
-  3. 自动展开各扩展点为 Hindsight 识别的 `HINDSIGHT_API_<TYPE>_EXTENSION`（单包直连，多包挂 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`），并通过 `os.execvpe` 移交进程启动。
+  3. 自动展开各扩展点为 Hindsight 识别的 `HINDSIGHT_API_<TYPE>_EXTENSION`（单包直连，多包挂 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`）；当任一激活包声明了迁移或使用了 `operation_validator` / `memory_defense` 时，自动向 `http` 注入 `OmhLifecycleBridgeHttpExtension`，并通过 `os.execvpe` 移交进程启动。
 - **前后端单一真相源**：Control Plane 共享同一 `OMH_ENABLED_EXTENSIONS`（或从后端暴露的已启用包接口读取），保证某个包的后端钩子、数据库迁移与前端页面原子性同时生效或退场。
 
 ## 3. 后端组合器规范（`hindsight-ext-composite`）
@@ -37,7 +37,7 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
    - `filter_*`：管道式收窄（上一个的输出作为下一个的输入）。
 4. **`MemoryDefenseExtension`**：管道串联 `screen()`，遇 `block` 立即阻断，遇 `redact` 将脱敏后文本传入下一级。
 5. **`ModelCallExtension`**：将 `record()` 与 `record_operation()` 广播转发给所有子扩展。
-6. **上下文与生命周期**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。各子扩展在自己的 `on_startup()` 中自管迁移，组合器无需聚合 `alembic_version_locations()`（保持返回 `[]`）。
+6. **上下文与生命周期**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。`OmhLifecycleBridgeHttpExtension` 会在 `MemoryEngine.initialize()` 之后（此时内嵌 `pg0` 已启动）按拓扑序统一执行各包声明的迁移，并在 API 进程中将 `on_startup()`/`on_shutdown()` 桥接至 `OperationValidatorExtension` 与 `MemoryDefenseExtension`；组合器自身保持 `alembic_version_locations()` 返回 `[]`。
 7. **配置隔离**：子扩展优先读取各自独立的自定义前缀环境变量（如 `EXT_BILLING_*`），或由组合器按子前缀切片分发，避免键名冲突。
 8. **严禁跨扩展直接 `import`（即便统一打包）**：后端扩展包（`extensions/<pkg>/`）与前端扩展目录（`extensions/<pkg>/ui/`、`control-plane/overlay/src/extensions/<pkg>/`）均禁止直接 `import` 其他扩展（如 `hindsight_ext_<other>` 或 `@/extensions/<other>`）。虽然统一镜像会打入所有扩展源码，但部署时可能仅开启 `OMH_ENABLED_EXTENSIONS=B` 而不开启 `A`（若源码直接跨包引入会绕过 `omh-bootstrap` 的开关、`requires`、环境变量与迁移检查，并破坏将来按客户裁剪或拆包分发的能力）。跨扩展协作应通过 `manifest.requires` 声明前置依赖，借助扩展点管道、公共基础库或 HTTP/数据契约完成，禁止直接耦合源码内部。
 9. **执行顺序确定性与副作用卫生**：由于管道式扩展点（`validate_*`、`filter_*`、`screen()`）通常顺序敏感，`omh-bootstrap` 先按 `manifest.requires` 拓扑排序、同级再按 `OMH_ENABLED_EXTENSIONS` 声明顺序固定执行顺序。`precheck` / `validate_*` 应只做鉴权校验、配额检查与上下文改写，不可逆副作用（如扣费入账、正式审计落库）统一后置到 `on_*_complete`，避免前一个扩展写入状态后被后续扩展拒绝导致脏数据。
@@ -54,7 +54,7 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
 若多个扩展共享内核 `alembic_version` 表，当部署组合从 `A+B` 切换为 `B+C` 时，库中遗留的 `ext_a_*` 记录会触发内核 `migrations.py` 的 `ResolutionError` 并导致内核、B 与 C 的迁移全部被静默跳过。因此，所有关系型建表扩展必须遵守：
 
 1. 启动校验 Fail-fast：若解析到的目标数据库不是 PostgreSQL（`dialect.name != "postgresql"`），直接明确报错拒绝启动。
-2. 在 `on_startup()` 中通过 `asyncio.to_thread` 对目标 `db_url` 运行独立 Alembic 实例，使用专属版本表 `version_table="alembic_version_ext_<pkg>"`（首个迁移 `down_revision = None`）。
+2. 在 `ExtensionPackageManifest` 上声明 `migration_versions` / `migration_script_location`（或 `migration_hook`），由 `OmhLifecycleBridgeHttpExtension` 在 `pg0`/数据库就绪后通过 `asyncio.to_thread` 对各包解析出的 `db_url` 运行独立 Alembic 实例，使用专属版本表 `version_table="alembic_version_ext_<pkg>"`（首个迁移 `down_revision = None`）。禁止在 `LLMRequestExtension` 或 `ModelCallExtension` 的 `on_startup()` 中直接跑库迁移（其运行早于 `pg0` 启动）。
 3. 在目标 PostgreSQL 库上获取双参数 Advisory Lock `pg_try_advisory_lock(0x4F4D48, objid)`（以 `classid=0x4F4D48` 与内核的 `0` 物理隔离）。
 4. 严禁跨库建立指向内核表（如 `banks`、`documents`）的物理 SQL `FOREIGN KEY`，统一改用逻辑关联字段（如 `tenant_schema` + `bank_id` 加索引）。
 5. 每个迁移文件顶层都必须同时定义 `def upgrade()` 与 `def downgrade()`（即便运行时只触发升级，也需保留以便人工/灰度回滚）；禁止写 `op.execute("COMMIT")`，凡含 `CONCURRENTLY` 的 DDL 必须放在 `with op.get_context().autocommit_block():` 块内。
