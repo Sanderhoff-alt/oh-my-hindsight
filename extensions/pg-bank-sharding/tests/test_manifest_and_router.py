@@ -266,14 +266,14 @@ async def test_route_store_lifecycle_legacy_isolation_and_sync_lookup(
             await conn1.close()
             await conn2.close()
 
-        # refresh_if_shared replaces stale cached 'shared' entry once DB changes, and clears deleted entry
+        # get_route(..., use_cache=False) replaces stale cached 'shared' entry once DB changes
         stale_cached = BankRoute("tenant_a", "stale_bank", "shared", None)
         store_a.cache.put(stale_cached)
         await conn.execute(
             "INSERT INTO _omh_pg_bank_sharding.bank_storage_routes (tenant_schema, bank_id, backend, table_prefix) "
             "VALUES ('tenant_a', 'stale_bank', 'sharded', 'bank_faceb00c')"
         )
-        refreshed = await store_a.refresh_if_shared(conn, "tenant_a", "stale_bank")
+        refreshed = await store_a.get_route(conn, "tenant_a", "stale_bank", use_cache=False)
         assert refreshed == BankRoute("tenant_a", "stale_bank", "sharded", "bank_faceb00c")
         assert store_a.cache.get("tenant_a", "stale_bank") == refreshed
 

@@ -11,6 +11,7 @@ from hindsight_api._vector_index import (
     configured_vector_extension,
     index_type_keyword,
     index_using_clause,
+    minimum_rows_for_index,
     should_defer_index_creation,
 )
 
@@ -588,7 +589,16 @@ async def shard_tables_and_vector_index_ready(
     if row is None or int(row["table_count"] or 0) != len(SHARD_TABLE_ORDER):
         return False
     if not bool(row["has_vector_idx"]):
-        return False
+        resolved_ext = await detect_vector_extension_async(conn, configured_vector_extension())
+        min_rows = minimum_rows_for_index(resolved_ext)
+        if min_rows <= 0:
+            return False
+        bounded_count = await conn.fetchval(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE embedding IS NOT NULL LIMIT $1) sub",
+            min_rows,
+        )
+        if not should_defer_index_creation(resolved_ext, int(bounded_count or 0)):
+            return False
     if expected_dimension is not None and row["embedding_dim"] != int(expected_dimension):
         return False
     return True

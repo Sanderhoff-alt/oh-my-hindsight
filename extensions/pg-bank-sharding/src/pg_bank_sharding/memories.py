@@ -442,6 +442,19 @@ class ShardedPostgresMemories(MemoriesExtension):
             self._core_backend = None
             self._owns_core_backend = False
 
+    async def _bank_exists_in_core(self, raw_core: Any, tenant_schema: str, bank_id: str) -> bool:
+        banks_table = fq_ident(tenant_schema, "banks")
+        return bool(
+            await self._route_store._run_ignoring_missing_table(
+                raw_core,
+                lambda: raw_core.fetchval(
+                    f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
+                    bank_id,
+                ),
+                False,
+            )
+        )
+
     async def ensure_bank_storage(self, bank_id: str) -> None:
         tenant_schema = self._schema()
         if self._is_bank_ensured(tenant_schema, bank_id):
@@ -455,29 +468,24 @@ class ShardedPostgresMemories(MemoriesExtension):
                 existing, is_deleted = await self._route_store.get_route_or_tombstone(
                     rconn, tenant_schema, bank_id
                 )
-                if existing is not None:
-                    route = existing
-                elif not is_deleted and self._sharding_config.database_url:
-                    # On split-DB setups, check legacy bank existence against core DB before allocating a shard
-                    # (skip when a 'deleted' tombstone explicitly tells us this bank was previously deleted).
-                    banks_table = fq_ident(tenant_schema, "banks")
-                    in_core = bool(
-                        await self._route_store._run_ignoring_missing_table(
-                            raw_core,
-                            lambda: raw_core.fetchval(
-                                f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
-                                bank_id,
-                            ),
-                            False,
+                if existing is not None and not existing.is_sharded:
+                    # A previously deleted shared bank retains its old 'shared' route because upstream only
+                    # invokes drop_bank_storage when store_owned_for() is True; re-allocate once `banks` is gone.
+                    in_core = await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
+                    if not in_core and self._sharding_config.should_shard_new_bank(tenant_schema):
+                        await self._route_store.delete_route(rconn, tenant_schema, bank_id)
+                        route = await self._route_store.ensure_route(
+                            rconn, tenant_schema, bank_id, in_core_banks=False
                         )
-                    )
-                    route = (
-                        await self._route_store._insert_shared_route(rconn, tenant_schema, bank_id)
-                        if in_core
-                        else await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
-                    )
+                    else:
+                        route = existing
+                elif existing is not None:
+                    route = existing
                 else:
-                    route = await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
+                    in_core = False if is_deleted else await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
+                    route = await self._route_store.ensure_route(
+                        rconn, tenant_schema, bank_id, in_core_banks=in_core
+                    )
 
             if not route.is_sharded:
                 self._mark_bank_ensured(tenant_schema, bank_id)
@@ -1460,14 +1468,8 @@ class ShardedPostgresMemories(MemoriesExtension):
                         retain_params = EXCLUDED.retain_params,
                         tags = EXCLUDED.tags,
                         file_storage_key = COALESCE(EXCLUDED.file_storage_key, {docs_table}.file_storage_key),
-                        file_original_name = CASE
-                            WHEN EXCLUDED.file_original_name = '' THEN {docs_table}.file_original_name
-                            ELSE EXCLUDED.file_original_name
-                        END,
-                        file_content_type = CASE
-                            WHEN EXCLUDED.file_content_type = '' THEN {docs_table}.file_content_type
-                            ELSE EXCLUDED.file_content_type
-                        END,
+                        file_original_name = COALESCE(NULLIF(EXCLUDED.file_original_name, ''), {docs_table}.file_original_name),
+                        file_content_type = COALESCE(NULLIF(EXCLUDED.file_content_type, ''), {docs_table}.file_content_type),
                         updated_at = NOW()
                     """,
                     document_id,

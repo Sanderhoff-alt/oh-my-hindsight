@@ -297,14 +297,20 @@ async def _move_sharded_bank_files(
         await pool.close()
 
 
-async def _rename_route_row(
-    route_conn: asyncpg.Connection, schema: str, old_bank_id: str, new_bank_id: str
-) -> int:
+async def _clear_deleted_tombstone(
+    route_conn: asyncpg.Connection, schema: str, bank_id: str
+) -> None:
     await route_conn.execute(
         f"DELETE FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'",
         schema,
-        new_bank_id,
+        bank_id,
     )
+
+
+async def _rename_route_row(
+    route_conn: asyncpg.Connection, schema: str, old_bank_id: str, new_bank_id: str
+) -> int:
+    await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
     status = await route_conn.execute(
         f"UPDATE {ROUTES_TABLE} SET bank_id = $1 WHERE tenant_schema = $2 AND bank_id = $3",
         new_bank_id,
@@ -403,10 +409,13 @@ async def run_sharded_rename_bank(
                                 )
                     return moved
                 moved = await _run_rename_bank(resolved_url, schema, old_bank_id, new_bank_id, dry_run=dry_run)
-                if route is not None and not dry_run:
-                    route_rows = await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id)
-                    if route_rows:
-                        moved[ROUTES_TABLE] = route_rows
+                if not dry_run:
+                    if route is not None:
+                        route_rows = await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id)
+                        if route_rows:
+                            moved[ROUTES_TABLE] = route_rows
+                    else:
+                        await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
                 return moved
 
             # Sharded bank rename: rewrite only bank_id FKs deferrable, move rows + route atomically when same_db.
@@ -438,6 +447,7 @@ async def run_sharded_rename_bank(
 
             if not dry_run:
                 assert route.table_prefix is not None
+                # Sharded banks carry a whole-table vector index keyed by table_prefix (not per-bank_id partial indexes).
                 files = await _move_sharded_bank_files(
                     conn, resolved_url, schema, route.table_prefix, old_bank_id, new_bank_id
                 )

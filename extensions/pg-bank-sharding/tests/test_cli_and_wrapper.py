@@ -722,5 +722,44 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
         assert sum(result.values()) >= 1
         err_out = capsys.readouterr().err
         assert "The rename itself succeeded" in err_out
+
+        # Renaming a legacy un-routed shared bank onto a bank ID with a stale 'deleted' tombstone
+        # must clear the tombstone so future writes stay in shared storage instead of creating a new empty shard.
+        async def _verify_unrouted_rename_clears_tombstone() -> None:
+            conn = await asyncpg.connect(pg_db_url)
+            try:
+                await conn.execute(
+                    'INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING',
+                    "legacy-unrouted-bank",
+                )
+                await conn.execute(
+                    "INSERT INTO _omh_pg_bank_sharding.bank_storage_routes "
+                    "(tenant_schema, bank_id, backend, table_prefix) "
+                    "VALUES ('public', 'former-deleted-shard', 'deleted', NULL) "
+                    "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
+                    "SET backend = 'deleted', table_prefix = NULL"
+                )
+            finally:
+                await conn.close()
+
+            monkeypatch.setattr(
+                "hindsight_api.engine.vector_index_health.reconcile_bank_vector_indexes",
+                lambda *_args, **_kwargs: asyncio.sleep(0),
+            )
+            await run_sharded_rename_bank(
+                pg_db_url, "public", "legacy-unrouted-bank", "former-deleted-shard", dry_run=False
+            )
+
+            conn = await asyncpg.connect(pg_db_url)
+            try:
+                tombstone_row = await conn.fetchval(
+                    "SELECT backend FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'public' AND bank_id = 'former-deleted-shard'"
+                )
+                assert tombstone_row is None
+            finally:
+                await conn.close()
+
+        asyncio.run(_verify_unrouted_rename_clears_tombstone())
     finally:
         clear_config_cache()

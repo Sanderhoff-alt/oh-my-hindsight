@@ -946,10 +946,28 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
         )
         rc = RequestContext(internal=True)
 
+        # 0. Deleted shared bank must be re-evaluated and sharded when recreated under MODE=all_new
+        mem_none = await _make_engine(pg_db_url, mode="none", dim=384)
+        get_memories().set_context(mem_none._ext_ctx)
+        try:
+            await mem_none.ensure_bank_profile("recreate-shared-bank", request_context=rc)
+            assert get_memories().store_owned_for("recreate-shared-bank") is False
+            await mem_none.delete_bank("recreate-shared-bank", request_context=rc)
+        finally:
+            await _cleanup_engine(mem_none)
+
         # 1. Deleted sharded bank leaves a 'deleted' tombstone so concurrent bank row creation cannot lock it to 'shared'
         mem = await _make_engine(pg_db_url, mode="all_new", dim=384)
         get_memories().set_context(mem._ext_ctx)
         try:
+            await mem.retain_batch_async(
+                "recreate-shared-bank",
+                [{"content": "Deleted shared bank recreated under all_new gets sharded."}],
+                document_id="doc-recreate-shared",
+                request_context=rc,
+            )
+            assert get_memories().store_owned_for("recreate-shared-bank") is True
+
             await mem.retain_batch_async(
                 "tombstone-bank",
                 [{"content": "Initial sharded bank before deletion."}],
@@ -1062,6 +1080,32 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
                 assert int(orphan_units or 0) == 0
             finally:
                 await conn.close()
+
+            # 2b. Re-ingesting/appending without file metadata preserves existing file_original_name & file_content_type
+            await store.put_document(
+                bank_id="tombstone-bank",
+                document_id="doc-file-meta",
+                content_hash="hash-file-1",
+                original_text="Initial upload body.",
+                chunk_texts=["Initial upload body."],
+                metadata={"file_storage_key": "files/upload.pdf"},
+                file_original_name="report.pdf",
+                file_content_type="application/pdf",
+            )
+            await store.put_document(
+                bank_id="tombstone-bank",
+                document_id="doc-file-meta",
+                content_hash="hash-file-2",
+                original_text="Appended upload body.",
+                chunk_texts=["Appended upload body."],
+                file_original_name="",
+                file_content_type="",
+            )
+            preserved_doc = await store.get_document_record(bank_id="tombstone-bank", document_id="doc-file-meta")
+            assert preserved_doc is not None
+            assert preserved_doc["file_storage_key"] == "files/upload.pdf"
+            assert preserved_doc["file_original_name"] == "report.pdf"
+            assert preserved_doc["file_content_type"] == "application/pdf"
         finally:
             await _cleanup_engine(mem)
 

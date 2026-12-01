@@ -383,6 +383,8 @@ class RouteStore:
         conn: asyncpg.Connection,
         tenant_schema: str,
         bank_id: str,
+        *,
+        in_core_banks: bool | None = None,
     ) -> BankRoute:
         """Resolve or atomically persist the immutable route for ``(tenant_schema, bank_id)``.
 
@@ -395,22 +397,25 @@ class RouteStore:
         if existing is not None:
             return existing
 
-        in_core_banks = False
+        core_exists = False
         if not is_deleted:
-            # Legacy safety net: if the bank already exists in core banks, lock it to 'shared'.
-            banks_table = fq_ident(tenant_schema, "banks")
-            in_core_banks = bool(
-                await self._run_ignoring_missing_table(
-                    conn,
-                    lambda: conn.fetchval(
-                        f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
-                        bank_id,
-                    ),
-                    False,
+            if in_core_banks is not None:
+                core_exists = bool(in_core_banks)
+            else:
+                # Legacy safety net: if the bank already exists in core banks, lock it to 'shared'.
+                banks_table = fq_ident(tenant_schema, "banks")
+                core_exists = bool(
+                    await self._run_ignoring_missing_table(
+                        conn,
+                        lambda: conn.fetchval(
+                            f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
+                            bank_id,
+                        ),
+                        False,
+                    )
                 )
-            )
 
-        if in_core_banks or not self.config.should_shard_new_bank(tenant_schema):
+        if core_exists or not self.config.should_shard_new_bank(tenant_schema):
             return await self._insert_shared_route(conn, tenant_schema, bank_id)
 
         return await self._allocate_sharded_route(conn, tenant_schema, bank_id)
@@ -507,18 +512,6 @@ class RouteStore:
             f"Failed to allocate unique table_prefix for ({tenant_schema}, {bank_id}) "
             f"after {_MAX_PREFIX_ATTEMPTS} attempts"
         )
-
-    async def refresh_if_shared(
-        self,
-        conn: asyncpg.Connection,
-        tenant_schema: str,
-        bank_id: str,
-    ) -> BankRoute | None:
-        """Bypass stale cached ``'shared'`` entries on async write/provisioning paths."""
-        cached = self.cache.get(tenant_schema, bank_id)
-        if cached is not None and cached.is_sharded:
-            return cached
-        return await self.get_route(conn, tenant_schema, bank_id, use_cache=False)
 
     async def delete_route(
         self,

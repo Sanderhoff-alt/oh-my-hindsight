@@ -466,7 +466,9 @@ async def _async_dim(db_url: str, schema: str, table: str) -> int | None:
         await conn.close()
 
 
-def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_index(pg_db_url: str) -> None:
+def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_index(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Mid-reembed shards drop embedding_next/todo indexes; empty template resize restores shared indexes."""
     from pg_bank_sharding.router import BankRoute
 
@@ -585,6 +587,33 @@ def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_
                 """
             )
             assert len(shared_vec_idxs) >= 1
+
+            # 3. Under scann, small shard below minimum row threshold with deferred index counts as ready
+            from pg_bank_sharding.ddl import shard_tables_and_vector_index_ready
+
+            empty_vec_idxs = await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename = $1 AND indexdef LIKE '%(embedding%'
+                """,
+                f"{empty_route.table_prefix}_memory_units",
+            )
+            for idx in empty_vec_idxs:
+                await conn.execute(f'DROP INDEX IF EXISTS "public"."{idx["indexname"]}"')
+
+            async def _fake_detect_scann(*_args, **_kwargs) -> str:
+                return "scann"
+
+            monkeypatch.setattr("pg_bank_sharding.ddl.detect_vector_extension_async", _fake_detect_scann)
+            assert (
+                await shard_tables_and_vector_index_ready(
+                    conn,
+                    "public",
+                    empty_route.table_prefix,
+                    expected_dimension=768,
+                )
+                is True
+            )
         finally:
             await conn.close()
 
