@@ -110,8 +110,26 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
      1. 随机生成 `candidate = f"bank_{secrets.token_hex(4)}"`，执行 `INSERT INTO ... VALUES (...) ON CONFLICT DO NOTHING RETURNING table_prefix`；
      2. 若返回 `candidate`，则分配成功，继续建表；
      3. 若返回 `None`，立即查询 `SELECT table_prefix FROM ... WHERE tenant_schema = $1 AND bank_id = $2`：若查到行，说明另一并发请求刚刚为同一个 Bank 写入了路由（直接复用该前缀）；若没查到行，说明是 `UNIQUE (tenant_schema, table_prefix)` 发生随机碰撞，原地 `continue` 换新 `secrets.token_hex(4)` 重插即可。
-4. **跨进程缓存一致性（API + Worker）**：
-   - 路由归属一经落库永久不变。进程内缓存**只缓存命中结果，绝不缓存 miss**。API 进程创建分表 Bank 后，Worker 进程首次 cache miss 查库即可获取最新路由并安全缓存。
+4. **跨进程路由一致性（API + Worker）**：
+   - 阶段一在同步 `store_owned_for` 约束下的跨进程缓存方案，以及阶段二随 `#7072` 合入后移除路由缓存的演进路径，见 [第 4.3 节](#43-跨进程路由查询与上游-7072-演进路线)。
+
+### 4.3 跨进程路由查询与上游 `#7072` 演进路线
+
+路由归属持久化在 PostgreSQL（`_omh_pg_bank_sharding.bank_storage_routes`）中，但当前上游仍通过同步方法 `MemoriesExtension.store_owned_for(bank_id) -> bool` 做分发判断。与 [第 6 节](#6-sql-执行适配层与上游演进路线) 对应，路由查询同样按两个阶段演进：
+
+- **阶段一（上游 `#7072` 合入前 —— 进程内有界 LRU + 可配置短 TTL）**：
+  - **为什么阶段一必须做进程内缓存**：在 Python `asyncio` + `asyncpg` 体系下，同步方法 `store_owned_for(bank_id)` 无法 `await` 查询 PostgreSQL；而上游会在 HTTP、MCP、`hindsight-worker`、`maintenance.py`、Admin CLI 五个独立入口以及 `list_banks`、`create_bank_vector_indexes`、`delete_bank` 中**先于** `MemoriesExtension` 异步方法调用它。在不修改 `upstream/hindsight/` 的前提下，无法靠统一拦截所有入口往 `ContextVar` 预填状态。
+  - **实现方案**：
+    - 维护按 `(tenant_schema, bank_id)` 分键的进程内 `OrderedDict` LRU 缓存（如 `max_entries = 4096`），并配置可调短 TTL（`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`，默认 `30.0`，对齐上游 `DEFAULT_BANK_INFO_CACHE_TTL_SECONDS`；设 `<= 0` 则关闭缓存，在 miss 时退化为独立线程兜底同步点查，供测试与紧急止血使用）。
+    - **不引入** 后台定时轮询或 `LISTEN/NOTIFY`（注意 `asyncpg` 归还连接池时会执行 `UNLISTEN *`）。
+    - 在 `drop_bank_storage` 与路由写入时主动对本进程调用 `invalidate()`；同时利用上游在建库/写入前必先 `await ensure_bank_storage(bank_id)` 的特性，在 `ensure_bank_storage` 中对陈旧 `'shared'` 命中做一次刷新校对。
+  - **运维约束**：避免删除老的 `'shared'` Bank 后在 TTL 窗口内用完全相同的 `bank_id` 立刻重建为 `'sharded'`（生产推荐使用 UUID 类 `bank_id`）；否则另一节点在窗口期内命中陈旧 `'shared'` 缓存，会把新写入静默落入共享表，或跳过 `drop_bank_storage` 删表清理。
+
+- **阶段二（上游 [#7072](https://github.com/vectorize-io/hindsight/issues/7072) 合入后 —— 复用活跃 `conn` 异步直查，移除路由缓存）**：
+  - 待上游开放 `async def table_resolver_for(bank_id, *, conn=None)`，并将共享表假定（局部向量索引、`list_banks` 聚合、删库清理）从同步 `store_owned_for(bank_id)` 解耦后：
+    1. **默认移除跨进程 LRU/TTL 路由缓存**（默认 `TTL = 0`），彻底消除跨进程不一致窗口、删后同名重建静默劈叉以及 `bank_id` 命名约束。
+    2. **复用当前 `conn` + 同连接/同请求内去重**：`table_resolver_for` 直接利用上层已拿到的 `conn` 执行一次主键点查（`PRIMARY KEY (tenant_schema, bank_id)`），**不额外占用连接池连接**，并在该连接/请求生命周期内复用结果（`list_banks` 使用 `WHERE tenant_schema = $1 AND bank_id = ANY($2)` 批量查询）。相比 Hindsight 的 LLM/Embedding/4 路召回耗时，同可用区内网一次亚毫秒级主键点查可以忽略不计。
+    3. **高 RTT 场景按需保留开关**：仅当部署在跨地域高 RTT 广域网或跨可用区托管 PG 上、且实测单次点查 RTT 成为热点读瓶颈时，才按需开启 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`。
 
 ## 5. 单 Bank 8 张分表的生命周期（`<prefix>_*`）
 
@@ -176,7 +194,10 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
     4. **接管 Mental Models & Knowledge Pages 检索（`index_pages` / `search_pages*`）**：当 `store_owned_for == True` 时，内核会停止更新 PG 页面向量列并改调扩展的 `index_pages`、`delete_pages`、`search_pages`、`search_pages_semantic`（及 `*_knowledge_pages`）。由于 `mental_models` 和 `knowledge_pages` 本身仍在同租户 Schema 的 PG 原表中，这组方法可直接回写并查询 `<tenant_schema>.mental_models` / `knowledge_pages`，无需另建索引表。
     5. **严格区分数据面表与控制面表**：混合函数（如 `writes.delete_stale_observations`、`engine_curation.purge_bank_rows`）会在同一次调用中同时访问 `STORE_TABLES` 与控制面表（`observation_history`、`attachments`、`graph_maintenance_queue`、`entity_maintenance_queue`）。`resolve_table` **只对 `table_name in STORE_TABLES` 改写为 `"<schema>"."<prefix>_<table>"`**，其余表原样解析为 `"<schema>"."<table>"`。
 - **阶段二（上游 [#7072](https://github.com/vectorize-io/hindsight/issues/7072) 合入后）**：
-  - 待上游为 `PostgresMemories` 开放表名解析器注入后，移除 `_pg_sharded` 副本，直接继承官方 `PostgresMemories` 并覆写 `table_resolver_for`（若上游同时区分“仍走 SQL 管线的定制 PG 表布局”与“外部 store-owned”，还可进一步省去 `RetainSession` 与 `index_pages` 适配层）。
+  - 待上游为 `PostgresMemories` 开放 `async table_resolver_for(bank_id, *, conn=conn)` 钩子，并将共享表假定从同步 `store_owned_for` 解耦后：
+    1. 移除 `_pg_sharded` 副本，直接继承官方 `PostgresMemories` 并覆写 `table_resolver_for`。
+    2. 取消阶段一的跨进程 LRU/TTL 路由缓存（默认 `TTL = 0`），改为复用当前 `conn` 直接查路由并在连接/请求周期内去重（见 [第 4.3 节](#43-跨进程路由查询与上游-7072-演进路线)）。
+    3. 随着共享表检查从 `store_owned_for` 解耦，一并移除 `RetainSession`、`index_pages` / `search_pages*`、`delete_where` 与自持连接池适配代码。
 
 ## 7. 分表 Schema 滚动升级方案（模板自动 Diff）
 
@@ -210,6 +231,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
    - 规划环境变量：
      - `EXT_PG_BANK_SHARDING_MODE`：`none` | `all_new` | `allowlist`（仅作用于新建 Bank 的路由判定）
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下开启分流的租户 Schema 列表（逗号分隔）
+     - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`：进程内 `(tenant_schema, bank_id)` 路由缓存 TTL 秒数（阶段一默认 `30.0`；`<= 0` 关闭跨请求缓存；阶段二 `#7072` 合入后默认设为 `0`）
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`：可选的路由元信息库覆盖地址（默认回退至 Hindsight 主库连接）
 
 ## 9. `oh-my-hindsight` 工程目录与合规约束
@@ -223,7 +245,7 @@ extensions/pg-bank-sharding/
 ├── src/pg_bank_sharding/
 │   ├── __init__.py          # 导出 MANIFEST 与 ShardedPostgresMemories
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
-│   ├── router.py            # RouteStore、(schema, bank_id) 仅命中缓存、存量 Bank 兜底识别
+│   ├── router.py            # RouteStore、阶段一 LRU/TTL 缓存 -> 阶段二异步同连接直查、存量 Bank 兜底识别
 │   ├── ddl.py               # LIKE 模板建表、组内外键补建、整表向量索引、删表
 │   ├── upgrade.py           # synced_core_revision 检查与 pg_catalog 模板自动 Diff
 │   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) 混合分发器
@@ -272,6 +294,6 @@ extensions/pg-bank-sharding/
 - **测试代码（约 800 ~ 1,200 行）**：覆盖单元测试与基于 `pg0-embedded` 的端到端集成测试。
 
 ### 上游 [#7072](https://github.com/vectorize-io/hindsight/issues/7072) 合入后的削减效果
-- **仅合入表名解析器注入（`table_resolver_for`）**：直接清零 **~13,049 行 `_pg_sharded/` 副本**及后续跟进上游升级的同步维护成本；若分表 Bank 仍走 `store_owned_for == True`，`memories.py` 中的 `store_owned` 适配层（~800–1,200 行）仍需保留。
-- **若进一步将“共享表判断”与“非 SQL `store_owned`”解耦**：可同时省去 `RetainSession`、`index_pages` / `search_pages*`、`delete_where` 与自持连接池代码，最终扩展功能代码收敛至 **约 500–800 行**（`router.py` + `ddl.py` + `upgrade.py` + `table_resolver_for`），测试代码收敛至 **约 400–600 行**。
+- **合入异步表名解析器注入（`async table_resolver_for(..., *, conn=None)`）**：直接清零 **~13,049 行 `_pg_sharded/` 副本**及后续跟进上游升级的同步维护成本，并可直接在活跃 `conn` 上查路由（若分表 Bank 仍走 `store_owned_for == True`，`memories.py` 中的 `store_owned` 适配层（~800–1,200 行）仍需保留）。
+- **若进一步将“共享表判断”与“非 SQL `store_owned`”解耦**：可同时省去 `RetainSession`、`index_pages` / `search_pages*`、`delete_where`、自持连接池代码以及跨进程 LRU/TTL 路由缓存，最终扩展功能代码收敛至 **约 500–800 行**（`router.py` + `ddl.py` + `upgrade.py` + `table_resolver_for`），测试代码收敛至 **约 400–600 行**。
 

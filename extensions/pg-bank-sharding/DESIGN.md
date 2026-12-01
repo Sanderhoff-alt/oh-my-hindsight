@@ -110,8 +110,26 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
      1. Generate `candidate = f"bank_{secrets.token_hex(4)}"` and execute `INSERT INTO ... VALUES (...) ON CONFLICT DO NOTHING RETURNING table_prefix`.
      2. If `candidate` is returned, use it and proceed to table creation.
      3. If `None` is returned, run `SELECT table_prefix FROM ... WHERE tenant_schema = $1 AND bank_id = $2`: if a row exists, another concurrent request for the same bank just committed the route (adopt its `table_prefix`); if not, the `UNIQUE (tenant_schema, table_prefix)` constraint collided with another bank—simply continue the loop with a fresh `secrets.token_hex(4)`.
-4. **Cross-process cache rule (API + Worker)**:
-   - Because assignments are immutable once committed, the in-process cache stores **positive hits only** and **never caches misses**. When an API process creates a sharded bank, the async worker process misses its local cache once, reads the persisted route row from PostgreSQL, and caches it safely from then on.
+4. **Cross-process routing consistency (API + Worker)**:
+   - See [Section 4.3](#43-cross-process-routing-lookup--upstream-7072-transition) for how Phase 1 handles cross-process caching under synchronous `store_owned_for` and how Phase 2 eliminates routing cache state via `#7072`.
+
+### 4.3 Cross-Process Routing Lookup & Upstream `#7072` Transition
+
+Because route assignments live in PostgreSQL (`_omh_pg_bank_sharding.bank_storage_routes`) while upstream currently routes via synchronous `MemoriesExtension.store_owned_for(bank_id) -> bool`, routing lookup evolves across two phases aligned with [Section 6](#6-sql-execution-layer--upstream-transition-path):
+
+- **Phase 1 (Before `#7072` — Bounded In-Process LRU + Configurable Short TTL)**:
+  - **Why caching is required in Phase 1**: Under Python `asyncio` + `asyncpg`, synchronous `store_owned_for(bank_id)` cannot `await` PostgreSQL, and upstream calls it across five separate entry points (HTTP, MCP, `hindsight-worker`, `maintenance.py`, and Admin CLI) as well as inside `list_banks`, `create_bank_vector_indexes`, and `delete_bank` *before* entering `MemoriesExtension` async methods. Injecting `ContextVar` state across all entry points without modifying `upstream/hindsight/` is fragile and incomplete.
+  - **Design**:
+    - Maintain a per-process `OrderedDict` LRU cache keyed on `(tenant_schema, bank_id)` (e.g. `max_entries = 4096`) with a configurable short TTL (`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`, default `30.0`, aligned with upstream `DEFAULT_BANK_INFO_CACHE_TTL_SECONDS`; `<= 0` disables retention and falls back on miss to a bounded thread-offloaded sync DB lookup for tests/emergencies).
+    - Do **not** run background polling loops or `LISTEN/NOTIFY` (note `asyncpg` pool release executes `UNLISTEN *`).
+    - Call `invalidate()` locally on `drop_bank_storage` and route writes, and refresh stale `'shared'` entries inside `async ensure_bank_storage(bank_id)` (which upstream `await`s before bank writes/creations).
+  - **Operational constraint**: Avoid deleting an existing `'shared'` bank and recreating the exact same `bank_id` as `'sharded'` within the TTL window (prefer UUID-style `bank_id`s); otherwise another pod holding a stale `'shared'` cache entry during that window could write to shared tables silently or skip `drop_bank_storage` teardown.
+
+- **Phase 2 (Post Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072) — Direct Async Lookup on Active `conn`, Cache Removed)**:
+  - Once upstream exposes `async def table_resolver_for(bank_id, *, conn=None)` and decouples shared-table assumptions (per-bank vector indexes, `list_banks` aggregation, delete cleanup) from synchronous `store_owned_for(bank_id)`:
+    1. **Remove the cross-process LRU/TTL routing cache by default** (`TTL = 0`), eliminating cross-process staleness windows, silent split-brain on delete/recreate, and operational naming constraints.
+    2. **Reuse the active `conn` with per-connection/request deduplication**: `table_resolver_for` runs a single primary-key lookup (`PRIMARY KEY (tenant_schema, bank_id)`) on the already-acquired `conn` (zero extra pool `acquire`) and reuses the resolved route within that connection/operation (using batched `WHERE tenant_schema = $1 AND bank_id = ANY($2)` for `list_banks`). Compared to Hindsight's LLM/embedding/4-arm recall latency, one sub-millisecond same-AZ PK lookup is negligible.
+    3. **Optional high-RTT opt-in**: Only re-enable `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0` if deployments over high-RTT WAN/cross-AZ PostgreSQL links measure the single per-request PK lookup as a real bottleneck.
 
 ## 5. Per-Bank Table Lifecycle (`<prefix>_*`)
 
@@ -183,7 +201,10 @@ Because `upstream/hindsight/` must remain unmodified:
     4. **Mental model & knowledge page search (`index_pages` / `search_pages*`)**: When `store_owned_for == True`, core skips PG page vector/text indexing and delegates page search to `index_pages`, `delete_pages`, `search_pages`, `search_pages_semantic` (and `*_knowledge_pages`). Because `mental_models` and `knowledge_pages` remain in `<tenant_schema>` in PostgreSQL, implement these methods by updating/querying `<tenant_schema>.mental_models` and `<tenant_schema>.knowledge_pages` directly—requiring zero extra page-index tables.
     5. **Control-plane vs. `STORE_TABLES` distinction**: Mixed helpers (`writes.delete_stale_observations`, `engine_curation.purge_bank_rows`) touch both `STORE_TABLES` and control-plane tables (`observation_history`, `attachments`, queues) in one call. `resolve_table` rewrites **only** `table_name in STORE_TABLES` to `"<schema>"."<prefix>_<table>"` and passes all other table names through as `"<schema>"."<table>"`.
 - **Phase 2 (Post Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072))**:
-  - Once upstream exposes a table-resolver hook on `PostgresMemories`, remove `_pg_sharded` and subclass `PostgresMemories` directly by overriding `table_resolver_for` (and coordinate with upstream if a separate "custom SQL table layout without `store_owned`" flag is introduced alongside [#7072](https://github.com/vectorize-io/hindsight/issues/7072)).
+  - Once upstream exposes an `async table_resolver_for(bank_id, *, conn=conn)` hook on `PostgresMemories` and decouples shared-table assumptions from synchronous `store_owned_for`:
+    1. Remove `_pg_sharded` and subclass `PostgresMemories` directly by overriding `table_resolver_for`.
+    2. Eliminate the Phase-1 cross-process LRU/TTL routing cache (`TTL = 0` by default) and resolve `(tenant_schema, bank_id)` directly on the active `conn` with per-connection/request deduplication (see [Section 4.3](#43-cross-process-routing-lookup--upstream-7072-transition)).
+    3. Remove `RetainSession`, `index_pages` / `search_pages*`, `delete_where`, and self-managed pool plumbing once shared-table checks are decoupled from `store_owned_for`.
 
 ## 7. Rolling Schema Upgrades (Template-Diff Auto-Sync)
 
@@ -219,6 +240,7 @@ Instead of hand-authoring per-release migration scripts for every dynamic `<pref
    - Proposed env vars:
      - `EXT_PG_BANK_SHARDING_MODE`: `none` | `all_new` | `allowlist` (controls routing policy for *newly created* banks only)
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated tenant schemas enabled for sharding when mode is `allowlist`
+     - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: in-process `(tenant_schema, bank_id)` route cache TTL in seconds (default `30.0` in Phase 1; `<= 0` disables cross-request caching; defaults to `0` in Phase 2 once `#7072` lands)
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`: optional override for routing metadata DB (defaults to Hindsight's PG URL)
 
 ## 9. `oh-my-hindsight` Packaging & Hygiene Contract
@@ -232,7 +254,7 @@ extensions/pg-bank-sharding/
 ├── src/pg_bank_sharding/
 │   ├── __init__.py          # Exports MANIFEST and ShardedPostgresMemories
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
-│   ├── router.py            # RouteStore, (schema, bank_id) positive-only cache, legacy detection
+│   ├── router.py            # RouteStore, Phase 1 LRU/TTL cache -> Phase 2 async conn lookup, legacy detection
 │   ├── ddl.py               # LIKE template provisioning, intra-group FKs, vector index, drop
 │   ├── upgrade.py           # synced_core_revision check & pg_catalog template-diff sync
 │   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) hybrid dispatcher
@@ -282,6 +304,6 @@ Tests under `extensions/pg-bank-sharding/tests/` should run against `pg0-embedde
 - **Test suite (~800–1,200 lines)**: Unit tests + `pg0-embedded` end-to-end behavioral integration tests.
 
 ### Reduction After Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072)
-- **Table-resolver injection only (`table_resolver_for`)**: Eliminates the entire **~13,049-line `_pg_sharded/` copy** and its baseline-sync maintenance burden, while `memories.py` keeps the `store_owned` adapter layer (~800–1,200 lines) if `store_owned_for` remains `True`.
-- **Table-resolver injection + decoupling "shared-table checks" from "non-SQL `store_owned`"**: Also removes `RetainSession`, `index_pages` / `search_pages*`, `delete_where`, and self-managed pool plumbing—shrinking new extension code to **~500–800 lines** (`router.py` + `ddl.py` + `upgrade.py` + `table_resolver_for`) and tests to **~400–600 lines**.
+- **Async table-resolver injection (`async table_resolver_for(..., *, conn=None)`)**: Eliminates the entire **~13,049-line `_pg_sharded/` copy** and its baseline-sync maintenance burden, while allowing route lookups to reuse the active `conn` instead of relying on cross-process TTL caches. (`memories.py` keeps the `store_owned` adapter layer of ~800–1,200 lines only if `store_owned_for` remains `True`.)
+- **Table-resolver injection + decoupling "shared-table checks" from "non-SQL `store_owned`"**: Also removes `RetainSession`, `index_pages` / `search_pages*`, `delete_where`, self-managed pool plumbing, and cross-process route caching—shrinking new extension code to **~500–800 lines** (`router.py` + `ddl.py` + `upgrade.py` + `table_resolver_for`) and tests to **~400–600 lines**.
 
