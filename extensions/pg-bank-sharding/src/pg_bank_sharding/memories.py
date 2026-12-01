@@ -57,6 +57,7 @@ from hindsight_api.engine.memories.base import (
     SemanticBm25Result,
     StoredMemory,
     StoreWriteConflict,
+    StoreWriteUnavailable,
     TypedMemoryScope,
 )
 from hindsight_api.engine.memories.postgres import PostgresMemories
@@ -452,7 +453,26 @@ class ShardedPostgresMemories(MemoriesExtension):
             raw_core = _unwrap_asyncpg_conn(core_conn)
             async with self._acquire_route_conn(raw_core) as rconn:
                 existing = await self._route_store.get_route(rconn, tenant_schema, bank_id, use_cache=False)
-                if existing is None and self._sharding_config.database_url:
+                if existing is not None and not existing.is_sharded:
+                    # A deleted shared bank leaves its 'shared' route behind because upstream only invokes
+                    # drop_bank_storage when store_owned_for() is True. Re-evaluate once its `banks` row is gone.
+                    banks_table = fq_ident(tenant_schema, "banks")
+                    in_core = bool(
+                        await self._route_store._run_ignoring_missing_table(
+                            raw_core,
+                            lambda: raw_core.fetchval(
+                                f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
+                                bank_id,
+                            ),
+                            False,
+                        )
+                    )
+                    if not in_core and self._sharding_config.should_shard_new_bank(tenant_schema):
+                        await self._route_store.delete_route(rconn, tenant_schema, bank_id)
+                        route = await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
+                    else:
+                        route = existing
+                elif existing is None and self._sharding_config.database_url:
                     # On split-DB setups, check legacy bank existence against core DB before allocating a shard.
                     banks_table = fq_ident(tenant_schema, "banks")
                     in_core = bool(
@@ -491,13 +511,20 @@ class ShardedPostgresMemories(MemoriesExtension):
                 self._mark_bank_ensured(tenant_schema, bank_id)
                 return
 
-            async with raw_core.transaction():
-                await provision_bank_tables(
-                    raw_core,
-                    route,
-                    embedding_dimension=int(dim),
-                    vector_extension=configured_vector_extension(),
-                )
+            try:
+                async with raw_core.transaction():
+                    await provision_bank_tables(
+                        raw_core,
+                        route,
+                        embedding_dimension=int(dim),
+                        vector_extension=configured_vector_extension(),
+                    )
+            except RuntimeError as exc:
+                if str(exc).startswith("Cannot resize "):
+                    raise StoreWriteUnavailable(
+                        f"{exc}. Run `pg-bank-sharding-admin reembed` or retry once re-embedding completes."
+                    ) from exc
+                raise
             self._mark_bank_ensured(tenant_schema, bank_id)
 
     async def drop_bank_storage(self, bank_id: str) -> None:

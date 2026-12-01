@@ -338,3 +338,23 @@ async def test_route_store_lifecycle_legacy_isolation_and_sync_lookup(
         store_a.close()
         store_b.close()
         await conn.close()
+
+
+def test_route_store_sync_lookup_timeout_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sync route lookup timeouts or connection errors raise StoreWriteUnavailable (HTTP 503)."""
+    from hindsight_api.engine.memories.base import StoreWriteUnavailable
+
+    store = RouteStore(
+        ShardingConfig(mode="all_new", route_cache_ttl_seconds=30.0),
+        sync_db_url_provider=lambda: "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    )
+    try:
+        def _raise_timeout(*_args, **_kwargs) -> BankRoute | None:
+            raise TimeoutError("simulated slow db")
+
+        monkeypatch.setattr(store, "_sync_query_route", _raise_timeout)
+        with pytest.raises(StoreWriteUnavailable) as exc_info:
+            store.get_route_sync("tenant_cold", "missing-bank")
+        assert exc_info.value.retry_after == 5
+    finally:
+        store.close()

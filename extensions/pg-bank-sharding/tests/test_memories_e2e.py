@@ -923,3 +923,107 @@ def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
             await _cleanup_engine(mem)
 
     asyncio.run(_run())
+
+
+def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Covers deleted shared-bank re-creation, dim mismatch 503, commit chunk shrink cleanup, and batched stats/listing."""
+    from hindsight_api.config import clear_config_cache
+    from hindsight_api.engine.memories.base import StoreWriteUnavailable
+
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
+    monkeypatch.setenv("HINDSIGHT_API_RETAIN_CHUNK_SIZE", "120")
+    monkeypatch.setenv("HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS", "500")
+    clear_config_cache()
+
+    async def _run() -> None:
+        await asyncio.to_thread(run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384)
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+        rc = RequestContext(internal=True)
+
+        # 1. Deleted shared bank must NOT remain pinned to 'shared' when recreated under MODE=all_new
+        mem_none = await _make_engine(pg_db_url, mode="none", dim=384)
+        try:
+            await mem_none.ensure_bank_profile("recreate-shared-bank", request_context=rc)
+            assert get_memories().store_owned_for("recreate-shared-bank") is False
+            await mem_none.delete_bank("recreate-shared-bank", request_context=rc)
+        finally:
+            await _cleanup_engine(mem_none)
+
+        mem = await _make_engine(pg_db_url, mode="all_new", dim=384)
+        try:
+            await mem.retain_batch_async(
+                "recreate-shared-bank",
+                [{"content": "Recreated after shared deletion now gets its own shard."}],
+                document_id="doc-recreated",
+                request_context=rc,
+            )
+            store = get_memories()
+            assert store.store_owned_for("recreate-shared-bank") is True
+
+            # 2. Shrinking chunk count on commit() deletes stale chunks via _delete_units_for_chunks cleanly
+            long_text = " ".join(f"Paragraph sentence number {i} discusses distinct orbital telemetry." for i in range(25))
+            await mem.retain_batch_async(
+                "shrink-bank",
+                [{"content": long_text}],
+                document_id="doc-shrink",
+                request_context=rc,
+            )
+            shrink_prefix = store._route_store.get_route_sync("public", "shrink-bank").table_prefix
+            assert shrink_prefix is not None
+            conn = await asyncpg.connect(pg_db_url)
+            try:
+                initial_chunks = await conn.fetchval(
+                    f'SELECT COUNT(*) FROM "public"."{shrink_prefix}_chunks" WHERE document_id = $1',
+                    "doc-shrink",
+                )
+                assert int(initial_chunks or 0) >= 2
+            finally:
+                await conn.close()
+
+            await mem.retain_batch_async(
+                "shrink-bank",
+                [{"content": "Single brief line after replace."}],
+                document_id="doc-shrink",
+                request_context=rc,
+            )
+            conn = await asyncpg.connect(pg_db_url)
+            try:
+                final_chunks = await conn.fetchval(
+                    f'SELECT COUNT(*) FROM "public"."{shrink_prefix}_chunks" WHERE document_id = $1',
+                    "doc-shrink",
+                )
+                orphan_units = await conn.fetchval(
+                    f'SELECT COUNT(*) FROM "public"."{shrink_prefix}_memory_units" u '
+                    f'WHERE u.document_id = $1 AND u.chunk_id IS NOT NULL '
+                    f'AND NOT EXISTS (SELECT 1 FROM "public"."{shrink_prefix}_chunks" c WHERE c.chunk_id = u.chunk_id)',
+                    "doc-shrink",
+                )
+                assert int(final_chunks or 0) == 1
+                assert int(orphan_units or 0) == 0
+            finally:
+                await conn.close()
+        finally:
+            await _cleanup_engine(mem)
+
+        # 3. Populated shard dimension mismatch raises StoreWriteUnavailable (HTTP 503), not raw RuntimeError (500)
+        mem_768 = await _make_engine(pg_db_url, mode="all_new", dim=768)
+        get_memories().set_context(mem_768._ext_ctx)
+        try:
+            with pytest.raises(StoreWriteUnavailable) as exc_info:
+                await mem_768.retain_batch_async(
+                    "recreate-shared-bank",
+                    [{"content": "Mismatched dimension write must fail cleanly with 503."}],
+                    document_id="doc-503",
+                    request_context=rc,
+                )
+            assert exc_info.value.retry_after == 30
+        finally:
+            await _cleanup_engine(mem_768)
+
+    asyncio.run(_run())

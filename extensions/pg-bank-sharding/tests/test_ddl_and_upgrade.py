@@ -464,3 +464,80 @@ async def _async_dim(db_url: str, schema: str, table: str) -> int | None:
         return await get_column_vector_dimension(conn, schema, table)
     finally:
         await conn.close()
+
+
+def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_index(pg_db_url: str) -> None:
+    """Mid-reembed shards drop embedding_next/todo indexes; empty template resize restores shared indexes."""
+    from pg_bank_sharding.router import BankRoute
+
+    async def _run() -> None:
+        await asyncio.to_thread(run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384)
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            # 1. Simulate active core reembed artifacts on public.memory_units before shard creation
+            await conn.execute('ALTER TABLE "public"."memory_units" ADD COLUMN IF NOT EXISTS embedding_next vector(768)')
+            await conn.execute(
+                'CREATE INDEX IF NOT EXISTS "idx_memory_units_embedding_next" '
+                'ON "public"."memory_units" USING hnsw (embedding_next vector_cosine_ops)'
+            )
+            await conn.execute(
+                'CREATE INDEX IF NOT EXISTS "hindsight_reembed_todo_test" '
+                'ON "public"."memory_units" (id)'
+            )
+
+            await provision_bank_tables(
+                conn,
+                BankRoute("public", "reembed-test-bank", "sharded", "bank_reembed1"),
+                embedding_dimension=384,
+            )
+
+            shard_cols = await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'bank_reembed1_memory_units'
+                """
+            )
+            assert "embedding_next" not in {r["column_name"] for r in shard_cols}
+
+            shard_idxs = await conn.fetch(
+                """
+                SELECT indexname, indexdef FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename = 'bank_reembed1_memory_units'
+                """
+            )
+            assert not any("hindsight_reembed_todo_" in r["indexname"] for r in shard_idxs)
+            assert not any("embedding_next" in r["indexdef"] for r in shard_idxs)
+
+            # 2. Clean reembed artifacts on empty template, register an eager shared bank, and resize 384 -> 768
+            await conn.execute('DROP INDEX IF EXISTS "public"."idx_memory_units_embedding_next"')
+            await conn.execute('DROP INDEX IF EXISTS "public"."hindsight_reembed_todo_test"')
+            await conn.execute('ALTER TABLE "public"."memory_units" DROP COLUMN IF EXISTS embedding_next')
+            await conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING', "shared-eager-bank")
+            shared_router = RouteStore(ShardingConfig(mode="none"))
+            try:
+                await shared_router.ensure_route(conn, "public", "shared-eager-bank")
+            finally:
+                shared_router.close()
+
+            await reconcile_schema_templates_and_shards(conn, schemas=["public"], embedding_dimension=768)
+
+            assert await get_column_vector_dimension(conn, "public", "memory_units") == 768
+            shared_vec_idxs = await conn.fetch(
+                """
+                SELECT indexname FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename = 'memory_units'
+                  AND indexdef LIKE '%(embedding%'
+                """
+            )
+            assert len(shared_vec_idxs) >= 1
+        finally:
+            await conn.close()
+
+    asyncio.run(_run())

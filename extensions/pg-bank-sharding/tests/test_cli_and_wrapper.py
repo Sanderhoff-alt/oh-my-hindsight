@@ -613,3 +613,114 @@ def test_check_backup_defaults_to_public_even_when_env_schema_differs(
         assert res_clean.exit_code == 0
     finally:
         clear_config_cache()
+
+
+def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """reembed --finish cleans stray embedding_next without trigger; rename warns if index rebuild fails."""
+    from hindsight_api.migrations import run_migrations_for_schemas
+    from hindsight_ext_composite.migrations import run_extension_migrations
+
+    from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
+
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
+    clear_config_cache()
+
+    async def _setup() -> str:
+        await asyncio.to_thread(run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384)
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+        set_memories(ShardedPostgresMemories())
+        set_default_graph_retriever(None)
+        mem = MemoryEngine(
+            db_url=pg_db_url,
+            memory_llm_provider="mock",
+            memory_llm_api_key="",
+            memory_llm_model="mock",
+            embeddings=_HashEmbeddings(384),
+            cross_encoder=_NoopCrossEncoder(),
+            query_analyzer=DateparserQueryAnalyzer(),
+            run_migrations=False,
+            task_backend=SyncTaskBackend(),
+        )
+        await mem.initialize()
+        rc = RequestContext(internal=True)
+        try:
+            await mem.retain_batch_async(
+                "stray-shard-bank",
+                [{"content": "Shard row for stray column and rename index warning tests."}],
+                document_id="doc-1",
+                request_context=rc,
+            )
+            store = get_memories()
+            prefix = store._route_store.get_route_sync("public", "stray-shard-bank").table_prefix
+            assert prefix is not None
+        finally:
+            await get_memories().shutdown()
+            await mem.close()
+            set_memories(None)
+            set_default_graph_retriever(None)
+
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            await conn.execute(
+                f'ALTER TABLE "public"."{prefix}_memory_units" ADD COLUMN IF NOT EXISTS embedding_next vector(384)'
+            )
+            await conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING', "shared-warn-bank")
+            from pg_bank_sharding.router import RouteStore, ShardingConfig
+
+            shared_router = RouteStore(ShardingConfig(mode="none"))
+            try:
+                await shared_router.ensure_route(conn, "public", "shared-warn-bank")
+            finally:
+                shared_router.close()
+        finally:
+            await conn.close()
+        return prefix
+
+    prefix = asyncio.run(_setup())
+    try:
+        monkeypatch.setattr("pg_bank_sharding.cli.create_embeddings_from_env", lambda: _HashEmbeddings(384))
+        clear_config_cache()
+        finish_results = asyncio.run(run_sharded_reembed(pg_db_url, ["public"], finish=True))
+        assert finish_results[0].status == "finished"
+
+        async def _check_stray_dropped() -> None:
+            conn = await asyncpg.connect(pg_db_url)
+            try:
+                has_next = await conn.fetchval(
+                    """
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'embedding_next'
+                    """,
+                    f"{prefix}_memory_units",
+                )
+                assert has_next is None
+            finally:
+                await conn.close()
+
+        asyncio.run(_check_stray_dropped())
+
+        async def _boom_reconcile(*_args, **_kwargs) -> None:
+            raise RuntimeError("simulated post-commit index failure")
+
+        monkeypatch.setattr(
+            "hindsight_api.engine.vector_index_health.reconcile_bank_vector_indexes",
+            _boom_reconcile,
+        )
+        capsys.readouterr()
+        result = asyncio.run(
+            run_sharded_rename_bank(pg_db_url, "public", "shared-warn-bank", "shared-renamed-warn", dry_run=False)
+        )
+        assert sum(result.values()) >= 1
+        err_out = capsys.readouterr().err
+        assert "The rename itself succeeded" in err_out
+    finally:
+        clear_config_cache()

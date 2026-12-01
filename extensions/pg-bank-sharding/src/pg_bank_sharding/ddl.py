@@ -415,7 +415,9 @@ async def sync_table_constraints_and_indexes(
         idx_name = idx["index_name"]
         if idx["indisprimary"]:
             continue
-        if idx_name.startswith("idx_mu_emb_") or idx["amname"] in _VECTOR_AM_NAMES:
+        if idx_name.startswith(("idx_mu_emb_", "hindsight_reembed_todo_")) or idx["amname"] in _VECTOR_AM_NAMES:
+            continue
+        if "embedding_next" in idx["indexdef"]:
             continue
         target_idx_name = safe_prefixed_ident(prefix, idx_name)
         if target_idx_name in existing_idx_names or target_idx_name in con_backing_names:
@@ -619,6 +621,9 @@ async def provision_bank_tables(
                 f"LIKE {template_fq} INCLUDING DEFAULTS INCLUDING GENERATED"
                 ")"
             )
+            if logical_table == "memory_units":
+                # Drop any transient reembed swap column inherited from an active schema re-embed.
+                await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS embedding_next")
 
         if embedding_dimension is not None:
             await ensure_empty_vector_dimension(

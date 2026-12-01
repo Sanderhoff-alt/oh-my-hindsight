@@ -7,15 +7,24 @@ import os
 from typing import Any
 
 import asyncpg
-from hindsight_api._vector_index import configured_vector_extension
+from hindsight_api._vector_index import (
+    configured_vector_extension,
+    index_type_keyword,
+    index_using_clause,
+    per_bank_indexes_are_eager,
+    should_defer_index_creation,
+    uses_per_bank_vector_indexes,
+)
 from hindsight_api.config import DEFAULT_DATABASE_SCHEMA, get_config
 from hindsight_api.db_url import to_libpq_url
 from hindsight_api.extensions import TenantExtension, load_extension
 from hindsight_api.pg0 import parse_pg0_url, resolve_database_url
+from hindsight_api.schema_context import _current_schema
 from hindsight_ext_composite.migrations import resolve_extension_database_url, run_extension_migrations
 
 from pg_bank_sharding.ddl import (
     SHARD_TABLE_ORDER,
+    detect_vector_extension_async,
     ensure_empty_vector_dimension,
     ensure_mental_models_vector_index,
     ensure_shard_vector_index,
@@ -252,6 +261,59 @@ async def _discover_candidate_schemas(
     return list(dict.fromkeys(schemas))
 
 
+async def _restore_shared_memory_units_vector_indexes(
+    conn: asyncpg.Connection,
+    schema: str,
+    route_store: RouteStore,
+    *,
+    route_conn: asyncpg.Connection,
+    vector_extension: str,
+    concurrently: bool,
+) -> None:
+    """Restore shared ``memory_units`` vector indexes after ``ensure_empty_vector_dimension`` drops them."""
+    resolved_ext = await detect_vector_extension_async(conn, vector_extension)
+    if not uses_per_bank_vector_indexes(resolved_ext):
+        row_count = int(
+            await conn.fetchval(
+                f"SELECT COUNT(*) FROM {fq_ident(schema, 'memory_units')} WHERE embedding IS NOT NULL"
+            )
+            or 0
+        )
+        if should_defer_index_creation(resolved_ext, row_count):
+            return
+        kw = index_type_keyword(resolved_ext)
+        conc_kw = "CONCURRENTLY " if concurrently and not conn.is_in_transaction() else ""
+        await conn.execute(
+            f"CREATE INDEX {conc_kw}IF NOT EXISTS {quote_ident(f'idx_memory_units_embedding_{kw}')} "
+            f"ON {fq_ident(schema, 'memory_units')} {index_using_clause(resolved_ext)}"
+        )
+        return
+
+    if not per_bank_indexes_are_eager():
+        return
+
+    from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
+
+    try:
+        bank_rows = await conn.fetch(f"SELECT bank_id FROM {fq_ident(schema, 'banks')} ORDER BY bank_id")
+    except asyncpg.UndefinedTableError:
+        return
+    if not bank_rows:
+        return
+
+    sharded_ids = {r.bank_id for r in await route_store.list_sharded_routes(route_conn, tenant_schema=schema)}
+    idx_clause = index_using_clause(resolved_ext)
+    token = _current_schema.set(schema)
+    try:
+        for row in bank_rows:
+            bid = str(row["bank_id"])
+            if bid in sharded_ids:
+                continue
+            await reconcile_bank_vector_indexes(conn, schema, bid, idx_clause)
+    finally:
+        _current_schema.reset(token)
+
+
 async def reconcile_schema_templates_and_shards(
     conn: asyncpg.Connection,
     *,
@@ -296,12 +358,21 @@ async def reconcile_schema_templates_and_shards(
 
             if embedding_dimension is not None:
                 try:
-                    await ensure_empty_vector_dimension(
+                    resized_mu = await ensure_empty_vector_dimension(
                         conn,
                         schema,
                         "memory_units",
                         embedding_dimension,
                     )
+                    if resized_mu:
+                        await _restore_shared_memory_units_vector_indexes(
+                            conn,
+                            schema,
+                            route_store,
+                            route_conn=r_conn,
+                            vector_extension=vec_ext,
+                            concurrently=not conn.is_in_transaction(),
+                        )
                 except RuntimeError as exc:
                     # Existing populated shared banks cannot be resized automatically; log loudly.
                     logger.warning("Skipping memory_units dimension alignment on schema %s: %s", schema, exc)

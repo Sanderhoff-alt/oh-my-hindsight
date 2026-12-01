@@ -706,14 +706,23 @@ class ShardedRetainSession(RetainSession):
                         ]
                         chunks_table = fq_table("chunks")
                         if doc.replace_chunk_ids == [] or (doc.replace_chunk_ids is None and doc.document_body is not None and sorted_indices[0] == 0):
-                            # Full document replacement or re-chunking: drop orphaned tail chunks from longer versions.
-                            await conn.execute(
-                                f"DELETE FROM {chunks_table} WHERE bank_id = $1 AND document_id = $2 "
-                                "AND NOT (chunk_id = ANY($3::text[]))",
+                            # Clean orphaned tail chunks via _delete_units_for_chunks so observation/graph/entity cleanup runs.
+                            stale_rows = await conn.fetch(
+                                f"SELECT chunk_id FROM {chunks_table} "
+                                "WHERE bank_id = $1 AND document_id = $2 AND NOT (chunk_id = ANY($3::text[]))",
                                 self._bank_id,
                                 doc_id,
                                 c_ids,
                             )
+                            if stale_rows:
+                                await _delete_units_for_chunks(
+                                    conn,
+                                    ops,
+                                    fq_table,
+                                    self._bank_id,
+                                    [r["chunk_id"] for r in stale_rows],
+                                    delete_chunks=True,
+                                )
                         await conn.execute(
                             f"""
                             INSERT INTO {chunks_table} (chunk_id, document_id, bank_id, chunk_index, chunk_text, content_hash)

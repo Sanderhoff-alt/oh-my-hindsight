@@ -48,9 +48,8 @@ from hindsight_api.admin.reembed import (
 from hindsight_api.config import DEFAULT_DATABASE_SCHEMA, HindsightConfig
 from hindsight_api.db_url import is_oracle_url, to_libpq_url
 from hindsight_api.engine.embeddings import Embeddings, create_embeddings_from_env, embedding_model_id
-from hindsight_api.engine.memories import get_memories, set_memories, sql_memories
+from hindsight_api.engine.memories import get_memories, set_memories
 from hindsight_api.engine.retain import embedding_processing
-from hindsight_api.engine.schema import fq_table_explicit
 from hindsight_api.engine.storage import bank_storage_prefix, create_file_storage
 from hindsight_api.extensions import DefaultExtensionContext, TenantExtension, load_extension
 from hindsight_api.pg0 import resolve_database_url
@@ -319,50 +318,11 @@ async def _move_same_db_rows_with_route(
     dry_run: bool,
 ) -> dict[str, int]:
     """Move all rows in `schema` AND `_omh_pg_bank_sharding.bank_storage_routes` inside one PG transaction."""
-    banks = fq_table_explicit("banks", schema)
-    aliases = fq_table_explicit("bank_aliases", schema)
-    async_ops = fq_table_explicit("async_operations", schema)
     tx = conn.transaction()
     await tx.start()
     try:
-        if not await conn.fetchval(f"SELECT 1 FROM {banks} WHERE bank_id = $1 FOR UPDATE", old_bank_id):
-            raise RenameBankError(f"bank '{old_bank_id}' does not exist in schema '{schema}'")
-        if await conn.fetchval(f"SELECT 1 FROM {banks} WHERE bank_id = $1", new_bank_id):
-            raise RenameBankError(f"bank '{new_bank_id}' already exists in schema '{schema}'")
-        alias_owner = await conn.fetchval(f"SELECT bank_id FROM {aliases} WHERE alias = $1", new_bank_id)
-        if alias_owner is not None and alias_owner != old_bank_id:
-            raise RenameBankError(f"'{new_bank_id}' is an alias of bank '{alias_owner}' in schema '{schema}'")
-        if alias_owner is not None:
-            await conn.execute(f"DELETE FROM {aliases} WHERE alias = $1", new_bank_id)
-        active = await conn.fetchval(
-            f"SELECT count(*) FROM {async_ops} WHERE bank_id = $1 AND status IN ('pending', 'processing')",
-            old_bank_id,
-        )
-        if active:
-            raise RenameBankError(
-                f"bank '{old_bank_id}' has {active} pending or processing operation(s); "
-                "wait for them to finish or cancel them, then retry"
-            )
-        tables = await conn.fetch(
-            """
-            SELECT c.table_name
-            FROM information_schema.columns c
-            JOIN information_schema.tables t
-              ON t.table_schema = c.table_schema AND t.table_name = c.table_name
-            WHERE c.table_schema = $1 AND c.column_name = 'bank_id' AND t.table_type = 'BASE TABLE'
-            ORDER BY c.table_name
-            """,
-            schema,
-        )
-        await conn.execute("SET CONSTRAINTS ALL DEFERRED")
-        moved = await sql_memories().admin_move_bank_id(
-            conn=conn,
-            schema=schema,
-            tables=[row["table_name"] for row in tables],
-            old_bank_id=old_bank_id,
-            new_bank_id=new_bank_id,
-        )
-        await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        # `_move_bank_rows` opens a nested savepoint inside `tx` so both rewrites commit or roll back together.
+        moved = await _move_bank_rows(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
         route_rows = await _rename_route_row(conn, schema, old_bank_id, new_bank_id)
         if route_rows:
             moved[ROUTES_TABLE] = route_rows
@@ -420,7 +380,6 @@ async def run_sharded_rename_bank(
                         except Exception:
                             pass
                     if not dry_run:
-                        # Delegate file move and partial index rebuild via _run_rename_bank? No: files/indexes apply cleanly below:
                         from hindsight_api.admin.cli import _move_bank_files, _vector_index_clause
                         from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
 
@@ -428,7 +387,15 @@ async def run_sharded_rename_bank(
                         typer.echo(f"Stored files: {files} re-keyed under the new bank id")
                         idx_clause = _vector_index_clause()
                         if idx_clause is not None:
-                            await reconcile_bank_vector_indexes(conn, schema, new_bank_id, idx_clause)
+                            try:
+                                await reconcile_bank_vector_indexes(conn, schema, new_bank_id, idx_clause)
+                            except Exception as exc:  # noqa: BLE001 — rename already committed
+                                typer.echo(
+                                    f"Vector indexes: could not be rebuilt ({exc}). The rename itself succeeded. "
+                                    f"Re-run `hindsight-admin repair-bank --bank {new_bank_id}` once the cause is "
+                                    "cleared; until then recall on this bank runs without its index.",
+                                    err=True,
+                                )
                     return moved
                 moved = await _run_rename_bank(resolved_url, schema, old_bank_id, new_bank_id, dry_run=dry_run)
                 if route is not None and not dry_run:
@@ -633,7 +600,22 @@ async def _fill_shard_pass(
 
 async def _finish_shard_table(conn: asyncpg.Connection, schema: str, mu_table: str) -> None:
     if await _column_dimension(conn, schema, mu_table, NEXT) is not None:
-        raise RuntimeError(f"{schema}.{mu_table}: the re-embed has not swapped yet; run reembed without --finish first")
+        has_trigger = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1 AND c.relname = $2 AND t.tgname = 'hindsight_reembed' AND NOT t.tgisinternal
+            )
+            """,
+            schema,
+            mu_table,
+        )
+        if has_trigger:
+            raise RuntimeError(f"{schema}.{mu_table}: the re-embed has not swapped yet; run reembed without --finish first")
+        await conn.execute(f"ALTER TABLE {_table(schema, mu_table)} DROP COLUMN IF EXISTS {NEXT}")
     await conn.execute(f"DROP TRIGGER IF EXISTS hindsight_reembed ON {_table(schema, mu_table)}")
     await conn.execute(f"DROP FUNCTION IF EXISTS {_function(schema, mu_table)}()")
 

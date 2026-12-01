@@ -9,13 +9,14 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import asyncpg
 import psycopg2
 from hindsight_api.db_url import to_libpq_url
+from hindsight_api.engine.memories.base import StoreWriteUnavailable
 from hindsight_api.engine.schema import STORE_TABLES
 
 logger = logging.getLogger(__name__)
@@ -531,8 +532,10 @@ class RouteStore:
                         except Exception:
                             pass
                         self._sync_conn = None
-                    self._sync_conn = psycopg2.connect(libpq_url, connect_timeout=5)
+                    self._sync_conn = psycopg2.connect(libpq_url, connect_timeout=2)
                     self._sync_conn.autocommit = True
+                    with self._sync_conn.cursor() as setup_cur:
+                        setup_cur.execute("SET statement_timeout = 2000")
                     self._sync_conn_url = libpq_url
                 try:
                     with self._sync_conn.cursor() as cur:
@@ -581,7 +584,12 @@ class RouteStore:
             return None
 
         executor = self._get_sync_executor()
-        result = executor.submit(self._sync_query_route, db_url, tenant_schema, bank_id).result(timeout=10.0)
+        try:
+            result = executor.submit(self._sync_query_route, db_url, tenant_schema, bank_id).result(timeout=2.5)
+        except (FuturesTimeoutError, psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            err = StoreWriteUnavailable(f"Routing lookup temporarily unavailable for bank {bank_id!r}: {exc}")
+            err.retry_after = 5
+            raise err from exc
         if result is _SYNC_UNAVAILABLE:
             return None
         if result is not None:
