@@ -126,12 +126,57 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 2
+      - name: Determine whether Control Plane checks are needed
+        id: scope
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          if [[ -z "$changed" ]] || grep -Eq '^(control-plane/|extensions/[^/]+/ui/|scripts/apply-overlay\.sh$|scripts/format-coverage-summary\.py$|ci/audit-non-invasive\.sh$|upstream/|\.github/workflows/ci\.yml$)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report skipped Control Plane checks
+        if: steps.scope.outputs.run != 'true'
+        run: |
+          {
+            echo '### Coverage'
+            echo '- **Skipped**: No Control Plane, overlay, extension UI, or workflow files changed in this PR.'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.run == 'true'
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: upstream/hindsight/package-lock.json
+      - name: Cache Control Plane node_modules
+        if: steps.scope.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/omh-cp-build/node_modules
+            ${{ runner.temp }}/omh-cp-build/hindsight-control-plane/node_modules
+            ${{ runner.temp }}/omh-cp-build/hindsight-clients/typescript/node_modules
+          key: omh-cp-nm-${{ runner.os }}-node24-${{ hashFiles('upstream/hindsight/package-lock.json') }}-v2
+      - name: Cache Control Plane Next.js build cache
+        if: steps.scope.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/omh-cp-build/hindsight-control-plane/.next/cache
+          key: omh-cp-next-${{ runner.os }}-node24-${{ hashFiles('upstream/hindsight/package-lock.json') }}-${{ hashFiles('control-plane/patches/*.patch', 'control-plane/overlay/src/**', 'extensions/*/ui/**') }}
+          restore-keys: |
+            omh-cp-next-${{ runner.os }}-node24-${{ hashFiles('upstream/hindsight/package-lock.json') }}-
       - name: Verify control-plane patches, overlay assembly, and tests
+        if: steps.scope.outputs.run == 'true'
         run: |
           bash ci/audit-non-invasive.sh
           shopt -s nullglob
@@ -152,11 +197,11 @@ jobs:
           fi
 
           WORK="${RUNNER_TEMP:-/tmp}/omh-cp-build"
-          bash scripts/apply-overlay.sh --clean --target "${WORK}" --test --coverage --build
+          bash scripts/apply-overlay.sh --target "${WORK}" --test --coverage --build
           bash ci/audit-non-invasive.sh --cleanliness-only
 
           {
-            echo '### Control Plane Overlay Coverage (Full 77-file Vitest run on OMH sources)'
+            echo '### Control Plane Overlay Coverage (Full Vitest run on OMH sources)'
             echo "- Assembled ${#patches[@]} seam patch(es), ${#overlay_files[@]} overlay file(s), and any isolated extension UI folders via \`scripts/apply-overlay.sh\`."
             echo '- Executed full Control Plane Vitest suite with scoped V8 coverage (`src/extensions/**`, `src/app/api/ext/**`, `src/app/**/ext/**`), TypeScript check, and Next.js standalone production build.'
             echo ''
@@ -173,39 +218,56 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - uses: docker/setup-buildx-action@v3
-      - name: Build slim unified standalone image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          target: standalone
-          load: true
-          tags: omh-standalone:ci
-          build-args: |
-            INCLUDE_LOCAL_MODELS=false
-            PRELOAD_ML_MODELS=false
-          cache-from: type=gha,scope=omh-standalone-slim
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-standalone-slim,mode=max' || '' }}
-      - name: Build cp-only image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          target: cp-only
-          load: true
-          tags: omh-cp:ci
-          cache-from: |
-            type=gha,scope=omh-cp-only
-            type=gha,scope=omh-standalone-slim
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-cp-only,mode=max' || '' }}
-      - name: Smoke test omh-bootstrap wrapper and live API + Control Plane runtime
-        run: bash scripts/smoke-docker.sh --standalone omh-standalone:ci --cp omh-cp:ci --cleanup-images
-      - name: Report coverage
-        if: success()
+          fetch-depth: 2
+      - name: Determine whether Docker packaging checks are needed
+        id: scope
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          if [[ -z "$changed" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Ignore test-only and root/docs-only changes excluded by .dockerignore
+          relevant="$(grep -Ev '^(docs/|ci/|README[^/]*\.md$|AGENTS\.md$|CLAUDE\.md$|\.github/pull_request_template\.md$|scripts/test_[^/]+\.py$|control-plane/overlay/tests/|extensions/[^/]+/tests/)' <<<"$changed" || true)"
+          if grep -Eq '^(docker/|\.dockerignore$|extensions/|control-plane/|scripts/apply-overlay\.sh$|scripts/smoke-docker\.sh$|upstream/|\.github/workflows/ci\.yml$)' <<<"$relevant"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report skipped Docker packaging smoke
+        if: steps.scope.outputs.run != 'true'
         run: |
           {
             echo '### Coverage'
-            echo '- Built slim `standalone` and `cp-only` targets from `docker/Dockerfile` using `scripts/apply-overlay.sh`.'
+            echo '- **Skipped**: No Docker packaging, extension runtime, or Control Plane source files changed in this PR.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/setup-buildx-action@v3
+        if: steps.scope.outputs.run == 'true'
+      - name: Build slim standalone and cp-only images
+        if: steps.scope.outputs.run == 'true'
+        uses: docker/bake-action@v6
+        env:
+          CACHE_TO: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-ci-slim,mode=max' || '' }}
+        with:
+          files: docker/docker-bake.hcl
+          targets: ci
+      - name: Smoke test omh-bootstrap wrapper and live API + Control Plane runtime
+        if: steps.scope.outputs.run == 'true'
+        run: bash scripts/smoke-docker.sh --standalone omh-standalone:ci --cp omh-cp:ci --cleanup-images
+      - name: Report coverage
+        if: ${{ steps.scope.outputs.run == 'true' && success() }}
+        run: |
+          {
+            echo '### Coverage'
+            echo '- Built slim `standalone` and `cp-only` targets from `docker/Dockerfile` (`docker/docker-bake.hcl`) using `scripts/apply-overlay.sh`.'
             echo '- Verified `/app/omh-bin/hindsight-api` -> `omh-bootstrap` pre-flight validation, live dual-process startup (`hindsight-api` + `pg0` + Control Plane `/api/banks` DB roundtrip), and `/api/ext` runtime gating.'
           } >> "$GITHUB_STEP_SUMMARY"
