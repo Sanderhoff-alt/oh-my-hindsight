@@ -341,8 +341,18 @@ async def test_route_store_lifecycle_legacy_isolation_and_sync_lookup(
 
 
 def test_route_store_sync_lookup_timeout_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sync route lookup timeouts or connection errors raise StoreWriteUnavailable (HTTP 503)."""
+    """Sync route lookup timeouts, connection errors, or missing URL fail closed with StoreWriteUnavailable (HTTP 503)."""
     from hindsight_api.engine.memories.base import StoreWriteUnavailable
+    from pg_bank_sharding.router import _SYNC_UNAVAILABLE
+
+    # Missing DB URL must fail closed rather than treating sharded banks as shared
+    store_no_url = RouteStore(ShardingConfig(mode="all_new", route_cache_ttl_seconds=30.0))
+    try:
+        with pytest.raises(StoreWriteUnavailable) as no_url_exc:
+            store_no_url.get_route_sync("tenant_cold", "missing-bank")
+        assert no_url_exc.value.retry_after == 5
+    finally:
+        store_no_url.close()
 
     store = RouteStore(
         ShardingConfig(mode="all_new", route_cache_ttl_seconds=30.0),
@@ -356,5 +366,10 @@ def test_route_store_sync_lookup_timeout_unavailable(monkeypatch: pytest.MonkeyP
         with pytest.raises(StoreWriteUnavailable) as exc_info:
             store.get_route_sync("tenant_cold", "missing-bank")
         assert exc_info.value.retry_after == 5
+
+        monkeypatch.setattr(store, "_sync_query_route", lambda *_args, **_kwargs: _SYNC_UNAVAILABLE)
+        with pytest.raises(StoreWriteUnavailable) as unavail_exc:
+            store.get_route_sync("tenant_cold", "unstarted-pg0-bank")
+        assert unavail_exc.value.retry_after == 5
     finally:
         store.close()

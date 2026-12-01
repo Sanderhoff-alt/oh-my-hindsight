@@ -452,28 +452,14 @@ class ShardedPostgresMemories(MemoriesExtension):
         async with acquire_with_retry(backend) as core_conn:
             raw_core = _unwrap_asyncpg_conn(core_conn)
             async with self._acquire_route_conn(raw_core) as rconn:
-                existing = await self._route_store.get_route(rconn, tenant_schema, bank_id, use_cache=False)
-                if existing is not None and not existing.is_sharded:
-                    # A deleted shared bank leaves its 'shared' route behind because upstream only invokes
-                    # drop_bank_storage when store_owned_for() is True. Re-evaluate once its `banks` row is gone.
-                    banks_table = fq_ident(tenant_schema, "banks")
-                    in_core = bool(
-                        await self._route_store._run_ignoring_missing_table(
-                            raw_core,
-                            lambda: raw_core.fetchval(
-                                f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
-                                bank_id,
-                            ),
-                            False,
-                        )
-                    )
-                    if not in_core and self._sharding_config.should_shard_new_bank(tenant_schema):
-                        await self._route_store.delete_route(rconn, tenant_schema, bank_id)
-                        route = await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
-                    else:
-                        route = existing
-                elif existing is None and self._sharding_config.database_url:
-                    # On split-DB setups, check legacy bank existence against core DB before allocating a shard.
+                existing, is_deleted = await self._route_store.get_route_or_tombstone(
+                    rconn, tenant_schema, bank_id
+                )
+                if existing is not None:
+                    route = existing
+                elif not is_deleted and self._sharding_config.database_url:
+                    # On split-DB setups, check legacy bank existence against core DB before allocating a shard
+                    # (skip when a 'deleted' tombstone explicitly tells us this bank was previously deleted).
                     banks_table = fq_ident(tenant_schema, "banks")
                     in_core = bool(
                         await self._route_store._run_ignoring_missing_table(
@@ -491,7 +477,7 @@ class ShardedPostgresMemories(MemoriesExtension):
                         else await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
                     )
                 else:
-                    route = existing or await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
+                    route = await self._route_store.ensure_route(rconn, tenant_schema, bank_id)
 
             if not route.is_sharded:
                 self._mark_bank_ensured(tenant_schema, bank_id)
@@ -553,11 +539,16 @@ class ShardedPostgresMemories(MemoriesExtension):
             fq_table_provider=self._resolve_fq_table_for_backend,
         )
 
-    async def _resolve_fq_table_for_backend(self, backend: Any, bank_id: str) -> Callable[[str], str]:
+    async def _resolve_fq_table_and_route_for_backend(
+        self, backend: Any, bank_id: str
+    ) -> tuple[Callable[[str], str], BankRoute | None]:
         self._capture_backend(backend)
         async with acquire_with_retry(backend) as conn:
-            fq_table, _ = await self._fq_and_route(bank_id, conn=conn)
-            return fq_table
+            return await self._fq_and_route(bank_id, conn=conn)
+
+    async def _resolve_fq_table_for_backend(self, backend: Any, bank_id: str) -> Callable[[str], str]:
+        fq_table, _ = await self._resolve_fq_table_and_route_for_backend(backend, bank_id)
+        return fq_table
 
     async def retain(
         self,
@@ -592,16 +583,16 @@ class ShardedPostgresMemories(MemoriesExtension):
             ann_links: list[tuple] = []
             if prepared_facts:
                 try:
-                    async with acquire_with_retry(backend) as ann_conn:
-                        ann_links = await _pg_sharded.links.compute_semantic_links_ann(
-                            ann_conn,
-                            bank_id,
-                            [str(u) for u in unit_ids],
-                            [f.embedding for f in prepared_facts],
-                            fact_types=[f.fact_type for f in prepared_facts],
-                            threshold=sem_thresh,
-                            fq_table=fq_table,
-                        )
+                    # Reuse the single checked-out connection before starting conn.transaction() to avoid pool deadlocks.
+                    ann_links = await _pg_sharded.links.compute_semantic_links_ann(
+                        conn,
+                        bank_id,
+                        [str(u) for u in unit_ids],
+                        [f.embedding for f in prepared_facts],
+                        fact_types=[f.fact_type for f in prepared_facts],
+                        threshold=sem_thresh,
+                        fq_table=fq_table,
+                    )
                 except Exception as exc:
                     logger.warning(
                         "Failed to precompute sharded semantic ANN links for bank=%s: %s",
@@ -2448,9 +2439,7 @@ class ShardedPostgresMemories(MemoriesExtension):
     ) -> RelinkPassResult:
         del fq_table
         active_backend = backend if backend is not None else await self._ensure_core_backend()
-        resolved_fq = await self._resolve_fq_table_for_backend(active_backend, bank_id)
-        async with acquire_with_retry(active_backend) as c:
-            route = await self._resolve_route(bank_id, conn=c)
+        resolved_fq, route = await self._resolve_fq_table_and_route_for_backend(active_backend, bank_id)
         return await _pg_sharded.graph.relink_pass(
             backend=self._backend_proxy_for(active_backend, resolved_fq, route),
             fq_table=resolved_fq,
@@ -2472,9 +2461,7 @@ class ShardedPostgresMemories(MemoriesExtension):
     ) -> EntityPrunePassResult:
         del fq_table
         active_backend = backend if backend is not None else await self._ensure_core_backend()
-        resolved_fq = await self._resolve_fq_table_for_backend(active_backend, bank_id)
-        async with acquire_with_retry(active_backend) as c:
-            route = await self._resolve_route(bank_id, conn=c)
+        resolved_fq, route = await self._resolve_fq_table_and_route_for_backend(active_backend, bank_id)
         return await _pg_sharded.graph.entity_prune_pass(
             backend=self._backend_proxy_for(active_backend, resolved_fq, route),
             fq_table=resolved_fq,
@@ -2528,9 +2515,7 @@ class ShardedPostgresMemories(MemoriesExtension):
     ) -> ObservationChunkIds:
         del fq_table, carried_sources
         active_backend = backend if backend is not None else await self._ensure_core_backend()
-        resolved_fq = await self._resolve_fq_table_for_backend(active_backend, bank_id)
-        async with acquire_with_retry(active_backend) as c:
-            route = await self._resolve_route(bank_id, conn=c)
+        resolved_fq, route = await self._resolve_fq_table_and_route_for_backend(active_backend, bank_id)
         return await _pg_sharded.documents.recall_observation_chunk_ids(
             backend=active_backend,
             ops=self._ops_for(ops, resolved_fq, route),
@@ -3643,9 +3628,7 @@ class ShardedPostgresMemories(MemoriesExtension):
     ) -> Any:
         del fq_table
         active_backend = backend if backend is not None else await self._ensure_core_backend()
-        resolved_fq = await self._resolve_fq_table_for_backend(active_backend, bank_id)
-        async with acquire_with_retry(active_backend) as c:
-            route = await self._resolve_route(bank_id, conn=c)
+        resolved_fq, route = await self._resolve_fq_table_and_route_for_backend(active_backend, bank_id)
         return await _pg_sharded.transfer.import_observations(
             backend=self._backend_proxy_for(active_backend, resolved_fq, route),
             ops=self._ops_for(ops, resolved_fq, route),

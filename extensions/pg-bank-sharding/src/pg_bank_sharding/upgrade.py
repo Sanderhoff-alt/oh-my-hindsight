@@ -116,6 +116,8 @@ async def sync_shard_table_from_template(
 
     for col in template_cols:
         col_name = col["column_name"]
+        if logical_table == "memory_units" and col_name == "embedding_next":
+            continue
         if col_name not in shard_cols:
             add_clause = _format_add_column_ddl(col)
             await conn.execute(f"ALTER TABLE {shard_fq} {add_clause}")
@@ -204,13 +206,23 @@ async def sync_route_tables_and_revision(
             concurrently=concurrently,
         )
 
+    dim_aligned = True
     if embedding_dimension is not None:
-        await ensure_empty_vector_dimension(
-            conn,
-            schema,
-            f"{route.table_prefix}_memory_units",
-            embedding_dimension,
-        )
+        try:
+            await ensure_empty_vector_dimension(
+                conn,
+                schema,
+                f"{route.table_prefix}_memory_units",
+                embedding_dimension,
+            )
+        except RuntimeError as exc:
+            dim_aligned = False
+            logger.warning(
+                "Skipping memory_units dimension alignment on shard %s.%s: %s",
+                schema,
+                f"{route.table_prefix}_memory_units",
+                exc,
+            )
 
     await ensure_shard_vector_index(
         conn,
@@ -220,7 +232,7 @@ async def sync_route_tables_and_revision(
         concurrently=concurrently,
     )
 
-    if core_revision is not None:
+    if core_revision is not None and dim_aligned:
         await r_conn.execute(
             f"UPDATE {ROUTES_TABLE} SET synced_core_revision = $1 "
             "WHERE tenant_schema = $2 AND bank_id = $3",

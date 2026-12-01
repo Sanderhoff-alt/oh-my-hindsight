@@ -946,25 +946,79 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
         )
         rc = RequestContext(internal=True)
 
-        # 1. Deleted shared bank must NOT remain pinned to 'shared' when recreated under MODE=all_new
-        mem_none = await _make_engine(pg_db_url, mode="none", dim=384)
-        try:
-            await mem_none.ensure_bank_profile("recreate-shared-bank", request_context=rc)
-            assert get_memories().store_owned_for("recreate-shared-bank") is False
-            await mem_none.delete_bank("recreate-shared-bank", request_context=rc)
-        finally:
-            await _cleanup_engine(mem_none)
-
+        # 1. Deleted sharded bank leaves a 'deleted' tombstone so concurrent bank row creation cannot lock it to 'shared'
         mem = await _make_engine(pg_db_url, mode="all_new", dim=384)
+        get_memories().set_context(mem._ext_ctx)
         try:
             await mem.retain_batch_async(
-                "recreate-shared-bank",
-                [{"content": "Recreated after shared deletion now gets its own shard."}],
-                document_id="doc-recreated",
+                "tombstone-bank",
+                [{"content": "Initial sharded bank before deletion."}],
+                document_id="doc-before-del",
                 request_context=rc,
             )
             store = get_memories()
-            assert store.store_owned_for("recreate-shared-bank") is True
+            assert store.store_owned_for("tombstone-bank") is True
+            await mem.delete_bank("tombstone-bank", request_context=rc)
+
+            # Simulate a stale worker inserting into `public.banks` while cache hadn't noticed deletion yet
+            conn = await asyncpg.connect(pg_db_url)
+            try:
+                backend_val = await conn.fetchval(
+                    "SELECT backend FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'public' AND bank_id = $1",
+                    "tombstone-bank",
+                )
+                assert backend_val == "deleted"
+                await conn.execute(
+                    'INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING',
+                    "tombstone-bank",
+                )
+            finally:
+                await conn.close()
+
+            # Recreating/writing must allocate a fresh shard rather than pinning tombstone-bank to 'shared'
+            store._ensured_banks.clear()
+            await mem.retain_batch_async(
+                "tombstone-bank",
+                [{"content": "Recreated sharded bank stays sharded despite pre-existing banks row."}],
+                document_id="doc-recreated",
+                request_context=rc,
+            )
+            assert store.store_owned_for("tombstone-bank") is True
+
+            # Verify direct store.retain() succeeds on a 1-connection pool without self-deadlocking
+            from hindsight_api.engine.db.postgresql import PostgreSQLBackend
+            from hindsight_api.engine.retain.types import ProcessedFact
+
+            pool1 = PostgreSQLBackend()
+            await pool1.initialize(pg_db_url, min_size=1, max_size=1, statement_cache_size=0)
+            prev_backend = store._core_backend
+            prev_owns = store._owns_core_backend
+            store._core_backend = pool1
+            store._owns_core_backend = False
+            try:
+                direct_res = await store.retain(
+                    "tombstone-bank",
+                    [str(uuid.uuid4())],
+                    [
+                        ProcessedFact(
+                            fact_text="Single-pool retain without nested ann_conn deadlock.",
+                            fact_type="world",
+                            embedding=[0.01] * 384,
+                            occurred_start=None,
+                            occurred_end=None,
+                            mentioned_at=None,
+                            context="",
+                            metadata={},
+                        )
+                    ],
+                    document_id="doc-recreated",
+                )
+                assert len(direct_res["unit_ids"]) == 1
+            finally:
+                store._core_backend = prev_backend
+                store._owns_core_backend = prev_owns
+                await pool1.shutdown()
 
             # 2. Shrinking chunk count on commit() deletes stale chunks via _delete_units_for_chunks cleanly
             long_text = " ".join(f"Paragraph sentence number {i} discusses distinct orbital telemetry." for i in range(25))
@@ -1017,7 +1071,7 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
         try:
             with pytest.raises(StoreWriteUnavailable) as exc_info:
                 await mem_768.retain_batch_async(
-                    "recreate-shared-bank",
+                    "tombstone-bank",
                     [{"content": "Mismatched dimension write must fail cleanly with 503."}],
                     document_id="doc-503",
                     request_context=rc,

@@ -17,7 +17,7 @@ def upgrade() -> None:
         CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
             tenant_schema         TEXT NOT NULL,
             bank_id               TEXT NOT NULL,
-            backend               TEXT NOT NULL CHECK (backend IN ('shared', 'sharded')),
+            backend               TEXT NOT NULL CHECK (backend IN ('shared', 'sharded', 'deleted')),
             table_prefix          TEXT,
             synced_core_revision  TEXT,
             created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),

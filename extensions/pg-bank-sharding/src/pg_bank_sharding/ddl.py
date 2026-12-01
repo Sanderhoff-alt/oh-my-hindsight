@@ -615,14 +615,27 @@ async def provision_bank_tables(
         )
         for logical_table in SHARD_TABLE_ORDER:
             template_fq = fq_ident(schema, logical_table)
-            shard_fq = fq_ident(schema, f"{prefix}_{logical_table}")
+            shard_name = f"{prefix}_{logical_table}"
+            shard_fq = fq_ident(schema, shard_name)
+            existed_before = False
+            if logical_table == "memory_units":
+                existed_before = bool(
+                    await conn.fetchval(
+                        "SELECT EXISTS ("
+                        "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')"
+                        ")",
+                        schema,
+                        shard_name,
+                    )
+                )
             await conn.execute(
                 f"CREATE TABLE IF NOT EXISTS {shard_fq} ("
                 f"LIKE {template_fq} INCLUDING DEFAULTS INCLUDING GENERATED"
                 ")"
             )
-            if logical_table == "memory_units":
-                # Drop any transient reembed swap column inherited from an active schema re-embed.
+            if logical_table == "memory_units" and not existed_before:
+                # Only drop template-inherited reembed swap column on initial creation so active shard reembed is untouched.
                 await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS embedding_next")
 
         if embedding_dimension is not None:

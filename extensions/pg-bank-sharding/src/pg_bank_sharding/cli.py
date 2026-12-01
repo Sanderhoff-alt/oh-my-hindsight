@@ -300,6 +300,11 @@ async def _move_sharded_bank_files(
 async def _rename_route_row(
     route_conn: asyncpg.Connection, schema: str, old_bank_id: str, new_bank_id: str
 ) -> int:
+    await route_conn.execute(
+        f"DELETE FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'",
+        schema,
+        new_bank_id,
+    )
     status = await route_conn.execute(
         f"UPDATE {ROUTES_TABLE} SET bank_id = $1 WHERE tenant_schema = $2 AND bank_id = $3",
         new_bank_id,

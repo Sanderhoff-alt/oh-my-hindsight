@@ -515,7 +515,52 @@ def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_
             assert not any("hindsight_reembed_todo_" in r["indexname"] for r in shard_idxs)
             assert not any("embedding_next" in r["indexdef"] for r in shard_idxs)
 
-            # 2. Clean reembed artifacts on empty template, register an eager shared bank, and resize 384 -> 768
+            # Re-running provision_bank_tables on an ALREADY existing shard must preserve active shard reembed column
+            await conn.execute('ALTER TABLE "public"."bank_reembed1_memory_units" ADD COLUMN embedding_next vector(768)')
+            await provision_bank_tables(
+                conn,
+                BankRoute("public", "reembed-test-bank", "sharded", "bank_reembed1"),
+                embedding_dimension=384,
+            )
+            preserved_cols = await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'bank_reembed1_memory_units'
+                """
+            )
+            assert "embedding_next" in {r["column_name"] for r in preserved_cols}
+            await conn.execute('ALTER TABLE "public"."bank_reembed1_memory_units" DROP COLUMN embedding_next')
+
+            # Template column sync must skip template's transient embedding_next, AND populated shard resize mismatch must not abort other shards
+            populated_router = RouteStore(ShardingConfig(mode="all_new"))
+            try:
+                pop_route = await populated_router.ensure_route(conn, "public", "populated-384-bank")
+                empty_route = await populated_router.ensure_route(conn, "public", "empty-384-bank")
+            finally:
+                populated_router.close()
+            await provision_bank_tables(conn, pop_route, embedding_dimension=384)
+            await provision_bank_tables(conn, empty_route, embedding_dimension=384)
+            from hindsight_api.engine.retain.types import embedding_to_pgvector
+
+            await conn.execute(
+                f'INSERT INTO "public"."{pop_route.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) '
+                "VALUES ($1, 'populated-384-bank', 'kept row', 'world', $2)",
+                uuid.uuid4(),
+                embedding_to_pgvector([0.01] * 384),
+            )
+
+            await reconcile_schema_templates_and_shards(conn, schemas=["public"], embedding_dimension=384)
+            # Clean reembed artifacts on empty template, register an eager shared bank, and resize 384 -> 768;
+            # meanwhile re-add embedding_next temporarily to template to confirm template-diff sync skips it
+            empty_cols_after_sync = await conn.fetch(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = $1
+                """,
+                f"{empty_route.table_prefix}_memory_units",
+            )
+            assert "embedding_next" not in {r["column_name"] for r in empty_cols_after_sync}
+
             await conn.execute('DROP INDEX IF EXISTS "public"."idx_memory_units_embedding_next"')
             await conn.execute('DROP INDEX IF EXISTS "public"."hindsight_reembed_todo_test"')
             await conn.execute('ALTER TABLE "public"."memory_units" DROP COLUMN IF EXISTS embedding_next')
@@ -529,6 +574,9 @@ def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_
             await reconcile_schema_templates_and_shards(conn, schemas=["public"], embedding_dimension=768)
 
             assert await get_column_vector_dimension(conn, "public", "memory_units") == 768
+            # Populated shard stays 384 without aborting; empty shard resizes to 768 cleanly
+            assert await get_column_vector_dimension(conn, "public", f"{pop_route.table_prefix}_memory_units") == 384
+            assert await get_column_vector_dimension(conn, "public", f"{empty_route.table_prefix}_memory_units") == 768
             shared_vec_idxs = await conn.fetch(
                 """
                 SELECT indexname FROM pg_indexes

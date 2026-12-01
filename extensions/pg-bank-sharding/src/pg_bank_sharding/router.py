@@ -284,7 +284,7 @@ class RouteStore:
             conn,
             lambda: conn.fetchrow(
                 f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                "WHERE tenant_schema = $1 AND bank_id = $2",
+                "WHERE tenant_schema = $1 AND bank_id = $2 AND backend <> 'deleted'",
                 tenant_schema,
                 bank_id,
             ),
@@ -313,7 +313,7 @@ class RouteStore:
             conn,
             lambda: conn.fetch(
                 f"SELECT bank_id, backend, table_prefix FROM {ROUTES_TABLE} "
-                "WHERE tenant_schema = $1 AND bank_id = ANY($2::text[])",
+                "WHERE tenant_schema = $1 AND bank_id = ANY($2::text[]) AND backend <> 'deleted'",
                 tenant_schema,
                 unique_ids,
             ),
@@ -354,6 +354,30 @@ class RouteStore:
             )
         return [self._row_to_route(row["tenant_schema"], row["bank_id"], row) for row in rows]
 
+    async def get_route_or_tombstone(
+        self,
+        conn: asyncpg.Connection,
+        tenant_schema: str,
+        bank_id: str,
+    ) -> tuple[BankRoute | None, bool]:
+        """Return ``(active_route, is_deleted_tombstone)`` directly from PostgreSQL."""
+        row = await self._run_ignoring_missing_table(
+            conn,
+            lambda: conn.fetchrow(
+                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
+                "WHERE tenant_schema = $1 AND bank_id = $2",
+                tenant_schema,
+                bank_id,
+            ),
+            None,
+        )
+        if row is None:
+            return None, False
+        if row["backend"] == "deleted":
+            self.cache.invalidate(tenant_schema, bank_id)
+            return None, True
+        return self._row_to_route(tenant_schema, bank_id, row), False
+
     async def ensure_route(
         self,
         conn: asyncpg.Connection,
@@ -364,23 +388,27 @@ class RouteStore:
 
         Existing banks already recorded in ``<tenant_schema>.banks`` without a route row
         are recorded permanently as ``'shared'`` so policy changes never orphan legacy data.
+        Deleted sharded banks leave a ``'deleted'`` tombstone so a stale worker creating the
+        ``banks`` row concurrently never pins a recreated bank to ``'shared'``.
         """
-        existing = await self.get_route(conn, tenant_schema, bank_id, use_cache=False)
+        existing, is_deleted = await self.get_route_or_tombstone(conn, tenant_schema, bank_id)
         if existing is not None:
             return existing
 
-        # Legacy safety net: if the bank already exists in core banks, lock it to 'shared'.
-        banks_table = fq_ident(tenant_schema, "banks")
-        in_core_banks = bool(
-            await self._run_ignoring_missing_table(
-                conn,
-                lambda: conn.fetchval(
-                    f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
-                    bank_id,
-                ),
-                False,
+        in_core_banks = False
+        if not is_deleted:
+            # Legacy safety net: if the bank already exists in core banks, lock it to 'shared'.
+            banks_table = fq_ident(tenant_schema, "banks")
+            in_core_banks = bool(
+                await self._run_ignoring_missing_table(
+                    conn,
+                    lambda: conn.fetchval(
+                        f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
+                        bank_id,
+                    ),
+                    False,
+                )
             )
-        )
 
         if in_core_banks or not self.config.should_shard_new_bank(tenant_schema):
             return await self._insert_shared_route(conn, tenant_schema, bank_id)
@@ -397,7 +425,9 @@ class RouteStore:
             f"""
             INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix)
             VALUES ($1, $2, 'shared', NULL)
-            ON CONFLICT (tenant_schema, bank_id) DO NOTHING
+            ON CONFLICT (tenant_schema, bank_id) DO UPDATE
+            SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL
+            WHERE {ROUTES_TABLE}.backend = 'deleted'
             RETURNING backend, table_prefix
             """,
             tenant_schema,
@@ -406,7 +436,7 @@ class RouteStore:
         if row is None:
             row = await conn.fetchrow(
                 f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                "WHERE tenant_schema = $1 AND bank_id = $2",
+                "WHERE tenant_schema = $1 AND bank_id = $2 AND backend <> 'deleted'",
                 tenant_schema,
                 bank_id,
             )
@@ -446,10 +476,31 @@ class RouteStore:
                 tenant_schema,
                 bank_id,
             )
-            if existing is not None:
+            if existing is not None and existing["backend"] != "deleted":
                 route = self._row_to_route(tenant_schema, bank_id, existing)
                 self._cache_if_committed(conn, route)
                 return route
+
+            if existing is not None and existing["backend"] == "deleted":
+                try:
+                    async with conn.transaction():
+                        revived = await conn.fetchrow(
+                            f"""
+                            UPDATE {ROUTES_TABLE}
+                            SET backend = 'sharded', table_prefix = $3, synced_core_revision = NULL
+                            WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'
+                            RETURNING backend, table_prefix
+                            """,
+                            tenant_schema,
+                            bank_id,
+                            candidate,
+                        )
+                except asyncpg.UniqueViolationError:
+                    continue
+                if revived is not None:
+                    route = self._row_to_route(tenant_schema, bank_id, revived)
+                    self._cache_if_committed(conn, route)
+                    return route
             # Otherwise table_prefix collided under UNIQUE (tenant_schema, table_prefix); retry.
 
         raise RuntimeError(
@@ -479,7 +530,12 @@ class RouteStore:
             await self._run_ignoring_missing_table(
                 conn,
                 lambda: conn.execute(
-                    f"DELETE FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
+                    f"""
+                    INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, synced_core_revision)
+                    VALUES ($1, $2, 'deleted', NULL, NULL)
+                    ON CONFLICT (tenant_schema, bank_id) DO UPDATE
+                    SET backend = 'deleted', table_prefix = NULL, synced_core_revision = NULL
+                    """,
                     tenant_schema,
                     bank_id,
                 ),
@@ -541,7 +597,7 @@ class RouteStore:
                     with self._sync_conn.cursor() as cur:
                         cur.execute(
                             f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                            "WHERE tenant_schema = %s AND bank_id = %s",
+                            "WHERE tenant_schema = %s AND bank_id = %s AND backend <> 'deleted'",
                             (tenant_schema, bank_id),
                         )
                         row = cur.fetchone()
@@ -581,7 +637,11 @@ class RouteStore:
             self._sync_db_url_provider() if self._sync_db_url_provider is not None else None
         )
         if not db_url:
-            return None
+            err = StoreWriteUnavailable(
+                f"Routing lookup unavailable for bank {bank_id!r}: no database URL configured"
+            )
+            err.retry_after = 5
+            raise err
 
         executor = self._get_sync_executor()
         try:
@@ -591,7 +651,11 @@ class RouteStore:
             err.retry_after = 5
             raise err from exc
         if result is _SYNC_UNAVAILABLE:
-            return None
+            err = StoreWriteUnavailable(
+                f"Routing lookup temporarily unavailable for bank {bank_id!r}: database URL unresolved"
+            )
+            err.retry_after = 5
+            raise err
         if result is not None:
             route = result  # type: ignore[assignment]
             self.cache.put(route)
