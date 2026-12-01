@@ -57,6 +57,7 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
 2. 在 `on_startup()` 中通过 `asyncio.to_thread` 对目标 `db_url` 运行独立 Alembic 实例，使用专属版本表 `version_table="alembic_version_ext_<pkg>"`（首个迁移 `down_revision = None`）。
 3. 在目标 PostgreSQL 库上获取双参数 Advisory Lock `pg_try_advisory_lock(0x4F4D48, objid)`（以 `classid=0x4F4D48` 与内核的 `0` 物理隔离）。
 4. 严禁跨库建立指向内核表（如 `banks`、`documents`）的物理 SQL `FOREIGN KEY`，统一改用逻辑关联字段（如 `tenant_schema` + `bank_id` 加索引）。
+5. 每个迁移文件顶层都必须同时定义 `def upgrade()` 与 `def downgrade()`（即便运行时只触发升级，也需保留以便人工/灰度回滚）；禁止写 `op.execute("COMMIT")`，凡含 `CONCURRENTLY` 的 DDL 必须放在 `with op.get_context().autocommit_block():` 块内。
 
 ## 5. 前端组合与运行时按需启用
 

@@ -463,6 +463,147 @@ def _validate_version_table_expr(
     return None
 
 
+_SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+_SQL_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+
+
+def _is_alembic_revision_file(tree: ast.Module, py_file: Path) -> bool:
+    if (
+        py_file.parent.name == "versions"
+        and py_file.name != "__init__.py"
+        and (
+            py_file.parent.parent.name in {"alembic", "migrations"}
+            or (py_file.parent.parent / "env.py").is_file()
+            or (py_file.parent.parent / "script.py.mako").is_file()
+        )
+    ):
+        return True
+    assigned: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    assigned.add(target.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            assigned.add(stmt.target.id)
+    return {"revision", "down_revision"}.issubset(assigned)
+
+
+def _strip_sql_comments(sql: str) -> str:
+    return _SQL_LINE_COMMENT_RE.sub("", _SQL_BLOCK_COMMENT_RE.sub("", sql))
+
+
+def _is_op_call(node: ast.Call) -> bool:
+    return (
+        isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "op"
+    )
+
+
+def _sql_args_for_call(
+    node: ast.Call, *, unwrap_op_text: bool = False
+) -> list[ast.expr]:
+    args = [*node.args[:1]] + [
+        kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
+    ]
+    if not (unwrap_op_text and _is_op_call(node) and _call_name(node.func) == "execute"):
+        return args
+    out: list[ast.expr] = []
+    for arg in args:
+        if isinstance(arg, ast.Call) and _call_name(arg.func) == "text":
+            out.extend(
+                [*arg.args[:1]]
+                + [kw.value for kw in arg.keywords if kw.arg in {"text", "statement", "sql"}]
+            )
+        else:
+            out.append(arg)
+    return out
+
+
+def _is_concurrently_call(node: ast.Call, *, migration_context: bool) -> bool:
+    if not migration_context and not _is_op_call(node):
+        return False
+    fname = _call_name(node.func)
+    if fname in {"execute", "text"}:
+        for sql_arg in _sql_args_for_call(node, unwrap_op_text=not migration_context):
+            sql_text = _flatten_str_expr(sql_arg)
+            if sql_text and re.search(r"\bCONCURRENTLY\b", _strip_sql_comments(sql_text), re.IGNORECASE):
+                return True
+    elif fname in {"create_index", "drop_index"}:
+        for kw in node.keywords:
+            if (
+                kw.arg == "postgresql_concurrently"
+                and isinstance(kw.value, ast.Constant)
+                and bool(kw.value.value)
+            ):
+                return True
+    return False
+
+
+def _with_has_autocommit_block(node: ast.With | ast.AsyncWith) -> bool:
+    for item in node.items:
+        for sub in ast.walk(item.context_expr):
+            if isinstance(sub, ast.Call):
+                if _call_name(sub.func) == "autocommit_block":
+                    return True
+    return False
+
+
+def _find_unguarded_concurrently_lines(
+    tree: ast.Module, *, migration_context: bool
+) -> list[int]:
+    unguarded_in_scope: dict[tuple[str, ...], list[int]] = {}
+    call_sites: dict[str, list[tuple[tuple[str, ...], bool]]] = {}
+
+    def _visit(node: ast.AST, fn_stack: tuple[str, ...], in_autocommit: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child_stack = (*fn_stack, node.name)
+            for arg in node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
+                _visit(arg, fn_stack, in_autocommit)
+            for stmt in node.body:
+                _visit(stmt, child_stack, False)
+            return
+
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                _visit(item.context_expr, fn_stack, in_autocommit)
+                if item.optional_vars is not None:
+                    _visit(item.optional_vars, fn_stack, in_autocommit)
+            body_autocommit = in_autocommit or _with_has_autocommit_block(node)
+            for stmt in node.body:
+                _visit(stmt, fn_stack, body_autocommit)
+            return
+
+        if isinstance(node, ast.Call):
+            if not in_autocommit and _is_concurrently_call(node, migration_context=migration_context):
+                unguarded_in_scope.setdefault(fn_stack, []).append(node.lineno)
+            if isinstance(node.func, ast.Name):
+                call_sites.setdefault(node.func.id, []).append((fn_stack, in_autocommit))
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, fn_stack, in_autocommit)
+
+    _visit(tree, (), False)
+
+    def _is_scope_guarded(scope: tuple[str, ...], seen: set[tuple[str, ...]]) -> bool:
+        if not scope or scope in {("upgrade",), ("downgrade",)}:
+            return False
+        if len(scope) > 1 or scope in seen:
+            return False
+        sites = call_sites.get(scope[0], [])
+        if not sites:
+            return False
+        seen = seen | {scope}
+        return all(in_ac or _is_scope_guarded(caller, seen) for caller, in_ac in sites)
+
+    result: list[int] = []
+    for scope, lines in unguarded_in_scope.items():
+        if not _is_scope_guarded(scope, set()):
+            result.extend(lines)
+    return sorted(set(result))
+
+
 def _check_migration_ast(
     py_file: Path,
     rel_file: Path,
@@ -476,6 +617,23 @@ def _check_migration_ast(
         return [f"{rel_file}:{exc.lineno or 1}: Python syntax error: {exc.msg}"]
 
     is_composite = pkg_name == COMPOSITE_PKG_DIR
+    is_revision = _is_alembic_revision_file(tree, py_file)
+    is_migration_context = not is_composite and (
+        is_revision or bool({"alembic", "migrations"} & set(rel_file.parts))
+    )
+
+    if not is_composite and is_revision:
+        top_fns = {
+            stmt.name
+            for stmt in tree.body
+            if isinstance(stmt, ast.FunctionDef)
+        }
+        missing = [fn for fn in ("upgrade", "downgrade") if fn not in top_fns]
+        if missing:
+            violations.append(
+                f"{rel_file}:1: Alembic revision missing required synchronous top-level function(s): "
+                + ", ".join(f"{fn}()" for fn in missing)
+            )
 
     for node in ast.walk(tree):
         # 1. Prohibits registering into core's alembic_version via alembic_version_locations()
@@ -525,10 +683,15 @@ def _check_migration_ast(
                             f"'{tbl}' is forbidden; use logical (tenant_schema, bank_id) columns"
                         )
             elif fname in {"execute", "text"}:
-                sql_args = [*node.args[:1]] + [
-                    kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
-                ]
-                for sql_arg in sql_args:
+                if is_migration_context or _is_op_call(node):
+                    for sql_arg in _sql_args_for_call(node, unwrap_op_text=not is_migration_context):
+                        sql_text = _flatten_str_expr(sql_arg)
+                        if sql_text and _strip_sql_comments(sql_text).strip().rstrip(";").upper() == "COMMIT":
+                            violations.append(
+                                f"{rel_file}:{node.lineno}: manual execute('COMMIT') is forbidden; "
+                                "use 'with op.get_context().autocommit_block():'"
+                            )
+                for sql_arg in _sql_args_for_call(node):
                     sql_text = _flatten_str_expr(sql_arg)
                     if not sql_text:
                         continue
@@ -568,6 +731,16 @@ def _check_migration_ast(
                         err = _validate_version_table_expr(val, rel_file, node.lineno)
                         if err:
                             violations.append(err)
+
+    unguarded_concurrently = _find_unguarded_concurrently_lines(
+        tree, migration_context=is_migration_context
+    )
+    if unguarded_concurrently:
+        lines_str = ", ".join(str(ln) for ln in unguarded_concurrently)
+        violations.append(
+            f"{rel_file}:{unguarded_concurrently[0]}: CONCURRENTLY DDL at line(s) {lines_str} "
+            "must run inside 'with op.get_context().autocommit_block():'"
+        )
     return violations
 
 
