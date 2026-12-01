@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Enforce cross-package extension isolation and migration hygiene gates."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import configparser
+import os
+import posixpath
+import re
+import sys
+from pathlib import Path
+
+COMPOSITE_PKG_DIR = "hindsight-ext-composite"
+COMPOSITE_MODULE = "hindsight_ext_composite"
+EXCLUDED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        "build",
+        "dist",
+        ".eggs",
+    }
+)
+FRONTEND_FILE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"})
+DEFAULT_FRONTEND_SHARED_STEMS = frozenset(
+    {"auth", "registry", "runtime", "header-links", "middleware-hook"}
+)
+BASELINE_CORE_TABLES = frozenset(
+    {
+        "alembic_version",
+        "async_operations",
+        "banks",
+        "chunks",
+        "directives",
+        "documents",
+        "entities",
+        "entity_cooccurrences",
+        "memory_links",
+        "memory_units",
+        "mental_models",
+        "unit_entities",
+        "webhook_deliveries",
+        "webhooks",
+    }
+)
+
+_COMMENT_OR_STR_RE = re.compile(
+    r"""
+    (?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)
+    |(?P<block>/\*[\s\S]*?\*/)
+    |(?P<line>//[^\n]*)
+    """,
+    re.VERBOSE,
+)
+_ES_BINDING = (
+    r"(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\}|"
+    r"[A-Za-z_$][\w$]*(?:\s*,\s*(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\}))?)"
+)
+_TS_IMPORT_RE = re.compile(
+    rf"""
+    (?<![.$\w])import\s+(?:type\s+)?{_ES_BINDING}\s+from\s+["']([^"']+)["']
+    |(?<![.$\w])export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{{[^}}]*\}})\s+from\s+["']([^"']+)["']
+    |(?<![.$\w])import\s+["']([^"']+)["']
+    |(?<![.$\w])import\s*\(\s*["']([^"']+)["']\s*\)
+    |(?<![.$\w])require\s*\(\s*["']([^"']+)["']\s*\)
+    """,
+    re.VERBOSE,
+)
+_SCHEMA_QUAL_PREFIX = r"(?:(?:[`\"\w]+|[`\"]?\{_VAR_\}[`\"]?)\.)?(?:\{_VAR_\})?"
+_SQL_CREATE_TABLE_RE = re.compile(
+    rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    rf"{_SCHEMA_QUAL_PREFIX}[`\"]?([A-Za-z_][A-Za-z0-9_]*)[`\"]?\b",
+    re.IGNORECASE,
+)
+_SQL_REFERENCES_RE = re.compile(
+    rf"\bREFERENCES\s+{_SCHEMA_QUAL_PREFIX}[`\"]?([A-Za-z_][A-Za-z0-9_]*)[`\"]?"
+    r"(?=\s*\(|\s|;|,|$)",
+    re.IGNORECASE,
+)
+
+
+def _iter_files(root: Path, suffixes: frozenset[str], *, skip_tests: bool = False) -> list[Path]:
+    if not root.is_dir():
+        return []
+    files: list[Path] = []
+    visited: set[tuple[int, int]] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        st = os.stat(dirpath)
+        key = (st.st_dev, st.st_ino)
+        if key in visited:
+            dirnames[:] = []
+            continue
+        visited.add(key)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in EXCLUDED_DIRS
+            and not d.endswith(".egg-info")
+            and not (skip_tests and d == "tests")
+        )
+        for fname in sorted(filenames):
+            path = Path(dirpath) / fname
+            if not path.is_file():
+                continue
+            if not suffixes or path.suffix in suffixes:
+                files.append(path)
+    return files
+
+
+def _check_external_symlinks(root: Path, repo_root: Path, pkg_label: str) -> list[str]:
+    if not root.is_dir():
+        return []
+    root_resolved = root.resolve()
+    violations: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in EXCLUDED_DIRS and not d.endswith(".egg-info")
+        )
+        for entry_name in [*dirnames, *sorted(filenames)]:
+            entry = Path(dirpath) / entry_name
+            if not entry.is_symlink():
+                continue
+            target = entry.resolve()
+            if not target.is_relative_to(root_resolved):
+                violations.append(
+                    f"{entry.relative_to(repo_root)}: external symlink target '{target}' "
+                    f"escapes '{pkg_label}'"
+                )
+    return violations
+
+
+def _strip_js_comments(source: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        if match.group("str") is not None:
+            return match.group("str")
+        # Preserve line numbers for accurate violation reporting.
+        text = match.group(0)
+        return "\n" * text.count("\n")
+
+    return _COMMENT_OR_STR_RE.sub(_repl, source)
+
+
+def _discover_python_modules_by_ext(extensions_root: Path) -> dict[str, set[str]]:
+    modules_by_ext: dict[str, set[str]] = {}
+    if not extensions_root.is_dir():
+        return modules_by_ext
+    for pkg_dir in sorted(extensions_root.iterdir()):
+        if not pkg_dir.is_dir() or pkg_dir.name.startswith("."):
+            continue
+        owned: set[str] = set()
+        slug = pkg_dir.name.replace("-", "_")
+        owned.add(slug)
+        if not slug.startswith("hindsight_ext_"):
+            owned.add(f"hindsight_ext_{slug}")
+        src_dir = pkg_dir / "src"
+        if src_dir.is_dir():
+            for child in src_dir.iterdir():
+                if child.is_dir() and not child.name.startswith(".") and not child.name.endswith(".egg-info"):
+                    owned.add(child.name)
+                elif child.is_file() and child.suffix == ".py" and child.stem != "__init__":
+                    owned.add(child.stem)
+        modules_by_ext[pkg_dir.name] = owned
+    return modules_by_ext
+
+
+def _extract_dynamic_import_target(node: ast.Call) -> str | None:
+    fname = _call_name(node.func)
+    if fname not in {"import_module", "__import__"}:
+        return None
+    target_arg = node.args[0] if node.args else next(
+        (kw.value for kw in node.keywords if kw.arg == "name"), None
+    )
+    if isinstance(target_arg, ast.Constant) and isinstance(target_arg.value, str):
+        return target_arg.value
+    return None
+
+
+def _check_python_cross_imports(repo_root: Path) -> list[str]:
+    extensions_root = repo_root / "extensions"
+    modules_by_ext = _discover_python_modules_by_ext(extensions_root)
+    violations: list[str] = []
+
+    for pkg_dir in sorted(extensions_root.iterdir()) if extensions_root.is_dir() else []:
+        if not pkg_dir.is_dir() or pkg_dir.name.startswith("."):
+            continue
+        violations.extend(_check_external_symlinks(pkg_dir, repo_root, pkg_dir.name))
+        own_modules = modules_by_ext.get(pkg_dir.name, set())
+        foreign_modules: dict[str, str] = {}
+        for other_name, other_mods in modules_by_ext.items():
+            if other_name == pkg_dir.name or other_name == COMPOSITE_PKG_DIR:
+                continue
+            for mod in other_mods:
+                foreign_modules[mod] = other_name
+
+        for py_file in _iter_files(pkg_dir, frozenset({".py"})):
+            rel_file = py_file.relative_to(repo_root)
+            try:
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            except SyntaxError as exc:
+                violations.append(f"{rel_file}:{exc.lineno or 1}: Python syntax error: {exc.msg}")
+                continue
+
+            for node in ast.walk(tree):
+                imported_roots: list[tuple[int, str]] = []
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported_roots.append((node.lineno, alias.name.split(".", 1)[0]))
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported_roots.append((node.lineno, node.module.split(".", 1)[0]))
+                elif isinstance(node, ast.Call) and pkg_dir.name != COMPOSITE_PKG_DIR:
+                    dyn = _extract_dynamic_import_target(node)
+                    if dyn:
+                        imported_roots.append((node.lineno, dyn.split(".", 1)[0]))
+
+                for lineno, top_mod in imported_roots:
+                    if top_mod in own_modules:
+                        continue
+                    if top_mod == COMPOSITE_MODULE and pkg_dir.name != COMPOSITE_PKG_DIR:
+                        continue
+                    if top_mod in foreign_modules:
+                        violations.append(
+                            f"{rel_file}:{lineno}: cross-extension Python import '{top_mod}' "
+                            f"(owned by '{foreign_modules[top_mod]}') is forbidden in '{pkg_dir.name}'"
+                        )
+                    elif top_mod.startswith("hindsight_ext_") and top_mod != COMPOSITE_MODULE:
+                        violations.append(
+                            f"{rel_file}:{lineno}: cross-extension Python import '{top_mod}' "
+                            f"is forbidden in '{pkg_dir.name}'"
+                        )
+    return violations
+
+
+def _shared_frontend_stems(repo_root: Path) -> set[str]:
+    overlay_ext_dir = repo_root / "control-plane" / "overlay" / "src" / "extensions"
+    stems = set(DEFAULT_FRONTEND_SHARED_STEMS)
+    if overlay_ext_dir.is_dir():
+        for entry in overlay_ext_dir.iterdir():
+            if entry.is_file() and entry.suffix in FRONTEND_FILE_SUFFIXES:
+                stems.add(entry.stem)
+    return stems
+
+
+def _is_allowed_ext_subpath(parts: tuple[str, ...], pkg_name: str, shared_stems: set[str]) -> bool:
+    if not parts:
+        return True
+    if parts[0] == pkg_name:
+        return True
+    return len(parts) == 1 and Path(parts[0]).stem in shared_stems
+
+
+def _check_frontend_cross_imports(repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    shared_stems = _shared_frontend_stems(repo_root)
+    overlay_ext_root = repo_root / "control-plane" / "overlay" / "src" / "extensions"
+    overlay_ext_resolved = overlay_ext_root.resolve()
+    virtual_ext_root = Path("/__omh_cp__/src/extensions")
+
+    targets: list[tuple[str, Path, Path]] = []
+    if overlay_ext_root.is_dir():
+        for child in sorted(overlay_ext_root.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                targets.append((child.name, child, virtual_ext_root / child.name))
+
+    extensions_root = repo_root / "extensions"
+    extensions_resolved = extensions_root.resolve()
+    if extensions_root.is_dir():
+        for pkg_dir in sorted(extensions_root.iterdir()):
+            if not pkg_dir.is_dir() or pkg_dir.name.startswith("."):
+                continue
+            ui_dir = pkg_dir / "ui"
+            if ui_dir.is_dir():
+                targets.append((pkg_dir.name, ui_dir, virtual_ext_root / pkg_dir.name))
+
+    for pkg_name, src_root, virtual_root in targets:
+        violations.extend(_check_external_symlinks(src_root, repo_root, pkg_name))
+        for ts_file in _iter_files(src_root, FRONTEND_FILE_SUFFIXES):
+            rel_file = ts_file.relative_to(repo_root)
+            stripped = _strip_js_comments(ts_file.read_text(encoding="utf-8"))
+            file_virtual_dir = (virtual_root / ts_file.relative_to(src_root)).parent
+
+            for match in _TS_IMPORT_RE.finditer(stripped):
+                spec = next(g for g in match.groups() if g is not None)
+                lineno = stripped[: match.start()].count("\n") + 1
+
+                if spec.startswith("@/"):
+                    norm_at = posixpath.normpath(spec[len("@/") :])
+                    if norm_at == "extensions" or norm_at.startswith("extensions/"):
+                        rel_ext = norm_at[len("extensions/") :] if norm_at.startswith("extensions/") else ""
+                        sub_parts = tuple(p for p in rel_ext.split("/") if p and p != ".")
+                        if not _is_allowed_ext_subpath(sub_parts, pkg_name, shared_stems):
+                            violations.append(
+                                f"{rel_file}:{lineno}: cross-extension frontend import '{spec}' "
+                                f"is forbidden in '{pkg_name}'"
+                            )
+                elif spec.startswith("."):
+                    resolved = Path(os_normpath_join(file_virtual_dir, spec))
+                    flagged = False
+                    try:
+                        rel_to_ext = resolved.relative_to(virtual_ext_root)
+                        if not _is_allowed_ext_subpath(rel_to_ext.parts, pkg_name, shared_stems):
+                            violations.append(
+                                f"{rel_file}:{lineno}: cross-extension relative import '{spec}' "
+                                f"resolves to '{rel_to_ext.parts[0]}' in '{pkg_name}'"
+                            )
+                            flagged = True
+                    except ValueError:
+                        pass
+
+                    if not flagged:
+                        disk_resolved = Path(os_normpath_join(ts_file.parent.resolve(), spec))
+                        for root_path, check_shared in (
+                            (extensions_resolved, False),
+                            (overlay_ext_resolved, True),
+                        ):
+                            try:
+                                rel_disk = disk_resolved.relative_to(root_path)
+                            except ValueError:
+                                continue
+                            if rel_disk.parts:
+                                allowed = (
+                                    _is_allowed_ext_subpath(rel_disk.parts, pkg_name, shared_stems)
+                                    if check_shared
+                                    else rel_disk.parts[0] == pkg_name
+                                )
+                                if not allowed:
+                                    violations.append(
+                                        f"{rel_file}:{lineno}: cross-extension relative import '{spec}' "
+                                        f"resolves to '{rel_disk.parts[0]}' in '{pkg_name}'"
+                                    )
+                                break
+    return violations
+
+
+def os_normpath_join(base: Path, rel: str) -> str:
+    return posixpath.normpath(posixpath.join(str(base).replace("\\", "/"), rel))
+
+
+def check_cross_extension_imports(repo_root: Path) -> list[str]:
+    """Return a list of cross-extension Python or TypeScript/JS import violations."""
+    return _check_python_cross_imports(repo_root) + _check_frontend_cross_imports(repo_root)
+
+
+def _flatten_str_expr(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        parts: list[str] = []
+        for val in expr.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            else:
+                parts.append("{_VAR_}")
+        return "".join(parts)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _flatten_str_expr(expr.left)
+        right = _flatten_str_expr(expr.right)
+        if left is None and right is None:
+            return None
+        return f"{left or '{_VAR_}'}{right or '{_VAR_}'}"
+    return None
+
+
+def discover_core_tables(repo_root: Path) -> set[str]:
+    """Discover core Hindsight SQL tables from upstream models and Alembic revisions."""
+    tables = set(BASELINE_CORE_TABLES)
+    api_dir = repo_root / "upstream" / "hindsight" / "hindsight-api-slim" / "hindsight_api"
+    candidates: list[Path] = []
+    models_py = api_dir / "models.py"
+    if models_py.is_file():
+        candidates.append(models_py)
+    versions_dir = api_dir / "alembic" / "versions"
+    if versions_dir.is_dir():
+        candidates.extend(sorted(versions_dir.glob("*.py")))
+
+    for path in candidates:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "__tablename__"
+                        and isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                    ):
+                        tables.add(node.value.value.lower())
+            elif isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "create_table"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    tables.add(node.args[0].value.lower())
+                elif _call_name(node.func) in {"execute", "text"}:
+                    sql_args = [*node.args[:1]] + [
+                        kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
+                    ]
+                    for arg in sql_args:
+                        sql_text = _flatten_str_expr(arg)
+                        if sql_text:
+                            for m in _SQL_CREATE_TABLE_RE.finditer(sql_text):
+                                tables.add(m.group(1).lower())
+    return tables
+
+
+def _is_empty_collection_return(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+        return stmt.value.value is Ellipsis or isinstance(stmt.value.value, str)
+    if isinstance(stmt, ast.Return):
+        val = stmt.value
+        if isinstance(val, (ast.List, ast.Tuple, ast.Set)) and len(val.elts) == 0:
+            return True
+        if (
+            isinstance(val, ast.Call)
+            and isinstance(val.func, ast.Name)
+            and val.func.id in {"list", "tuple", "set"}
+            and not val.args
+            and not val.keywords
+        ):
+            return True
+    return False
+
+
+def _extract_table_from_fk_target(target: str) -> str | None:
+    cleaned = target.strip().strip("\"'`")
+    parts = [p.strip().strip("\"'`") for p in cleaned.split(".") if p.strip()]
+    if len(parts) >= 2:
+        return parts[-2].lower()
+    return None
+
+
+def _call_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _validate_version_table_expr(
+    val_node: ast.expr, rel_file: Path, lineno: int
+) -> str | None:
+    if isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
+        vt = val_node.value.strip()
+        if not vt.startswith("alembic_version_ext_"):
+            return (
+                f"{rel_file}:{lineno}: version_table='{vt}' must start with "
+                "'alembic_version_ext_'"
+            )
+    return None
+
+
+def _check_migration_ast(
+    py_file: Path,
+    rel_file: Path,
+    core_tables: set[str],
+    pkg_name: str,
+) -> list[str]:
+    violations: list[str] = []
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    except SyntaxError as exc:
+        return [f"{rel_file}:{exc.lineno or 1}: Python syntax error: {exc.msg}"]
+
+    is_composite = pkg_name == COMPOSITE_PKG_DIR
+
+    for node in ast.walk(tree):
+        # 1. Prohibits registering into core's alembic_version via alembic_version_locations()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "alembic_version_locations":
+            if not all(_is_empty_collection_return(stmt) for stmt in node.body):
+                violations.append(
+                    f"{rel_file}:{node.lineno}: alembic_version_locations() must return empty "
+                    "[]; registering branches into core alembic_version is forbidden"
+                )
+
+        # 2. Prohibits physical ForeignKeys targeting core tables
+        if isinstance(node, ast.Call):
+            fname = _call_name(node.func)
+            if fname == "ForeignKey":
+                target_arg = node.args[0] if node.args else next(
+                    (kw.value for kw in node.keywords if kw.arg == "column"), None
+                )
+                if isinstance(target_arg, ast.Constant) and isinstance(target_arg.value, str):
+                    tbl = _extract_table_from_fk_target(target_arg.value)
+                    if tbl and tbl in core_tables:
+                        violations.append(
+                            f"{rel_file}:{node.lineno}: physical ForeignKey to core table "
+                            f"'{tbl}' is forbidden; use logical (tenant_schema, bank_id) columns"
+                        )
+            elif fname == "ForeignKeyConstraint":
+                ref_arg = node.args[1] if len(node.args) >= 2 else next(
+                    (kw.value for kw in node.keywords if kw.arg == "refcolumns"), None
+                )
+                if isinstance(ref_arg, (ast.List, ast.Tuple)):
+                    for elt in ref_arg.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            tbl = _extract_table_from_fk_target(elt.value)
+                            if tbl and tbl in core_tables:
+                                violations.append(
+                                    f"{rel_file}:{node.lineno}: ForeignKeyConstraint to core table "
+                                    f"'{tbl}' is forbidden; use logical (tenant_schema, bank_id) columns"
+                                )
+            elif fname == "create_foreign_key":
+                ref_tbl_arg = node.args[2] if len(node.args) >= 3 else next(
+                    (kw.value for kw in node.keywords if kw.arg == "referent_table"), None
+                )
+                if isinstance(ref_tbl_arg, ast.Constant) and isinstance(ref_tbl_arg.value, str):
+                    tbl = ref_tbl_arg.value.strip().strip("\"'`").rsplit(".", 1)[-1].lower()
+                    if tbl in core_tables:
+                        violations.append(
+                            f"{rel_file}:{node.lineno}: create_foreign_key to core table "
+                            f"'{tbl}' is forbidden; use logical (tenant_schema, bank_id) columns"
+                        )
+            elif fname in {"execute", "text"}:
+                sql_args = [*node.args[:1]] + [
+                    kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
+                ]
+                for sql_arg in sql_args:
+                    sql_text = _flatten_str_expr(sql_arg)
+                    if not sql_text:
+                        continue
+                    for sql_m in _SQL_REFERENCES_RE.finditer(sql_text):
+                        tbl = sql_m.group(1).lower()
+                        if tbl in core_tables:
+                            violations.append(
+                                f"{rel_file}:{node.lineno}: SQL REFERENCES core table "
+                                f"'{tbl}' is forbidden; use logical (tenant_schema, bank_id) columns"
+                            )
+
+            # 3. Validate explicit version_table=... kwargs
+            if not is_composite:
+                for kw in node.keywords:
+                    if kw.arg == "version_table":
+                        err = _validate_version_table_expr(kw.value, rel_file, node.lineno)
+                        if err:
+                            violations.append(err)
+
+        # Validate version_table="..." assignments, dict subscripts, and dict literals
+        if not is_composite:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    is_vt_name = isinstance(target, ast.Name) and target.id == "version_table"
+                    is_vt_sub = (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.slice, ast.Constant)
+                        and target.slice.value == "version_table"
+                    )
+                    if is_vt_name or is_vt_sub:
+                        err = _validate_version_table_expr(node.value, rel_file, node.lineno)
+                        if err:
+                            violations.append(err)
+            elif isinstance(node, ast.Dict):
+                for key, val in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and key.value == "version_table":
+                        err = _validate_version_table_expr(val, rel_file, node.lineno)
+                        if err:
+                            violations.append(err)
+    return violations
+
+
+def _env_sets_version_table(tree: ast.AST, call_node: ast.Call) -> bool:
+    for kw in call_node.keywords:
+        if kw.arg == "version_table":
+            return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+    # Also accept context.configure(**opts) only if the file inserts a non-None "version_table" key.
+    has_starred_kw = any(kw.arg is None for kw in call_node.keywords)
+    if not has_starred_kw:
+        return False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Subscript)
+                and isinstance(t.slice, ast.Constant)
+                and t.slice.value == "version_table"
+                for t in node.targets
+            )
+            and not (isinstance(node.value, ast.Constant) and node.value.value is None)
+        ):
+            return True
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == "version_table":
+                    if not (isinstance(v, ast.Constant) and v.value is None):
+                        return True
+    return False
+
+
+def _check_custom_alembic_env(pkg_dir: Path, repo_root: Path) -> list[str]:
+    """If an extension ships a custom Alembic env.py or alembic.ini, verify isolated version_table."""
+    if pkg_dir.name == COMPOSITE_PKG_DIR:
+        return []
+    violations: list[str] = []
+
+    for ini_file in _iter_files(pkg_dir, frozenset({".ini"}), skip_tests=True):
+        if ini_file.name != "alembic.ini":
+            continue
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(ini_file, encoding="utf-8")
+        except configparser.Error:
+            continue
+        for section in parser.sections():
+            if parser.has_option(section, "version_table"):
+                vt = parser.get(section, "version_table").strip()
+                if not vt.startswith("alembic_version_ext_"):
+                    violations.append(
+                        f"{ini_file.relative_to(repo_root)}: alembic.ini version_table='{vt}' "
+                        "must start with 'alembic_version_ext_'"
+                    )
+
+    for py_file in _iter_files(pkg_dir, frozenset({".py"}), skip_tests=True):
+        if py_file.name != "env.py":
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "configure"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "context"
+            ):
+                if not _env_sets_version_table(tree, node):
+                    violations.append(
+                        f"{py_file.relative_to(repo_root)}:{node.lineno}: custom Alembic env.py "
+                        "context.configure() must explicitly set version_table='alembic_version_ext_<pkg>'"
+                    )
+    return violations
+
+
+def check_migration_hygiene(repo_root: Path) -> list[str]:
+    """Verify relational extension migration hygiene rules under extensions/*/."""
+    extensions_root = repo_root / "extensions"
+    if not extensions_root.is_dir():
+        return []
+
+    core_tables = discover_core_tables(repo_root)
+    violations: list[str] = []
+    for pkg_dir in sorted(extensions_root.iterdir()):
+        if not pkg_dir.is_dir() or pkg_dir.name.startswith("."):
+            continue
+        violations.extend(_check_external_symlinks(pkg_dir, repo_root, pkg_dir.name))
+        for py_file in _iter_files(pkg_dir, frozenset({".py"}), skip_tests=True):
+            violations.extend(
+                _check_migration_ast(
+                    py_file,
+                    py_file.relative_to(repo_root),
+                    core_tables,
+                    pkg_dir.name,
+                )
+            )
+        violations.extend(_check_custom_alembic_env(pkg_dir, repo_root))
+    return violations
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Enforce cross-package extension isolation and migration hygiene gates."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root directory",
+    )
+    parser.add_argument(
+        "--cross-import",
+        action="store_true",
+        help="Run cross-extension Python and frontend import guard",
+    )
+    parser.add_argument(
+        "--migration-hygiene",
+        action="store_true",
+        help="Run migration hygiene checks (core FKs, alembic_version isolation)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    repo_root = args.root.resolve()
+    run_cross = args.cross_import or not (args.cross_import or args.migration_hygiene)
+    run_migration = args.migration_hygiene or not (args.cross_import or args.migration_hygiene)
+
+    failures: list[str] = []
+    if run_cross:
+        cross_violations = check_cross_extension_imports(repo_root)
+        if cross_violations:
+            failures.extend(cross_violations)
+        else:
+            print("[PASS] Cross-extension import guard: zero cross-extension imports found.")
+
+    if run_migration:
+        mig_violations = check_migration_hygiene(repo_root)
+        if mig_violations:
+            failures.extend(mig_violations)
+        else:
+            print(
+                "[PASS] Migration hygiene gate: zero core FKs or core alembic_version registrations."
+            )
+
+    if failures:
+        for item in failures:
+            sys.stderr.write(f"[FAIL] {item}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

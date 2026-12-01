@@ -1,0 +1,325 @@
+"""Behavioral tests for scripts/check_extension_hygiene.py and ci/audit-non-invasive.sh Gate 3."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.check_extension_hygiene import (
+    check_cross_extension_imports,
+    check_migration_hygiene,
+    discover_core_tables,
+    main as hygiene_main,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class ExtensionHygieneGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rel_path: str, content: str) -> Path:
+        path = self.root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_current_repository_baseline_passes(self) -> None:
+        self.assertEqual(check_cross_extension_imports(REPO_ROOT), [])
+        self.assertEqual(check_migration_hygiene(REPO_ROOT), [])
+
+    def test_cross_import_allows_shared_composite_and_seams_but_blocks_peer_imports(self) -> None:
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/ext.py",
+            (
+                "# Comment mentioning import hindsight_ext_audit should be ignored\n"
+                "from hindsight_ext_composite import ExtensionPackageManifest\n"
+                "from hindsight_ext_billing.models import Quota\n"
+            ),
+        )
+        self._write(
+            "extensions/audit/src/hindsight_ext_audit/ext.py",
+            "from hindsight_ext_composite.migrations import run_extension_migrations\n",
+        )
+        self._write(
+            "extensions/billing/ui/BillingView.tsx",
+            (
+                '// import { foo } from "@/extensions/audit/AuditView";\n'
+                'import { resolveDataplaneHeaders } from "@/extensions/auth";\n'
+                'import { Card } from "./Card";\n'
+            ),
+        )
+        self._write(
+            "control-plane/overlay/src/extensions/audit/AuditPanel.tsx",
+            'import { isExtensionEnabled } from "@/extensions/runtime";\n',
+        )
+        self.assertEqual(check_cross_extension_imports(self.root), [])
+
+        # Inject forbidden Python & frontend cross-extension imports
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/bad.py",
+            "from hindsight_ext_audit.client import write_audit_log\n",
+        )
+        self._write(
+            "extensions/billing/ui/BadTab.tsx",
+            'import { AuditPanel } from "@/extensions/audit/AuditPanel";\n',
+        )
+        self._write(
+            "control-plane/overlay/src/extensions/audit/BadRel.tsx",
+            'import { Card } from "../billing/Card";\n',
+        )
+        violations = check_cross_extension_imports(self.root)
+        self.assertEqual(len(violations), 3)
+        joined = "\n".join(violations)
+        self.assertIn("hindsight_ext_audit", joined)
+        self.assertIn("@/extensions/audit/AuditPanel", joined)
+        self.assertIn("../billing/Card", joined)
+
+    def test_relative_parent_import_from_extensions_ui_to_sibling_caught(self) -> None:
+        self._write(
+            "extensions/audit/ui/Panel.tsx",
+            'import { foo } from "../billing/Helper";\n',
+        )
+        violations = check_cross_extension_imports(self.root)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("resolves to 'billing'", violations[0])
+
+    def test_migration_hygiene_rejects_core_alembic_locations_and_core_fks(self) -> None:
+        # Clean isolated extension
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/models.py",
+            (
+                "from sqlalchemy import Column, ForeignKey, String\n"
+                "from sqlalchemy.orm import declarative_base\n"
+                "Base = declarative_base()\n"
+                "class Ledger(Base):\n"
+                "    __tablename__ = 'ext_billing_ledger'\n"
+                "    account_id = Column(String, ForeignKey('ext_billing_accounts.id'))\n"
+                "    bank_id = Column(String, index=True)\n"
+            ),
+        )
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/ext.py",
+            (
+                "from hindsight_ext_composite.migrations import run_extension_migrations\n"
+                "class BillingExt:\n"
+                "    @classmethod\n"
+                "    def alembic_version_locations(cls):\n"
+                "        return []\n"
+                "    async def on_startup(self):\n"
+                "        await run_extension_migrations('billing', __file__, version_table='alembic_version_ext_billing')\n"
+            ),
+        )
+        self.assertEqual(check_migration_hygiene(self.root), [])
+
+        # Violation 1: non-empty alembic_version_locations()
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/bad_loc.py",
+            (
+                "class BadExt:\n"
+                "    @classmethod\n"
+                "    def alembic_version_locations(cls):\n"
+                "        return ['alembic']\n"
+            ),
+        )
+        # Violation 2: physical FK to core table 'banks' and 'documents'
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/bad_fk.py",
+            (
+                "from sqlalchemy import Column, ForeignKey, ForeignKeyConstraint, String\n"
+                "from alembic import op\n"
+                "col = Column(String, ForeignKey('banks.bank_id'))\n"
+                "fkc = ForeignKeyConstraint(['doc_id'], ['public.documents.id'])\n"
+                "op.create_foreign_key('fk_bad', 'ext_tbl', 'memory_units', ['u'], ['id'])\n"
+                "op.execute('ALTER TABLE ext_tbl ADD CONSTRAINT fk FOREIGN KEY (e) REFERENCES entities (id)')\n"
+            ),
+        )
+        # Violation 3: version_table='alembic_version'
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/bad_ver.py",
+            (
+                "from alembic import context\n"
+                "context.configure(connection=None, version_table='alembic_version')\n"
+            ),
+        )
+        violations = check_migration_hygiene(self.root)
+        self.assertEqual(len(violations), 6)
+        joined = "\n".join(violations)
+        self.assertIn("alembic_version_locations()", joined)
+        self.assertIn("'banks'", joined)
+        self.assertIn("'documents'", joined)
+        self.assertIn("'memory_units'", joined)
+        self.assertIn("'entities'", joined)
+        self.assertIn("version_table='alembic_version'", joined)
+
+    def test_custom_env_without_version_table_and_ini_violation(self) -> None:
+        self._write(
+            "extensions/billing/alembic.ini",
+            "[alembic]\nscript_location = migrations\nversion_table = alembic_version\n",
+        )
+        self._write(
+            "extensions/billing/migrations/env.py",
+            "from alembic import context\ncontext.configure(connection=None)\n",
+        )
+        violations = check_migration_hygiene(self.root)
+        self.assertEqual(len(violations), 2)
+        self.assertEqual(hygiene_main(["--root", str(self.root), "--migration-hygiene"]), 1)
+
+    def test_audit_non_invasive_script_fails_on_cross_extension_import(self) -> None:
+        # Mirror minimal clean submodule + extensions dir to test ci/audit-non-invasive.sh Gate 3 end-to-end
+        sub = self.root / "upstream" / "hindsight"
+        sub.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=sub, check=True)
+        (sub / "README.md").write_text("ok\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=sub, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c", "user.name=Test",
+                "-c", "user.email=test@example.com",
+                "commit", "-q", "-m", "init",
+            ],
+            cwd=sub,
+            check=True,
+        )
+        self._write(
+            "extensions/alpha/src/hindsight_ext_alpha/a.py",
+            "from hindsight_ext_beta import secret\n",
+        )
+        full_env = os.environ.copy()
+        full_env["OH_MY_HINDSIGHT_ROOT"] = str(self.root)
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "ci" / "audit-non-invasive.sh")],
+            env=full_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Gate 3: Cross-Extension Import Guard", proc.stdout)
+        self.assertIn("hindsight_ext_beta", proc.stderr)
+
+    def test_semicolonless_ts_imports_shared_stem_subpath_disk_escape_and_symlinks(self) -> None:
+        self._write(
+            "extensions/billing/ui/Page.tsx",
+            (
+                'import "./local.css"\n'
+                'import "@/extensions/audit/side-effect"\n'
+                'import { Card } from "./Card"\n'
+                'import { Secret } from "@/extensions/auth/Secret"\n'
+                'import { RelSecret } from "../auth/Secret"\n'
+                'import { Sibling } from "../../audit/ui/Foo"\n'
+                'import { OverlayExt } from "../../../control-plane/overlay/src/extensions/audit/Foo"\n'
+            ),
+        )
+        self._write("extensions/audit/ui/Foo.tsx", "export const Foo = 1;\n")
+        self._write(
+            "control-plane/overlay/src/extensions/audit/Foo.tsx",
+            "export const Foo = 1;\n",
+        )
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/dyn.py",
+            (
+                "import importlib\n"
+                "m1 = __import__('hindsight_ext_audit')\n"
+                "m2 = importlib.import_module(name='hindsight_ext_quota')\n"
+            ),
+        )
+        # External directory symlink inside extensions/billing/src pointing to audit
+        symlink_dir = self.root / "extensions" / "billing" / "src" / "linked_audit"
+        symlink_dir.symlink_to(self.root / "extensions" / "audit" / "ui")
+
+        violations = check_cross_extension_imports(self.root)
+        joined = "\n".join(violations)
+        self.assertIn("@/extensions/audit/side-effect", joined)
+        self.assertIn("@/extensions/auth/Secret", joined)
+        self.assertIn("../auth/Secret", joined)
+        self.assertIn("../../audit/ui/Foo", joined)
+        self.assertIn("control-plane/overlay/src/extensions/audit/Foo", joined)
+        self.assertIn("hindsight_ext_audit", joined)
+        self.assertIn("hindsight_ext_quota", joined)
+        self.assertIn("external symlink target", joined)
+
+    def test_dynamic_core_tables_fstring_pk_implicit_refs_and_env_comment_bypass(self) -> None:
+        core_tables = discover_core_tables(REPO_ROOT)
+        for tbl in ("audit_log", "kb_documents", "mental_models", "pinned_reflections"):
+            self.assertIn(tbl, core_tables)
+
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/fstr_fk.py",
+            (
+                "from alembic import op\n"
+                "def upgrade(schema):\n"
+                "    op.execute(f'ALTER TABLE {schema}ext_t ADD FOREIGN KEY (b) REFERENCES {schema}banks(bank_id)')\n"
+                "    op.execute(statement='ALTER TABLE ext_t ADD FOREIGN KEY (u) REFERENCES documents')\n"
+            ),
+        )
+        self._write(
+            "extensions/billing/migrations/env.py",
+            (
+                "from alembic import context\n"
+                "# version_table mentioned in comment only\n"
+                "context.configure(connection=None)\n"
+            ),
+        )
+        violations = check_migration_hygiene(self.root)
+        joined = "\n".join(violations)
+        self.assertIn("'banks'", joined)
+        self.assertIn("'documents'", joined)
+        self.assertIn("context.configure() must explicitly set version_table", joined)
+
+    def test_r2_path_traversal_broken_symlinks_schema_dot_and_dict_literal(self) -> None:
+        # 1. @/ path traversal
+        self._write(
+            "extensions/billing/ui/Traversal.tsx",
+            (
+                'import { Foo } from "@/extensions/billing/../audit/Foo";\n'
+                'import { Bar } from "@/app/../extensions/audit/Bar";\n'
+            ),
+        )
+        # 2. Broken symlink must fail cleanly without FileNotFoundError
+        broken = self.root / "extensions" / "billing" / "src" / "broken.py"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.symlink_to(self.root / "extensions" / "audit" / "nonexistent.py")
+
+        self.assertEqual(hygiene_main(["--root", str(self.root), "--cross-import"]), 1)
+        cross_violations = "\n".join(check_cross_extension_imports(self.root))
+        self.assertIn("@/extensions/billing/../audit/Foo", cross_violations)
+        self.assertIn("@/app/../extensions/audit/Bar", cross_violations)
+        self.assertIn("external symlink target", cross_violations)
+
+        # 3. {schema}.banks f-string & 4. dict-literal version_table in env.py
+        self._write(
+            "extensions/billing/src/hindsight_ext_billing/schema_dot.py",
+            (
+                "from alembic import op\n"
+                "def upgrade(schema):\n"
+                "    op.execute(f'ALTER TABLE ext_t ADD FOREIGN KEY (b) REFERENCES {schema}.banks(bank_id)')\n"
+                "    op.execute(f'ALTER TABLE ext_t ADD FOREIGN KEY (d) REFERENCES \"{schema}\".documents(id)')\n"
+            ),
+        )
+        self._write(
+            "extensions/billing/migrations/env.py",
+            (
+                "from alembic import context\n"
+                "opts = {'version_table': 'alembic_version'}\n"
+                "context.configure(**opts)\n"
+            ),
+        )
+        mig_violations = "\n".join(check_migration_hygiene(self.root))
+        self.assertIn("'banks'", mig_violations)
+        self.assertIn("'documents'", mig_violations)
+        self.assertIn("version_table='alembic_version'", mig_violations)
+        self.assertIn("external symlink target", mig_violations)
+
+
+if __name__ == "__main__":
+    unittest.main()
