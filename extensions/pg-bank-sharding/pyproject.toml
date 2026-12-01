@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pg-bank-sharding"
+version = "0.1.0"
+description = "Per-bank PostgreSQL STORE_TABLES sharding extension for oh-my-hindsight"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "hindsight-api-slim",
+    "hindsight-ext-composite",
+]
+
+[project.entry-points."oh_my_hindsight.extensions"]
+pg_bank_sharding = "pg_bank_sharding:MANIFEST"
+
+[dependency-groups]
+dev = [
+    "pg0-embedded>=0.17.0",
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pg_bank_sharding"]
+
+[tool.uv.sources]
+hindsight-api-slim = { path = "../../upstream/hindsight/hindsight-api-slim", editable = true }
+hindsight-ext-composite = { path = "../hindsight-ext-composite", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
