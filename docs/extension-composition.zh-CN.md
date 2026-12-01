@@ -39,6 +39,8 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
 5. **`ModelCallExtension`**：将 `record()` 与 `record_operation()` 广播转发给所有子扩展。
 6. **上下文与生命周期**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。各子扩展在自己的 `on_startup()` 中自管迁移，组合器无需聚合 `alembic_version_locations()`（保持返回 `[]`）。
 7. **配置隔离**：子扩展优先读取各自独立的自定义前缀环境变量（如 `EXT_BILLING_*`），或由组合器按子前缀切片分发，避免键名冲突。
+8. **严禁跨扩展直接 `import`（即便统一打包）**：后端扩展包（`extensions/<pkg>/`）与前端扩展目录（`extensions/<pkg>/ui/`、`control-plane/overlay/src/extensions/<pkg>/`）均禁止直接 `import` 其他扩展（如 `hindsight_ext_<other>` 或 `@/extensions/<other>`）。虽然统一镜像会打入所有扩展源码，但部署时可能仅开启 `OMH_ENABLED_EXTENSIONS=B` 而不开启 `A`（若源码直接跨包引入会绕过 `omh-bootstrap` 的开关、`requires`、环境变量与迁移检查，并破坏将来按客户裁剪或拆包分发的能力）。跨扩展协作应通过 `manifest.requires` 声明前置依赖，借助扩展点管道、公共基础库或 HTTP/数据契约完成，禁止直接耦合源码内部。
+9. **执行顺序确定性与副作用卫生**：由于管道式扩展点（`validate_*`、`filter_*`、`screen()`）通常顺序敏感，`omh-bootstrap` 先按 `manifest.requires` 拓扑排序、同级再按 `OMH_ENABLED_EXTENSIONS` 声明顺序固定执行顺序。`precheck` / `validate_*` 应只做鉴权校验、配额检查与上下文改写，不可逆副作用（如扣费入账、正式审计落库）统一后置到 `on_*_complete`，避免前一个扩展写入状态后被后续扩展拒绝导致脏数据。
 
 ## 4. 数据库选型与自动升级规范
 

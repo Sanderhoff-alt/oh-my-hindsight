@@ -29,10 +29,12 @@ jobs:
         run: |
           python3 -B -m unittest -v scripts/test_upstream_sync.py
           bash scripts/sync-latest-stable.sh --check
-      - name: Run extension manifest consistency check and unit tests
+      - name: Run extension manifest and hygiene checks with unit tests
         run: |
-          python3 -m unittest -v scripts/test_check_extension_manifests.py
-          python3 scripts/check-extension-manifests.py
+          python3 -B -m unittest -v scripts/test_check_extension_manifests.py
+          python3 -B scripts/check-extension-manifests.py
+          python3 -B -m unittest -v scripts/test_check_extension_hygiene.py
+          python3 -B scripts/check_extension_hygiene.py --migration-hygiene
       - name: Report coverage
         if: success()
         run: |
@@ -42,6 +44,7 @@ jobs:
             echo '- Executed `control-plane/patches/*.patch` compatibility check against pinned baseline.'
             echo '- Verified `sync-latest-stable.sh` semver filtering, `--check` non-mutation, and patch-drift unit tests.'
             echo '- Verified 1:1 backend/frontend extension manifest consistency.'
+            echo '- Verified cross-extension import isolation and extension migration hygiene gates.'
           } >> "$GITHUB_STEP_SUMMARY"
 
   backend-extensions:

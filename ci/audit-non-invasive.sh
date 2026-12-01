@@ -137,6 +137,15 @@ else
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# Gate 3: Cross-Extension Import Guard
+# ---------------------------------------------------------------------------
+echo ""
+echo "--> Gate 3: Cross-Extension Import Guard"
+if ! python3 -B "${SCRIPT_DIR}/../scripts/check_extension_hygiene.py" --root "${ROOT_DIR}" --cross-import; then
+  AUDIT_FAILURES=$((AUDIT_FAILURES + 1))
+fi
+
 echo ""
 echo "======================================================================"
 if [[ ${AUDIT_FAILURES} -eq 0 ]]; then
