@@ -651,3 +651,182 @@ def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_vector_
             await conn.close()
 
     asyncio.run(_run())
+
+
+def test_shard_text_search_extension_reconcile_parity(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reconcile shard text_search mismatches cleanly on empty shards and fail fast on populated shards."""
+    from pg_bank_sharding.ddl import _infer_text_search_extension, ensure_shard_text_search_reconciled
+
+    assert _infer_text_search_extension("tsvector", "gin", is_pg_search=False) == "native"
+    assert _infer_text_search_extension("bm25vector", "bm25", is_pg_search=False) == "vchord"
+    assert _infer_text_search_extension("text", "pgroonga", is_pg_search=False) == "pgroonga"
+    assert _infer_text_search_extension("text", "bm25", is_pg_search=False) == "pg_textsearch"
+    assert _infer_text_search_extension("text", "bm25", is_pg_search=True) == "pg_search"
+
+    async def _run() -> None:
+        await asyncio.to_thread(run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384)
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+
+        store = RouteStore(ShardingConfig(mode="all_new"))
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            empty_route = await store.ensure_route(conn, "public", "fts-empty-bank")
+            pop_route = await store.ensure_route(conn, "public", "fts-pop-bank")
+            assert empty_route.table_prefix and pop_route.table_prefix
+
+            await provision_bank_tables(conn, empty_route, embedding_dimension=384)
+            await provision_bank_tables(conn, pop_route, embedding_dimension=384)
+            # First reconcile stamps synced_core_revision on both shards.
+            assert await reconcile_schema_templates_and_shards(conn, schemas=["public"]) == 2
+            assert await reconcile_schema_templates_and_shards(conn, schemas=["public"]) == 0
+
+            # 1. Missing text-search index on matching column is rebuilt even when synced_core_revision matches.
+            empty_idx = safe_prefixed_ident(empty_route.table_prefix, "idx_memory_units_text_search")
+            await conn.execute(f'DROP INDEX IF EXISTS "public"."{empty_idx}"')
+            assert (
+                await reconcile_schema_templates_and_shards(
+                    conn, schemas=["public"], text_search_extension="native"
+                )
+                == 1
+            )
+            rebuilt_am = await conn.fetchval(
+                """
+                SELECT am.amname
+                FROM pg_index ix
+                JOIN pg_class t ON t.oid = ix.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_class ci ON ci.oid = ix.indexrelid
+                JOIN pg_am am ON am.oid = ci.relam
+                WHERE n.nspname = 'public' AND t.relname = $1 AND ci.relname = $2 AND ix.indisvalid
+                """,
+                f"{empty_route.table_prefix}_memory_units",
+                empty_idx,
+            )
+            assert rebuilt_am == "gin"
+
+            # 2. Empty shard recreates search_vector column & index across extension changes (native -> pg_search -> native).
+            created_cmds: list[str] = []
+
+            async def _fake_create_idx(
+                c: asyncpg.Connection,
+                schema: str,
+                shard_mu: str,
+                idx_name: str,
+                ext: str,
+                tokenizer: str | None,
+                *,
+                concurrently: bool,
+            ) -> None:
+                created_cmds.append(f"{shard_mu}:{ext}:{tokenizer or ''}:{concurrently}")
+                if ext == "native":
+                    await c.execute(f'CREATE INDEX IF NOT EXISTS "{idx_name}" ON "{schema}"."{shard_mu}" USING gin(search_vector)')
+                else:
+                    # Stand-in index on pg0 where pg_search/pgroonga/vchord C extensions are absent.
+                    await c.execute(f'CREATE INDEX IF NOT EXISTS "{idx_name}" ON "{schema}"."{shard_mu}" (id)')
+
+            monkeypatch.setattr("pg_bank_sharding.ddl._create_shard_text_search_index", _fake_create_idx)
+
+            changed = await ensure_shard_text_search_reconciled(
+                conn,
+                "public",
+                empty_route.table_prefix,
+                bank_id="fts-empty-bank",
+                text_search_extension="pg_search",
+                pg_search_tokenizer="unicode_words",
+                concurrently=True,
+            )
+            assert changed is True
+            assert created_cmds[-1] == f"{empty_route.table_prefix}_memory_units:pg_search:unicode_words:True"
+            col_udt = await conn.fetchval(
+                "SELECT udt_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'search_vector'",
+                f"{empty_route.table_prefix}_memory_units",
+            )
+            assert col_udt == "text"
+
+            # Convert empty shard cleanly back to native tsvector + gin.
+            assert (
+                await ensure_shard_text_search_reconciled(
+                    conn,
+                    "public",
+                    empty_route.table_prefix,
+                    bank_id="fts-empty-bank",
+                    text_search_extension="native",
+                    concurrently=True,
+                )
+                is True
+            )
+            col_udt_back = await conn.fetchval(
+                "SELECT udt_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'search_vector'",
+                f"{empty_route.table_prefix}_memory_units",
+            )
+            assert col_udt_back == "tsvector"
+            monkeypatch.undo()
+
+            # 3. Populated shard under mismatch MUST fail fast with RuntimeError (even when shared memory_units is 0 rows)
+            # and MUST NOT mutate empty_route before failing (two-pass check).
+            await conn.execute(
+                f'INSERT INTO "public"."{pop_route.table_prefix}_memory_units" (id, bank_id, text, fact_type) '
+                "VALUES ($1, 'fts-pop-bank', 'important memory', 'world')",
+                uuid.uuid4(),
+            )
+            with pytest.raises(RuntimeError, match="Cannot change text search extension from native to pg_search"):
+                await reconcile_schema_templates_and_shards(
+                    conn,
+                    schemas=["public"],
+                    text_search_extension="pg_search",
+                )
+            empty_udt_after_abort = await conn.fetchval(
+                "SELECT udt_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'search_vector'",
+                f"{empty_route.table_prefix}_memory_units",
+            )
+            assert empty_udt_after_abort == "tsvector"
+
+            # 4. Disambiguate pg_textsearch vs pg_search when column is TEXT and access method is bm25.
+            fake_rows_pg_textsearch = {
+                "amname": "bm25",
+                "indisvalid": True,
+                "indexdef": f"CREATE INDEX idx ON public.{pop_route.table_prefix}_memory_units USING bm25 (text)",
+            }
+            orig_fetchval = conn.fetchval
+            orig_fetchrow = conn.fetchrow
+
+            class _PgTextSearchConn:
+                def __init__(self, inner: asyncpg.Connection) -> None:
+                    self._inner = inner
+
+                async def fetchval(self, query: str, *args, **kwargs):
+                    if "a.attname = 'search_vector'" in query:
+                        return "text"
+                    return await orig_fetchval(query, *args, **kwargs)
+
+                async def fetchrow(self, query: str, *args, **kwargs):
+                    if "pg_get_indexdef(ix.indexrelid)" in query:
+                        return fake_rows_pg_textsearch
+                    return await orig_fetchrow(query, *args, **kwargs)
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+            with pytest.raises(RuntimeError, match="from pg_textsearch to pg_search"):
+                await ensure_shard_text_search_reconciled(
+                    _PgTextSearchConn(conn),  # type: ignore[arg-type]
+                    "public",
+                    pop_route.table_prefix,
+                    bank_id="fts-pop-bank",
+                    text_search_extension="pg_search",
+                )
+        finally:
+            store.close()
+            await conn.close()
+
+    asyncio.run(_run())
