@@ -26,6 +26,8 @@ from hindsight_ext_composite.migrations import (
     run_extension_migrations_sync,
 )
 
+from hindsight_ext_composite.worker import main as worker_main, run_with_worker_hooks
+
 __all__ = [
     "BRIDGE_HTTP_CLASS",
     "BootstrapError",
@@ -50,4 +52,6 @@ __all__ = [
     "resolve_extension_database_url",
     "run_extension_migrations",
     "run_extension_migrations_sync",
+    "run_with_worker_hooks",
+    "worker_main",
 ]

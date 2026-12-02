@@ -77,7 +77,8 @@ RUN uv pip freeze --python /app/api/.venv/bin/python \
     uv pip install --python /app/api/.venv/bin/python --no-sources -c /tmp/upstream-constraints.txt "$@" && \
     rm -f /tmp/upstream-constraints.txt && \
     uv pip check --python /app/api/.venv/bin/python && \
-    test -x /app/api/.venv/bin/omh-bootstrap
+    test -x /app/api/.venv/bin/omh-bootstrap && \
+    test -x /app/api/.venv/bin/omh-worker
 
 # =============================================================================
 # Stage 2: Control Plane Source Assembler (reuses scripts/apply-overlay.sh)
