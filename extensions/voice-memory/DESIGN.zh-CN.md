@@ -128,9 +128,9 @@ flowchart LR
     Client -->|7. 查询 ASR 用量| UsageAPI["GET /ext/voice/.../asr-usage"]
 ```
 
-### 在 API 与 Worker 两侧注册 `QianfanASRParser`（上游 `#7197` 合入前后方案）
+### 在 API 与 Worker 两侧注册 `QianfanASRParser`（三阶段 `#7197` / `#7207` 演进路径）
 
-上游 `v1.3.0` 暂未开放官方的 `FileParser` out-of-band SPI，也未向 `FileParser.convert` 传递存储引用或流（当前仅传 `bytes`）。该上游演进需求已跟踪在 [`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197)。
+上游 `v1.3.0` 目前缺少两项能力：一是在 API 与 Worker 两侧加载自定义 `FileParser` 的插件化 SPI（已拆分跟踪于 [`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197)）；二是向 `FileParser` 传入存储引用 / 流 / 预签名链接 `FileSource`（当前 `convert` 仅收 `bytes`，已拆分跟踪于 [`vectorize-io/hindsight#7207`](https://github.com/hindsightai/hindsight/issues/7207)）。
 
 **一期（`#7197` 合入前——零修改 `upstream/hindsight/`）：**
 上游 `hindsight-api` 会加载 `HttpExtension`，而独立 `hindsight-worker`（`hindsight_api/worker/main.py`）只加载 `TenantExtension`、`OperationValidatorExtension` 和 `MemoryEngine`、不加载 `HttpExtension`。为了让 `qianfan_asr` 同时存在于两端：
@@ -139,11 +139,13 @@ flowchart LR
    - **API 侧**：`http.py` 在 `create_app()` 内会先同步调用 `OmhLifecycleBridgeHttpExtension.get_router(memory)`，之后 FastAPI `lifespan()` 才执行 `await memory.initialize()` 并立即创建 `poller_task`（`http.py#L4581`）。因此在 `get_router(memory)` 内包装 `memory.initialize`：在 `await orig_init()` 之后紧接着跑完 `_run_manifest_migrations`（尊重 `_run_migrations` / `OMH_SKIP_MIGRATIONS`）并同步注册激活的 `file_parsers` 到 `memory._parser_registry`，确保在 `poller_task` 启动以及 `tenant_extension.on_startup()`（例如 Supabase JWKS 拉取）让出事件循环之前，表结构和解析器都已就绪（`on_startup()` 保留对已初始化引擎的幂等兜底；`on_shutdown()` 负责调用解析器 `close()` 钩子）。
    - **Worker 侧**：在 `hindsight-ext-composite` 导出 `omh-worker` 入口脚本（`hindsight_ext_composite.worker:main`），由 `docker/omh-bin/hindsight-worker` 调用（非 Docker 环境亦可通过 `omh-bootstrap omh-worker` 启动），在 `hindsight_api.worker.main:main()` 外层包装 `MemoryEngine.initialize` 与 `MemoryEngine.close`：`MemoryEngine.initialize()` 结束后立即对声明了 `file_parsers` 且含迁移的激活包执行迁移（受 `hindsight-ext-composite` 的 PostgreSQL Advisory Lock 并发串行化保护，除非显式设置了 `OMH_SKIP_MIGRATIONS=true`，此时需确保外部迁移先行），并在 `WorkerPoller` 启动前注册激活的 `file_parsers`；停机执行 `MemoryEngine.close()` 时调用解析器 `close()` 释放独立数据库连接池。
 2. **Base64 传参**：`QianfanASRParser` 接收 `file_data: bytes`，在 `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`（及千帆 500 MB 硬上限）内以 Base64 `speech` 调用千帆 `topspeed`。
-3. **与 `MarkitdownParser` 共存**：上游 `v1.3.0` 的 `FileParserRegistry.convert_with_fallback()` 对 `UnsupportedFileTypeError` 与普通 `Exception`（含 `RuntimeError`）都会继续尝试下一解析器，且 `MarkitdownParser.supports()` 对 `.mp3`/`.wav` 返回 `True`。因此，期望失败即止的语音调用方应显式传入 **`parser="qianfan_asr"`**；使用默认混合链 `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown` 时，非音视频文档会靠 `UnsupportedFileTypeError` 顺延给 `markitdown`（后续可在 `#7197` 中补充不可回退的领域终止异常语义）。
+3. **与 `MarkitdownParser` 共存**：上游 `v1.3.0` 的 `FileParserRegistry.convert_with_fallback()` 对 `UnsupportedFileTypeError` 与普通 `Exception`（含 `RuntimeError`）都会继续尝试下一解析器，且 `MarkitdownParser.supports()` 对 `.mp3`/`.wav` 返回 `True`。因此，期望失败即止的语音调用方应显式传入 **`parser="qianfan_asr"`**；使用默认混合链 `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown` 时，非音视频文档会靠 `UnsupportedFileTypeError` 顺延给 `markitdown`。
 
-**二期（`#7197` 合入且仓库升级基线后）：**
-1. **移除临时兼容桥**：删除 `hindsight-ext-composite` 里对 `MemoryEngine.initialize` / `close` 的包装以及对私有 `_parser_registry` 的注入逻辑，改为通过 `omh-bootstrap` / 部署配置直接对接上游官方 `FileParser` SPI。
-2. **升级为 `speech_url`（若合入引用/流式输入）**：让 `QianfanASRParser` 实现上游新的存储引用/流式接口，在配置了对象存储时直接通过 `FileStorage.get_download_url()` 传 `speech_url`，在不改动 HTTP 上传契约的前提下摆脱 Base64 内存上限（`HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` 可直接放宽至千帆 500 MB 上限且 Worker 几乎不吃内存）。
+**二期（[`#7197`](https://github.com/hindsightai/hindsight/issues/7197) 合入后——官方插件化 `FileParser` SPI）：**
+- 删除 `hindsight-ext-composite` 里对 `MemoryEngine.initialize` / `close` 的临时包装、私有 `_parser_registry` 注入以及 `omh-worker` 解析器接线，改为直接对接上游官方 `FileParser` SPI 注册 `QianfanASRParser`；在 `#7207` 落地前继续沿用 `bytes` + Base64 `speech`。
+
+**三期（[`#7207`](https://github.com/hindsightai/hindsight/issues/7207) 合入后——存储引用 / 流式 `FileSource` 输入）：**
+- 让 `QianfanASRParser` 实现上游新的 `FileSource` / 流式接口，在配置了对象存储时直接通过 `FileStorage.get_download_url()` 传 `speech_url`，在不改动 HTTP 上传契约的前提下摆脱 Base64 内存上限（`HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` 可直接放宽至千帆 500 MB 上限且 Worker 几乎不吃内存）。
 
 ### 在 `FileParser.convert` 内归属 `asr_usage`
 
@@ -183,7 +185,8 @@ flowchart LR
 
 | 触发条件 | 后续变更 |
 | --- | --- |
-| 上游合入 [`#7197`](https://github.com/hindsightai/hindsight/issues/7197)，或录音体积超过 Base64 内存上限 | 移除 `hindsight-ext-composite` 中临时的 `MemoryEngine.initialize` 包装并切换为官方 `FileParser` SPI；通过存储引用/流支持切换为 `speech_url` 放宽至 500 MB / 1 小时（若在此之前急需突破 100 MB 且上游未合入，可转向独立的扩展侧任务队列 + `speech_url` 架构）。 |
+| 上游合入 [`#7197`](https://github.com/hindsightai/hindsight/issues/7197)（二期） | 移除 `hindsight-ext-composite` 中临时的 `MemoryEngine.initialize` / `close` 包装，切换为官方 `FileParser` SPI。 |
+| 上游合入 [`#7207`](https://github.com/hindsightai/hindsight/issues/7207)（三期），或合入前录音已超过 Base64 内存上限 | 实现存储引用 `FileSource` 并切换为 `speech_url` 放宽至 500 MB / 1 小时（若在此之前急需突破 100 MB 且上游未合入，可转向独立的扩展侧任务队列 + `speech_url` 架构）。 |
 | 超长录音触及千帆 `topspeed` 服务端 HTTP 超时 | 在 `QianfanASRParser` 内部切换为 `qianfan:file_task`（`llm/voice/create` + `llm/voice/query`），或演进至可恢复任务轮询。 |
 | 需要对非 16 kHz 录音做服务端转码或从 MP4/MOV 抽取音轨 | 在 Worker 侧显式增加 `ffmpeg` 预处理步骤。 |
 | 接入其他 ASR 引擎（如 Whisper） | 新增第二个 `FileParser` 或在 parser 内部抽象 `ASRProvider` 接口。 |
