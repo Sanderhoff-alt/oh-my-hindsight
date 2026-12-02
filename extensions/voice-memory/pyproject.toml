@@ -17,6 +17,9 @@ dependencies = [
     "tinytag>=2.0.0",
 ]
 
+[project.entry-points."oh_my_hindsight.extensions"]
+voice_memory = "voice_memory.manifest:MANIFEST"
+
 [dependency-groups]
 dev = [
     "pg0-embedded>=0.17.0",
