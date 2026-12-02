@@ -2,224 +2,209 @@
 
 [简体中文](DESIGN.zh-CN.md)
 
-Design draft for the repository's pinned Hindsight `v1.3.0` baseline (`937886199e0e3443f41f4d8180a16b12cc95c547`).
+Architecture and design specification for the repository's pinned Hindsight `v1.3.0` baseline (`937886199e0e3443f41f4d8180a16b12cc95c547`), built directly on Hindsight's native `FileParser` + `/files/retain` pipeline.
 
 ## 1. Goal
 
-Customers upload a recording for Hindsight to extract memories. Agents search the same Memory Bank through native text `recall`, using the conversation to formulate the query and set filters where needed. Phase 1 validates this workflow with real customer calls. [Native recall](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/recall.mdx)
+Customers ingest voice recordings into a Hindsight Memory Bank so agents can search extracted memories through native text `recall`. [Native recall](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/recall.mdx)
 
-The upload path is **fully asynchronous**: the HTTP route validates caller permissions and the audio upload, streams the recording into durable temporary storage (`FileStorage`), persists a voice job, and returns `202 Accepted` immediately. Background workers run ASR, record ASR usage, hand the transcript off to native asynchronous `retain`, and delete the temporary audio object.
+Instead of duplicating Hindsight's ingestion endpoints, job table, worker poller, and operation status APIs, this design implements Baidu AI Cloud Qianfan's high-speed ASR (`topspeed`) as a **native `FileParser` (`qianfan_asr`)** alongside `markitdown` / `iris` / `llama_parse`:
 
-Phase 1 implements Baidu AI Cloud Qianfan's high-speed audio file transcription model (`topspeed`) inside the worker, reuses Hindsight's `FileStorage` backends (`s3` / `gcs` / `azure` / `native` PostgreSQL), and ships per-Bank job/usage APIs, OpenTelemetry metrics, and a Grafana dashboard. API routes follow `hindsight-api`, while background ASR execution follows the worker role regardless of single-node or distributed deployment topology.
+- **Upload, auth, batch size checks, queueing, scheduling, retries, storage cleanup, progress, cancellation, and webhooks** all reuse Hindsight's native `POST /v1/default/banks/{bank_id}/files/retain`, `FileStorage`, `async_operations`, `WorkerPoller`, `/operations`, and `retain.completed` webhooks.
+- **Audio validation runs directly inside `QianfanASRParser.convert()`** before calling Qianfan, so malformed WAVs, unsupported media containers (`mp4`/`mov`/`pcm`/`amr`), and over-duration (>1 hour) or over-500 MB recordings fail immediately (`0` retries) without consuming ASR quota.
+- **ASR-specific observability** (`asr_usage` 90-day history/stats APIs, OTel `/metrics`, and a standalone Grafana dashboard) is the only net-new business surface.
 
-## 2. HTTP contract
+## 2. HTTP contract & native workflow
 
-All voice endpoints resolve Bank aliases, follow Hindsight's `Authorization` contract, and attribute failures or attempts to an existing Memory Bank. Provision new Banks through Hindsight's native Bank API. [Native Bank creation](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/memory-banks.mdx)
+All ingestion, bank management, and operation tracking follow Hindsight's native APIs (`Authorization`, tenant auth, Bank aliases, and Bank permissions). Extension routes are limited strictly to read-only ASR usage endpoints. [Native files API](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/api/http.py#L10057-L10217)
 
-### Voice retain (`POST`)
+### Ingestion route
 
-`POST /ext/voice/v1/banks/{bank_id}/retain` accepts `multipart/form-data` with one required, nonempty `audio` file and rejects unknown or duplicate form fields. Because the pipeline is always asynchronous, there is no `async` form parameter; an accepted request always returns `202 Accepted`.
+Voice recordings use Hindsight's **native `POST /v1/default/banks/{bank_id}/files/retain`** endpoint unchanged (`HINDSIGHT_API_ENABLE_FILE_UPLOAD_API=true`, the native default), working out of the box with official Hindsight SDKs and the Control Plane UI:
 
-| Optional form field | Meaning |
-| --- | --- |
-| `context` | Source or situation, such as `Customer support call`. Maps to native `items[0].context`. |
-| `timestamp` | When the audio was recorded, as an ISO 8601 date-time with `Z` or an explicit UTC offset. Validated before queueing and mapped to `items[0].timestamp`. Omission uses Hindsight's default ingestion time. |
-| `document_id` | A nonblank, stable recording ID unique within the Bank, such as `call:8472`. Maps to native `items[0].document_id`. Hindsight generates an ID when omitted. |
-| `tags` | One multipart text field containing a JSON array of nonblank strings, such as `["account:42","channel:phone"]`. Maps to native `items[0].tags`. Omission or `[]` supplies no caller tags. |
+- Callers specify `parser="qianfan_asr"` in `FileRetainRequest` (request-level or per-file in `files_metadata`), or deploy with server default `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown`.
+- Native `files/retain` synchronously enforces tenant/Bank auth, `FILES_RETAIN` precheck, tag write permissions, parser allowlist validation, file count (`HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE`), and total batch size (`HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`, default `100` MB -> synchronous HTTP `400`) **before** staging bytes in `FileStorage` or enqueueing `file_convert_retain`.
+- Standard `FileRetainMetadata` fields (`context`, `timestamp`, `document_id`, `tags`, `metadata`, `strategy`) and batch multi-file uploads are inherited with zero extension-side wrappers.
 
-The extension validates form fields, caller write permissions, and tag scopes at upload time before storing the audio or creating a job. After ASR finishes in the background, the transcript is placed in native `items[0].content`. One recording maps to one item and can yield multiple memories. Reuse the same `document_id` in the same Bank to replace a recording's document and memories, waiting for the previous job to complete when update order matters. Each accepted upload creates a new voice job and ASR attempt. [Native retain fields](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/retain.mdx) · [Native retain write checks](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L3890)
+> [!NOTE]
+> Because `FileParser.convert(file_data: bytes, filename: str)` receives raw bytes in worker memory, `voice-memory` relies on Hindsight's native `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` (default `100` MB) as the HTTP batch size gate, while enforcing Qianfan's `500 MB` hard ceiling inside `QianfanASRParser.convert()` if the native batch limit is raised higher for documents. At `100` MB, Base64 `speech` expands to ~133 MB JSON (covering 1-hour `mp3`/`m4a` at ~15–30 MB and up to ~54 minutes of 16 kHz mono 16-bit PCM WAV; raise `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB=120` if full 1-hour ~110 MiB WAV files are expected, sizing worker RAM per `HINDSIGHT_API_WORKER_MAX_SLOTS`).
 
-`202` response body (`application/json`):
+### Progress observation & two-stage native lifecycle
 
-```json
-{
-  "job_id": "8c8b6e18-4f6c-4a62-8c7b-39e7c0a3d112",
-  "bank_id": "canonical-bank-id",
-  "status": "queued"
-}
-```
+Once queued, callers observe and manage the job exclusively through Hindsight's native `/operations` and `/webhooks` APIs (zero custom job endpoints):
 
-`202` means **the recording has been durably staged and the voice job has been committed to PostgreSQL**. Client disconnects after `202` never abort transcription or memory extraction.
+1. **Stage 1 (`file_convert_retain`)**: `POST .../files/retain` returns this stage's `operation_id`. Worker runs `QianfanASRParser` -> writes `asr_usage` -> atomically in one transaction inserts Stage 2 (`retain`) and marks Stage 1 `completed`, then deletes the audio bytes when `HINDSIGHT_API_FILE_DELETE_AFTER_RETAIN=true` (native default).
+2. **Stage 2 (`retain`)**: `WorkerPoller` runs LLM fact extraction and indexing on the stored transcript.
 
-### Job status (`GET`)
+How callers track completion to searchable memories:
+- **Push on success (`retain.completed`)**: Register a native webhook (`POST /v1/default/banks/{bank_id}/webhooks`) for **`retain.completed`** (emitted **only when Stage 2 `retain` succeeds**, delivering `document_id` and `status="completed"`). Failures on Stage 1 (`file_convert_retain`) or Stage 2 (`retain`) do **not** emit webhooks.
+- **Polling (required to observe failures)**: Read Stage 1 via `GET /v1/default/banks/{bank_id}/operations/{operation_id}` (`result_metadata.document_id` reveals the generated `document_id` if omitted at upload), then match Stage 2 by `document_id` in `GET /v1/default/banks/{bank_id}/operations?type=retain` (direct Stage 1 -> Stage 2 `retain_operation_id` linking is tracked upstream in [`#7198`](https://github.com/hindsightai/hindsight/issues/7198)).
+- **Control**: Cancel (`DELETE /operations/{id}`) or retry (`POST /operations/{id}/retry`) using native endpoints. Failed `file_convert_retain` jobs retain their audio bytes in `FileStorage` for manual retry until retry succeeds (`HINDSIGHT_API_FILE_DELETE_AFTER_RETAIN=true`) or **bank deletion** (`delete_operation` deletes only the DB operation row). [Native operations API](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/operations.mdx)
 
-`GET /ext/voice/v1/banks/{bank_id}/jobs/{job_id}` lets callers track the entire workflow through a single ID. It applies the same tenant authentication, Bank read authorization, and tag-scope restriction as native `operations` and `llm-requests`. [Native operations API](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/operations.mdx)
+### Qianfan `topspeed` & transcript extraction
 
-| `status` | Meaning |
-| --- | --- |
-| `queued` | Recording staged in `FileStorage`; job waiting for a worker claim. |
-| `transcribing` | Worker claimed the job and is running ASR. |
-| `retaining` | ASR returned usable text and handed it off to native `submit_async_retain`; `retain_operation_id` is populated and native operation status is aggregated in the response. |
-| `completed` | Native retain operation completed (`status` from Hindsight's `async_operations` is `completed`). |
-| `failed` | Job failed during ASR (`no_usable_transcript`, `transcription_failed`, `transcription_timeout`, or `unknown` after lease expiry) or native retain failed; `error_code`, `error_message`, and nullable `asr_request_id` / `retain_operation_id` are returned. |
+Inside `QianfanASRParser.convert(file_data: bytes, filename: str) -> str`:
 
-Each job response returns `job_id`, canonical `bank_id`, `status`, `created_at`, nullable `started_at` and `finished_at`, nullable `asr_request_id` (matching the `asr-usage` row), nullable `retain_operation_id`, nullable `native_operation` (live summary of the linked native operation once handed off), and nullable `error` (`{"code": "...", "message": "..."}`). Jobs carry no audio bytes, transcripts, or credentials.
-
-### Qianfan calls and transcript extraction
-
-In the background worker, call `POST /rest/2.0/speech/publiccloudspeech/v1/asr/topspeed` at the configured Qianfan origin. Authenticate with the deployment's API key as a Bearer credential and send `model=qianfan-asr-v1`, `rate=16000`, `format` (auto-detected from the validated audio container: `"wav"`, `"mp3"`, or `"m4a"`), an extension-generated `cuid` (within Qianfan's length bound), `enable_detail=1`, `enable_subtitle=0`, `smooth_text=0`, and `filter_sensitive=0`. [High-speed API](https://cloud.baidu.com/doc/qianfan-api/s/Tmwkh4e2e) · [API key authentication](https://cloud.baidu.com/doc/AI_REFERENCE/s/Hm5us339w)
-
-- **Prefer `speech_url` when `FileStorage` provides public presigned URLs** (`s3`, `gcs`, `azure`, or a custom `FileStorage` extension supporting public signed URLs). Issue a short-lived presigned GET URL sized to the ASR timeout plus a small margin, within Qianfan's 2,048-byte URL limit, and never emit Base64 in memory.
-- **Fall back to Base64 `speech` only when `FileStorage` is `native` (PostgreSQL)** or when `EXT_VOICE_MEMORY_USE_PRESIGNED_URL=false` (for private/air-gapped object stores unreachable from Qianfan's public cloud).
-
-Follow the current parameter table for `model` (`curl` examples on the Qianfan doc page still show legacy `dev_pid`). Confirm live response shapes, `format` handling, non-16kHz/stereo `mp3`/`m4a` acceptance, and presigned URL fetching against a real Qianfan account before implementing the adapter.
-
-1. After HTTP success and `error_code == 0`, prefer usable full text in `result[0]`.
-2. If full text is missing or empty, take `res[0]` from each usable entry in `detailed_result`. Stable-sort sentences by `begin_time` when every retained sentence has a valid value; otherwise preserve response order. Keep punctuation and join with newlines. Pass one transcript to native `submit_async_retain`.
-3. A successful response without usable full text or sentence details maps to `no_usable_transcript`. HTTP failures, provider errors, or malformed transcript fields map to `transcription_failed`. Expiry of the ASR client timeout maps to `transcription_timeout`.
+- Call `POST /rest/2.0/speech/publiccloudspeech/v1/asr/topspeed` at the configured Qianfan origin via `httpx.AsyncClient` (explicit `connect`/`write`/`read`/`pool` timeouts for large Base64 bodies; `httpx` + `tinytag` declared in `extensions/voice-memory/pyproject.toml`) with Bearer auth, Base64-encoded `speech`, `model=qianfan-asr-v1`, `rate=16000`, `channel=1`, auto-detected `format` (`"wav"`, `"mp3"`, or `"m4a"`), generated `cuid`, `enable_detail=1`, `enable_subtitle=0`, `smooth_text=0`, and `filter_sensitive=0`. [High-speed API](https://cloud.baidu.com/doc/qianfan-api/s/Tmwkh4e2e)
+- Qianfan returns HTTP `200` even for provider errors (`error_code != 0`, using `error_message` or `error_msg`) and returns `result: [""]` without `detailed_result` for silence. Treat any non-200 status or non-zero `error_code` as `transcription_failed`, prefer usable text in `result[0]` (falling back to `detailed_result` sorted stably by `begin_time` and joining `res[0]` with newlines), and set `provider_request_id` to `detailed_result[0]["corpus_no"]` (noting multi-chunk long audio emits `-0`, `-1` suffixes across items).
+- Empty usable text raises a clear error (`no_usable_transcript`), HTTP/provider/schema failures raise `transcription_failed`, HTTP client timeouts (`EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS`) raise `transcription_timeout`, and `BaseException` (`asyncio.CancelledError` from wall-timeout or worker drain) settles the `in_progress` row before re-raising. Because `file_convert_retain` has `0` automatic retries, failures immediately settle as `failed` without re-billing ASR.
 
 ### Errors
 
-HTTP upload / query errors use `{"detail":{"code":"…","message":"…"}}` and preserve native status codes and error semantics for authentication, prechecks, Bank type checks, and tag/write denials (with headers such as `Retry-After`).
+HTTP upload-time validation (auth, `FILES_RETAIN` precheck, malformed multipart/`request` JSON, parser allowlist, file count, batch size `> HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`) is handled synchronously by native `/files/retain`. Audio-level and ASR errors occur asynchronously inside `QianfanASRParser.convert()` on `file_convert_retain` (`0` automatic retries), settle as `failed`, and are observed via `/operations/{id}` polling (failed jobs retain audio bytes in `FileStorage` until retried to completion or bank deletion):
 
-| Condition | HTTP or Job Stage | Extension error code |
+| Condition | Execution stage | Behavior / error |
 | --- | --- | --- |
-| Malformed multipart request | Upload (`400`) | `invalid_multipart` |
-| Unsupported request media type or audio format | Upload (`415`) | `unsupported_media_type` |
-| Audio exceeds `EXT_VOICE_MEMORY_MAX_AUDIO_BYTES` (default 500 MB) or `native` Base64 fallback cap | Upload (`413`) | `audio_too_large` |
-| Missing, empty, or truncated audio, unknown or duplicate field, or invalid form field value | Upload (`422`) | `invalid_voice_request` |
-| Audio exceeds `EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS` (default 3600s) | Upload (`422`) | `audio_too_long` |
-| Upload stream stalls beyond the idle read timeout | Upload (`408`) | `upload_timeout` |
-| Upload concurrency slots occupied (`EXT_VOICE_MEMORY_MAX_UPLOAD_IN_FLIGHT`) | Upload (`503`) | `voice_busy` |
-| Usage/job database unavailable at enqueue or query time | Upload / Read (`503`) | `voice_storage_unavailable` |
-| Temporary `FileStorage` unavailable during staging | Upload (`503`) | `voice_staging_unavailable` |
-| No usable transcript, such as silence | Job (`failed`) | `no_usable_transcript` |
-| ASR call fails or returns an invalid response | Job (`failed`) | `transcription_failed` |
-| Worker ASR HTTP call exceeds `EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS` | Job (`failed`) | `transcription_timeout` |
-| Worker crashes or loses lease after submitting to ASR | Job (`failed`) | `transcription_outcome_unknown` |
-| Downstream native `submit_async_retain` or execution fails | Job (`failed`) | `retain_failed` |
+| Batch exceeds `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` (default `100` MB) or disallowed parser | Native `/files/retain` | Synchronous HTTP `400` before `FileStorage` write |
+| Non-audio document (`.pdf`, `.docx`, `.txt`, etc.) sent to `QianfanASRParser` | Worker (`UnsupportedFileTypeError`) | Falls back to next parser in chain (`markitdown`, etc.) |
+| Unsupported media (`mp4`, `mov`, `pcm`, `amr`, etc.), spoofed header, truncated WAV, `> 3600s`, or `> 500 MB` | Worker (`RuntimeError`, 0 retries) | Fails before Qianfan call (`0` ASR quota spent, no `asr_usage` row); stops immediately when `parser="qianfan_asr"` |
+| Silence / empty transcript / provider error / ASR timeout | Worker (`RuntimeError`, 0 retries) | Recorded in `asr_usage` (`no_usable_transcript` / `transcription_failed` / `transcription_timeout`) and settled as `failed` (when single-parser) |
 
-### ASR usage APIs
+### ASR usage ledger & billing query APIs
 
-Both endpoints return JSON, resolve Bank aliases, and apply the same tenant authentication, Bank read authorization, and tag-scope restriction as native `llm-requests`. Missing Banks return `404`; tag-restricted callers receive `403` for Bank-wide reads. Responses identify the canonical `bank_id` and effective `retention_days`. Native LLM usage remains available through Hindsight's `llm-requests` and `llm-requests/stats`. [Native usage authorization](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L14787)
+To support both single-tenant deployments and multi-tenant SaaS billing (e.g., Supabase JWKS `TenantExtension` with per-tenant `schema_name`, or shared schema with per-customer `bank_id`), rows live in a single centralized extension schema table **`_omh_voice_memory.asr_usage`** (zero core FKs; keyed by `(tenant_schema, bank_id, bank_internal_id)` so usage survives bank deletion and avoids `bank_id` reuse collisions). Default retention is **90 days** (`EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS`, `0` disables pruning, matching `llm_requests`'s `retention_days` semantics).
 
-| Route | Result |
-| --- | --- |
-| `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | One row per transcription attempt, newest first, ordered by `started_at` and `id`. Query by `id` (or `job_id`) to look up a specific attempt within the retention period. Supports `limit` (default `50`, max `500`) and opaque `cursor` (`next_cursor`). |
-| `GET /ext/voice/v1/banks/{bank_id}/asr-usage/stats` | `totals` for the requested window and `buckets` by UTC day (including empty days within retention): `attempts`, `status_counts`, `input_audio_ms`, `provider_audio_ms`, and `provider_duration_count`. `provider_audio_ms` is `null` when no attempt reported a duration. |
+**Schema alignment with native `llm_requests`**:
 
-Both endpoints filter by `provider`, `model`, and `status`, and accept ISO 8601 `start_date` (inclusive) / `end_date` (exclusive) with explicit offsets (default last 7 days, max 31 days), bucketing by `started_at`. Each item includes `id`, `job_id`, `provider`, `model`, `status`, `started_at`, nullable `finished_at` and `asr_latency_ms`, `input_audio_ms`, nullable `provider_audio_ms`, and nullable `provider_request_id` (`corpus_no`) and `error_code`. Usage records carry operational metadata only—no audio, transcript, prompt, filenames, URLs, or credentials.
+| Column group | `_omh_voice_memory.asr_usage` columns | Parity & billing purpose |
+| --- | --- | --- |
+| Identity & tenant | `id` (`UUID PK`), `tenant_schema` (`TEXT NOT NULL`), `tenant_id` (`TEXT`), `api_key_id` (`TEXT`), `bank_id` (`TEXT NOT NULL`), `bank_internal_id` (`UUID NOT NULL`), `operation_id` (`UUID`) | `tenant_schema` isolates tenants (`'public'` in single-tenant); `bank_internal_id` survives bank delete/recreate; `tenant_id`/`api_key_id`/`operation_id` stay nullable in Phase 1 until `#7197` passes parser context. |
+| Provider & timing | `provider` (`'qianfan'`), `model` (`'qianfan-asr-v1'`), `status`, `started_at`, `ended_at`, `deadline_at`, `duration_ms` | Matches `llm_requests` (`started_at`, `ended_at`, `duration_ms`); `in_progress` + `deadline_at` surfaces worker crashes as `unknown`. |
+| Billable duration & audit | `input_audio_ms` (`NOT NULL`), `provider_audio_ms`, `provider_request_id` (`corpus_no`), `error_code`, `error` | `input_audio_ms` covers `timeout`/`unknown` fallback; `provider_audio_ms` records Qianfan `audio_duration` whenever returned (including silence/`no_usable_transcript`). No audio bytes, transcripts, filenames, or credentials stored. |
 
-## 3. Extension integration & topology
+```sql
+CREATE SCHEMA IF NOT EXISTS _omh_voice_memory;
 
-`voice-memory` separates **API ingress/query** from **background ASR execution** so both single-node all-in-one deployments (`HINDSIGHT_API_WORKER_ENABLED=true`) and distributed API + dedicated `hindsight-worker` deployments (`HINDSIGHT_API_WORKER_ENABLED=false`) work without introducing a third standalone service.
+CREATE TABLE IF NOT EXISTS _omh_voice_memory.asr_usage (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_schema TEXT NOT NULL,
+    tenant_id TEXT,
+    api_key_id TEXT,
+    bank_id TEXT NOT NULL,
+    bank_internal_id UUID NOT NULL,
+    operation_id UUID,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ,
+    deadline_at TIMESTAMPTZ NOT NULL,
+    duration_ms INTEGER,
+    input_audio_ms INTEGER NOT NULL,
+    provider_audio_ms INTEGER,
+    provider_request_id TEXT,
+    error_code TEXT,
+    error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_asr_usage_bank_started
+    ON _omh_voice_memory.asr_usage (tenant_schema, bank_internal_id, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_asr_usage_tenant_started
+    ON _omh_voice_memory.asr_usage (tenant_schema, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_asr_usage_started
+    ON _omh_voice_memory.asr_usage (started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_asr_usage_in_progress_deadline
+    ON _omh_voice_memory.asr_usage (deadline_at) WHERE status = 'in_progress';
+CREATE INDEX IF NOT EXISTS idx_asr_usage_operation_id
+    ON _omh_voice_memory.asr_usage (operation_id) WHERE operation_id IS NOT NULL;
+```
+
+**HTTP query APIs** (1:1 symmetric with native `/v1/default/banks/{bank_id}/llm-requests` and `/stats`, plus centralized SQL for operator billing):
+
+| Access path | Scope & authorization | Result |
+| --- | --- | --- |
+| `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | Tenant-wide + authorized Bank-scoped callers (`refuse_knowledge_bank`, `get_bank_profile` / `validate_bank_read`, `_refuse_bank_wide_if_scoped`; rejects Knowledge Banks `400` and Tag-scoped callers `403`); handler resolves current `banks.internal_id` and filters by `(tenant_schema, bank_internal_id)` so recreated banks never inherit deleted-bank rows | Mirrors `LLMRequestListResponse` (`bank_id`, `total`, `limit` default `50`/max `500`, `offset`, `items`, `retention_days`); filters by `provider`, `model`, `status` (including `unknown`), `operation_id`, `start_date`, `end_date`. |
+| `GET /ext/voice/v1/banks/{bank_id}/asr-usage/stats` | Same as above (`refuse_knowledge_bank` + `get_bank_profile` + `_refuse_bank_wide_if_scoped` + `banks.internal_id` lookup) | Follows `LLMRequestStatsResponse` (`bank_id`, `period` `1d`/`7d`/`30d` or `"custom"` when `start_date`/`end_date` are provided, `trunc` `hour` on `1d` / `day` otherwise, `start`, `retention_days`, `buckets`) and extends it for billing with top-level `totals`, audio duration sums (`input_audio_ms`, `provider_audio_ms`, `provider_duration_count`) per bucket/total, and `series: dict[str, ...]` (`attempts`, `input_audio_ms`, `provider_audio_ms`, `provider_duration_count`) when `split_by=model\|provider` (`422` if `start_date >= end_date` or combined with a non-default `period`). |
+| Operator SQL query (`_omh_voice_memory.asr_usage`) | Direct read by billing service / BI (no public cross-tenant admin HTTP surface) | One SQL `GROUP BY tenant_schema, bank_id` aggregates all tenants (including deleted banks mid-cycle) for custom-priced SaaS invoicing and Baidu bill reconciliation, with zero multi-schema loops. |
+
+## 3. Extension integration & zero-upstream-edits wiring
 
 ```mermaid
 flowchart LR
-    Client["Client with caller credentials"] -->|1. Upload audio| API["hindsight-api (HttpExtension)"]
-    API -->|Auth, precheck & tag/write checks| Validator["Tenant & OperationValidator"]
-    API -->|2. Stream audio| Store[("Hindsight FileStorage (S3 / PG)")]
-    API -->|3. Insert queued job & 202 job_id| DB[("Shared PostgreSQL")]
-    Client -->|Poll job status / usage| API
-    Worker["Worker runtime (API if WORKER_ENABLED=true, else hindsight-worker)"] -->|4. Claim job SKIP LOCKED| DB
-    Worker -->|5a. Presigned speech_url or retrieve bytes| Store
-    Worker -->|5b. Transcribe & record asr-usage| ASR["Qianfan topspeed"]
-    Worker -->|6. submit_async_retain & delete temp audio| DB
-    Poller["Native WorkerPoller"] -->|7. Extract & store memories| DB
+    Client["Client / SDK / UI"] -->|1. Native upload| FilesRoute["POST /v1/default/banks/{id}/files/retain"]
+    FilesRoute --> Engine["MemoryEngine.submit_async_file_retain"]
+    Engine -->|Stage bytes| Store[("Native FileStorage")]
+    Engine -->|Enqueue file_convert_retain| DB[("Shared PostgreSQL (async_operations)")]
+    Poller["Native WorkerPoller (API or hindsight-worker)"] -->|2. Claim & retrieve bytes| Store
+    Poller -->|3. Validate audio & call QianfanASRParser| ASR["Qianfan topspeed"]
+    ASR -->|4. Record attempt| UsageDB[("asr_usage table")]
+    Poller -->|5. Queue retain & delete audio| DB
+    Client -->|6. Poll /operations or receive retain.completed webhook| API["hindsight-api"]
+    Client -->|7. Query ASR usage| UsageAPI["GET /ext/voice/.../asr-usage"]
 ```
 
-### API vs Worker split (`hindsight-ext-composite` worker bridge)
+### Registering `QianfanASRParser` in both API and Worker (Upstream `#7197` transition)
 
-1. **API responsibilities (`HttpExtension`)**: Register one `HttpExtension` (`id="voice_memory"`, `has_ui=False`) mounted under `/ext/voice/v1/banks/{bank_id}`. Runs in `hindsight-api` only. Handles `POST /retain`, `GET /jobs/{job_id}`, `GET /asr-usage`, and `GET /asr-usage/stats`.
-2. **Worker responsibilities (`worker_runner` via `hindsight-ext-composite`)**: Upstream `hindsight-worker` (`hindsight_api/worker/main.py`) loads `TenantExtension`, `OperationValidatorExtension`, and `MemoryEngine`, but does not load `HttpExtension`. To let extension background tasks follow the worker role without modifying `upstream/hindsight/`:
-   - Extend `ExtensionPackageManifest` in `hindsight-ext-composite` with an optional `worker_runner` entry point (an async lifecycle hook receiving the active `MemoryEngine` and shutdown signal).
-   - When `HINDSIGHT_API_WORKER_ENABLED=true` (all-in-one API), `OmhLifecycleBridgeHttpExtension` starts and drains declared `worker_runner` tasks alongside API startup/shutdown.
-   - When running dedicated `hindsight-worker` via `docker/omh-bin/hindsight-worker` (`omh-bootstrap`), the worker wrapper starts and gracefully drains declared `worker_runner` tasks inside the `hindsight-worker` process alongside `MemoryEngine` and `WorkerPoller` (while `HINDSIGHT_API_WORKER_ENABLED=false` API replicas do not run them). [Extension package registration](../../docs/extension-composition.md)
+Upstream `v1.3.0` does not yet expose an official out-of-band `FileParser` SPI or pass storage references/streams to parsers (`FileParser.convert` only receives `bytes`). This upstream gap is tracked in [`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197).
 
-### Security, prechecks, and handoff to native `retain`
+**Phase 1 (before `#7197` merges — zero `upstream/hindsight/` edits):**
+Upstream `hindsight-api` loads `HttpExtension`, whereas dedicated `hindsight-worker` (`hindsight_api/worker/main.py`) loads `TenantExtension`, `OperationValidatorExtension`, and `MemoryEngine`—not `HttpExtension`. To let `qianfan_asr` coexist cleanly across both processes:
 
-- **Never persist caller tokens or API keys in PostgreSQL.** JWTs and bearer tokens can expire before background ASR runs and must not be stored at rest.
-- **Authorize at upload time, just like native `files/retain`.** In `POST /retain`, using the caller's live `RequestContext`, resolve tenant schema, run `precheck` (`RETAIN`), verify the Bank exists, and run native write & tag-scope checks (equivalent to `MemoryEngine._check_retain_writes`) **before** storing audio or queueing the job. [Native file retain pre-checks](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L24495)
-- **Background handoff via `MemoryEngine.submit_async_retain`**:
-  - Inside the worker, set `_current_schema` to the job's stored `tenant_schema`, construct `RequestContext(internal=True, user_initiated=True, tenant_id=job.tenant_id, api_key_id=job.api_key_id)`, and call `memory.submit_async_retain(...)` directly on the worker's `MemoryEngine`.
-  - Upstream `submit_async_retain` skips `TenantExtension.authenticate` and `_tag_scope` when `internal=True` (relying on the upload-time scope check), still invokes `OperationValidator.validate_retain` for bank/credit/quota enforcement, and atomically inserts parent/child rows into `async_operations` even when `memory._task_backend` is `WorkerTaskBackend`. On the very next poll cycle, native `WorkerPoller` picks up the text operation for LLM extraction. [Native `internal` auth & tag scope](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L4108) · [Native transactional enqueue](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L24169) · [`WorkerTaskBackend`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/task_backend.py#L126)
+1. **Extend `ExtensionPackageManifest` in `hindsight-ext-composite`** with an optional `file_parsers` declaration (`"voice_memory.parser:create_qianfan_parser"`), and have `_needs_lifecycle_bridge()` trigger when `file_parsers` is non-empty:
+   - **In `hindsight-api`**: Inside `create_app()`, `http.py` calls `OmhLifecycleBridgeHttpExtension.get_router(memory)` **before** FastAPI `lifespan()` runs `await memory.initialize()` and spawns `poller_task` (`http.py#L4581`). Wrapping `memory.initialize` in `get_router(memory)` so it runs `await orig_init()`, runs `_run_manifest_migrations` (respecting `_run_migrations` / `OMH_SKIP_MIGRATIONS`), and registers active manifest parsers onto `memory._parser_registry` guarantees both `_omh_voice_memory.asr_usage` and `qianfan_asr` are ready **before** `poller_task` starts or `tenant_extension.on_startup()` (e.g., Supabase JWKS fetch) yields (`on_startup()` keeps an idempotent fallback for pre-initialized engines; `on_shutdown()` closes any parser `close()` hook).
+   - **In `hindsight-worker`**: Export an `omh-worker` runner script (`hindsight_ext_composite.worker:main`) invoked by `docker/omh-bin/hindsight-worker` (and `omh-bootstrap omh-worker` outside Docker) that wraps `MemoryEngine.initialize` and `MemoryEngine.close` around `hindsight_api.worker.main:main()`: after `MemoryEngine.initialize()` finishes, it runs migrations for active manifests declaring `file_parsers` (serialized safely by composite's PostgreSQL advisory lock unless `OMH_SKIP_MIGRATIONS=true`, in which case external migrations must precede worker start) and registers active manifest parsers onto `memory._parser_registry` before `WorkerPoller` starts; on `MemoryEngine.close()`, it calls `close()` on extension parsers to close any dedicated DB pool.
+2. **Base64 transport**: `QianfanASRParser` reads `file_data: bytes` and submits Base64 `speech` within `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` (and Qianfan's 500 MB hard cap).
+3. **Coexistence with `MarkitdownParser`**: Because upstream `v1.3.0`'s `FileParserRegistry.convert_with_fallback()` continues to the next parser on both `UnsupportedFileTypeError` and `Exception` (`RuntimeError`)—and `MarkitdownParser.supports()` matches `.mp3`/`.wav`—audio callers who want strict failure without fallback should pass **`parser="qianfan_asr"`**. Deployments handling mixed uploads via default chain `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown` route non-audio files (`UnsupportedFileTypeError`) to `markitdown`, while `#7197` can add a terminal non-fallback parser exception if needed.
 
-### Storage, PostgreSQL tables, and ASR usage tracking
+**Phase 2 (after `#7197` merges into pinned upstream):**
+1. **Remove the temporary shim**: Delete the `MemoryEngine.initialize` / `close` wrappers and private `_parser_registry` injection from `hindsight-ext-composite`; let `omh-bootstrap` / deployment config wire `QianfanASRParser` directly through the official upstream `FileParser` SPI.
+2. **Upgrade transport to `speech_url` (if reference/stream input lands)**: Implement the storage-backed `FileSource` / stream hook in `QianfanASRParser` to pass `FileStorage.get_download_url()` as `speech_url` when object storage is configured, removing the Base64 memory ceiling (allowing `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` up to Qianfan's 500 MB limit with negligible worker RAM) without changing the HTTP upload contract.
 
-- **Reuse Hindsight `FileStorage` (zero upstream changes).** Access `memory._file_storage` (or construct via `hindsight_api.engine.storage.create_file_storage`). Store temporary recordings under `f"{bank_storage_prefix(bank_id, schema=tenant_schema)}voice/{job_id}.{ext}"`. Deleting a Bank via native `delete_bank` sweeps `bank_storage_prefix(bank_id)` automatically, while clearing memories preserves in-flight `voice/` jobs. [Native `FileStorage`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/storage/__init__.py#L43) · [Native Bank prefix cleanup](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L12805)
-- **Temporary staging lifecycle.** Delete `storage_key` immediately after `submit_async_retain` confirms enqueueing (or when a job reaches terminal `failed`). Configure an object-store lifecycle expiration rule (e.g., 1–7 days) on the staging prefix as crash fallback, and let a bounded worker sweep prune expired/orphaned keys for dead jobs.
-- **Two tables in an extension-owned PostgreSQL schema** (managed via `ExtensionPackageManifest` isolated Alembic migrations, with `banks.internal_id` isolation so recreating a Bank with the same name never leaks old jobs or usage):
-  1. `voice_jobs`: `job_id` (PK), `tenant_schema`, `bank_id`, `bank_internal_id`, `tenant_id`, `api_key_id`, `status`, `storage_key`, `audio_format`, `input_audio_ms`, `input_audio_bytes`, `context`, `recorded_at` (`timestamp`), `document_id`, `tags`, `lease_owner`, `lease_expires_at`, `asr_request_id`, `retain_operation_id`, `error_code`, `error_message`, timestamps. Index on `(status, lease_expires_at, created_at)` for `FOR UPDATE SKIP LOCKED` claiming and `(tenant_schema, bank_id, bank_internal_id, created_at)` for lookup.
-  2. `asr_usage`: one row per ASR provider submission (`id`, `job_id`, `tenant_schema`, `bank_id`, `bank_internal_id`, `provider`, `model`, `status`, `started_at`, `finished_at`, `deadline_at`, `asr_latency_ms`, `input_audio_ms`, `provider_audio_ms`, `provider_request_id`, `error_code`), indexed on `(tenant_schema, bank_id, bank_internal_id, started_at, id)` with 90-day retention pruning in bounded batches.
-- **No silent ASR re-billing.** Commit the `asr_usage` `in_progress` row (with `deadline_at`) immediately before calling Qianfan `topspeed`. Because `topspeed` has no `task_id` to resume polling, if a worker crashes or loses its lease after submission, a sweeper marks the stale `in_progress` attempt `unknown` once `deadline_at` passes and transitions the job to `failed` (`transcription_outcome_unknown`) rather than automatically re-submitting to ASR.
-- **OpenTelemetry metrics & Grafana dashboard.** Register `voice_memory` counters and histograms on Hindsight's existing OpenTelemetry meter provider (`HttpExtension` emits upload/API metrics on the API `/metrics` endpoint; `worker_runner` emits ASR/job metrics on the worker `/metrics` endpoint). Ship `monitoring/grafana/dashboards/voice-memory.json` with Phase 1. [Meter provider setup](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/metrics.py#L208) · [Worker metrics endpoint](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/worker/main.py#L149)
+### Attributing `asr_usage` inside `FileParser.convert`
+
+Keeping `QianfanASRParser` identical in behavior to native parsers (`IrisParser`, `LlamaParseParser`) without patching `MemoryEngine._handle_file_convert_retain`:
+- **Database pool**: `create_qianfan_parser(memory)` reuses `memory._pool` when targeting Hindsight's primary PostgreSQL DB, or lazily initializes an extension pool closed via parser `close()` on shutdown when `EXT_VOICE_MEMORY_DATABASE_URL` is configured.
+- **Tenant & bank context**: Call `hindsight_api.schema_context.get_current_schema()` (falling back cleanly to `get_config().database_schema`, i.e., `"public"` in single-tenant mode where `poller.py#L1358-L1363` strips `_schema` so `_current_schema.get()` is `None`) and read `hindsight_api.engine.bank_life._job_bank` ([`bank_life.py#L31`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/bank_life.py#L31)) for `bank_id` / `internal_id` (if `_job_bank.get()` is `None`, e.g., standalone unit tests outside `MemoryEngine`, skip `asr_usage` persistence rather than failing on `NOT NULL`); `operation_id` has no guaranteed `ContextVar` across all paths in `v1.3.0`, so `asr_usage.operation_id` stays nullable (`NULL` in Phase 1 until `#7197` passes parser metadata).
+
+Local audio validation failures stop before Qianfan and write **no** `asr_usage` row. Right before calling Qianfan, `QianfanASRParser` commits an `in_progress` row (with `deadline_at = started_at + 10s connect + 120s write + EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS + 30s grace`) into `_omh_voice_memory.asr_usage`, then updates it idempotently on `Exception`, `BaseException` (`asyncio.CancelledError`), or completion (rows past `deadline_at` surface and filter as `unknown`, and rows older than `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` are pruned via throttled cleanup on writes/reads). Optionally, `OperationValidatorExtension.on_file_convert_complete` can emit external billing events on success with `operation_id`.
+
+### Metrics & Grafana dashboard
+
+- **Lazy OTel instrument initialization**: In `hindsight-worker`, `initialize_metrics()` runs inside `create_worker_app()` *after* `memory.initialize()` ([`worker/main.py#L149`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/worker/main.py#L149)). Lazily obtaining `opentelemetry.metrics.get_meter("voice_memory")` instruments on first conversion/request ensures metrics appear cleanly on both API and worker `/metrics` endpoints.
+- **Grafana**: Upstream `hindsight-operations.json` aggregates `file_convert_retain` under generic `operation="retain"` counters and does not plot queue depth or worker slots. Ship a standalone `monitoring/grafana/dashboards/voice-memory.json` covering both `hindsight_async_operations{operation_type="file_convert_retain"}` queue/status panels (requires setting `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true`, which defaults to `False`) and ASR-specific panels (outcomes, failure/timeout rates, processed audio duration, P50/P95 ASR latency) without editing upstream dashboards.
 
 ### Environment variables
 
-Add `voice_memory` to `OMH_ENABLED_EXTENSIONS` on both API and worker workloads. Validate `EXT_VOICE_MEMORY_QIANFAN_API_KEY` inside the worker runner initialization (not in manifest `required_envs` when separated from API, so stateless API replicas do not require ASR credentials).
+Enable `voice_memory` in `OMH_ENABLED_EXTENSIONS` on both API and worker workloads. Omit `EXT_VOICE_MEMORY_QIANFAN_API_KEY` from Manifest `required_envs` and validate it inside `QianfanASRParser` when executing ASR, so stateless API replicas without worker responsibilities do not require Qianfan credentials just to pass `files/retain` allowlist checks.
 
-| Variable | Default or requirement | Scope & Meaning |
+| Variable | Default or requirement | Meaning |
 | --- | --- | --- |
-| `EXT_VOICE_MEMORY_QIANFAN_API_KEY` | Required on worker runtime | API key for the Qianfan adapter. |
-| `EXT_VOICE_MEMORY_QIANFAN_BASE_URL` | `https://aip.baidubce.com` | Qianfan HTTPS origin. Override to use a trusted reverse proxy. |
-| `EXT_VOICE_MEMORY_USE_PRESIGNED_URL` | `auto` (`true` for S3/GCS/Azure, `false` for `native`) | Send `speech_url` when `FileStorage` yields public presigned URLs; `false` forces `retrieve()` + Base64 `speech`. |
-| `EXT_VOICE_MEMORY_PRESIGNED_URL_TTL_SECONDS` | `600` | Presigned URL validity passed to `get_download_url()` (covers ASR timeout + margin). |
-| `EXT_VOICE_MEMORY_MAX_AUDIO_BYTES` | `524288000` (500 MB) | Aligns with Qianfan's published 500 MB file ceiling. |
-| `EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS` | `3600` (1 hour) | Aligns with Qianfan's published 1-hour duration ceiling. |
-| `EXT_VOICE_MEMORY_BASE64_MAX_BYTES` | `33554432` (32 MiB) | Safety cap enforced when falling back to Base64 `speech` (`native` PG or `USE_PRESIGNED_URL=false`), preventing Worker OOM. |
-| `EXT_VOICE_MEMORY_UPLOAD_IDLE_TIMEOUT_SECONDS` | `30` | Maximum idle gap between upload stream chunks on API ingress. |
-| `EXT_VOICE_MEMORY_MAX_UPLOAD_IN_FLIGHT` | `16` | Maximum concurrent upload streams per API process. |
-| `EXT_VOICE_MEMORY_WORKER_CONCURRENCY` | `4` | Maximum concurrent ASR jobs per worker process. |
-| `EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS` | `300` | Wall-clock timeout for the `topspeed` HTTP call (with `10s` connect timeout); calibrated from PoC latency on max recording length. |
-| `EXT_VOICE_MEMORY_JOB_LEASE_SECONDS` | `360` | Worker lease duration (`> ASR_TIMEOUT_SECONDS` + handoff margin). |
-| `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` | `90` | Retention window in days for `asr_usage` and terminal `voice_jobs` metadata. |
-| `EXT_VOICE_MEMORY_DATABASE_URL` | Hindsight's resolved primary PostgreSQL URL | Optional database override for extension tables (must match across API and worker). |
+| `EXT_VOICE_MEMORY_QIANFAN_API_KEY` | Required when running ASR | API key for the Qianfan `topspeed` adapter. |
+| `EXT_VOICE_MEMORY_QIANFAN_BASE_URL` | `https://aip.baidubce.com` | Qianfan HTTPS origin. |
+| `EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS` | `3600` (1 hour) | Maximum duration of accepted audio (Qianfan hard limit). Byte size reuses native `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` (default `100` MB) capped in code at Qianfan's 500 MB limit. |
+| `EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS` | `600` | Read timeout for Qianfan `topspeed` (`httpx.Timeout` with `10s` connect, `120s` write, `10s` pool, and `600s` read, well inside `WorkerPoller`'s `3600s` `retain_wall_timeout`). Live PoC measured `9.89s` for a 54-min M4A and `12.57s` for an 88.3 MB WAV, so `600s` provides generous peak-load headroom. |
+| `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` | `90` | Retention window in days for `_omh_voice_memory.asr_usage` (`0` disables auto-pruning; mirrored in API `retention_days`). |
+| `EXT_VOICE_MEMORY_DATABASE_URL` | Hindsight primary PostgreSQL URL | Optional database override for `asr_usage`. |
 | `EXT_VOICE_MEMORY_MIGRATION_DATABASE_URL` | Repository migration URL precedence | Optional migration credentials. |
 
-> [!NOTE]
-> Supporting the full 500 MB / 1-hour ceiling in production requires a publicly reachable object-store `FileStorage` (`s3` / `gcs` / `azure` / BOS) so audio streams straight to storage and Qianfan fetches via `speech_url`. When running with default `native` PostgreSQL `FileStorage`, Base64 expansion in Worker memory is bounded by `EXT_VOICE_MEMORY_BASE64_MAX_BYTES`.
+## 4. Audio validation (inside `QianfanASRParser`)
 
-## 4. Audio validation and temporary staging
-
-- **Supported audio formats (`wav`, `mp3`, `m4a`)**: Accept pure audio uploads in **WAV** (PCM), **MP3**, and **M4A** (AAC), auto-sniffed from file headers without exposing `format`, `rate`, or `channel` form parameters to callers. Reject video containers (`mp4`, `mov`), headerless `pcm`, and legacy `amr` with `415 unsupported_media_type`.
-- **Zero-FFmpeg validation & duration checks**: Stream the upload to a request-scoped temporary file (or `SpooledTemporaryFile`), counting bytes on arrival (including requests without `Content-Length`) against `EXT_VOICE_MEMORY_MAX_AUDIO_BYTES` (and `EXT_VOICE_MEMORY_BASE64_MAX_BYTES` when `USE_PRESIGNED_URL` resolves to `false`), before calling `FileStorage.store_stream(...)`. Validate PCM WAV (`16 kHz`, mono, `16-bit`, frame integrity) via Python's standard library `wave` module, and inspect `mp3` / `m4a` headers, duration (`<= EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS`), sample rate, and channel count via a pure-Python MIT-licensed metadata reader (`tinytag`) without bundling `ffmpeg`. [Python `wave`](https://docs.python.org/3.11/library/wave.html)
-- **Sample rate / channel policy (PoC-gated)**: Qianfan `topspeed` takes `rate=16000`. Verify during the pre-implementation PoC whether Qianfan accepts and resamples 44.1/48 kHz or stereo `mp3`/`m4a` uploads under `rate=16000`. If Qianfan rejects them, reject non-16 kHz / multi-channel uploads at ingress (`422`) rather than adding server-side `ffmpeg` transcoding in Phase 1.
-- **Local upload files**: Keep temporary upload files strictly request-scoped (`tempfile` in `TMPDIR`), never derived from client filenames, and always close/delete them before returning `202` or error responses. [Python `tempfile`](https://docs.python.org/3.11/library/tempfile.html#tempfile.mkstemp)
+- **Accepted formats**: Pure audio **`wav`** (standard PCM `wav` validated via Python stdlib `wave`, including sample width, non-zero frames, and frame integrity), **`mp3`**, and **`m4a`** (header, non-zero duration, sample rate, and channel count inspected via pure-Python MIT-licensed `tinytag`—zero `ffmpeg` binaries).
+- **Rejected formats**: Video containers (`mp4`, `mov`), headerless `pcm`, legacy `amr`, 0-byte/truncated files, and spoofed extensions.
+- **Parser vs fallback routing**: `QianfanASRParser.convert()` runs these checks in the worker **before** calling Qianfan (`<= 3600s` and `<= 500 MB`), following standard `FileParser` semantics: non-audio extensions/content (`.pdf`, `.docx`, `.txt`, etc.) raise `UnsupportedFileTypeError`; invalid/oversized/corrupt audio or video containers raise `RuntimeError` (`0` retries, `0` Qianfan quota spent, no `asr_usage` row). Pass `parser="qianfan_asr"` for audio uploads so `convert_with_fallback()` never invokes `markitdown` on failed media.
+- **Sample rate / channel policy (PoC-verified)**: Live PoC verified that Qianfan `topspeed` (`rate=16000`) automatically resamples 48 kHz stereo `wav` and `m4a` with full transcript fidelity, so validation accepts non-16 kHz and stereo pure-audio files rather than rejecting them.
 
 ## 5. Evolution
 
 | Trigger | Follow-up change |
 | --- | --- |
-| Long recordings hit Qianfan `topspeed` server-side HTTP timeout, or customers want crash-resumable ASR polling | Add `qianfan:file_task` inside `ASRProvider` (`llm/voice/create` + `llm/voice/query`), persisting `provider_task_id` on `voice_jobs` so a restarting worker resumes polling without re-billing. HTTP contract, `FileStorage`, and `voice_jobs` stay unchanged. [Qianfan task submission](https://cloud.baidu.com/doc/qianfan-api/s/Bmwkckst9) · [Qianfan task results](https://cloud.baidu.com/doc/qianfan-api/s/cmwkdlwl4) |
-| Customers use Baidu BOS and `obstore` S3 presigned URLs show signature compatibility issues | Register a BOS `FileStorage` backend via upstream `HINDSIGHT_API_FILE_STORAGE_EXTENSION` or an extension-scoped storage adapter; no upstream core edits required. |
-| Customers need transcoding for non-16 kHz/stereo audio or additional containers (OGG / extracting audio from MP4/MOV) | Add an explicit worker-side transcoding/extraction step (e.g., `ffmpeg`) or expand header parsers while preserving the async job contract. |
-| Add another cloud service or self-hosted ASR | Implement `ASRProvider` (accepting `FileStorage` + `storage_key` + timeout budget) and add a provider selector. |
-| A client has only audio and needs to query Memory Bank directly | Evaluate a separate short-audio recall/reflect endpoint that returns the recognized transcript alongside results and exposes native filters. |
-| Customers need playback or reprocessing | Disable immediate `storage_key` deletion after retain handoff, link retained objects to `document_id`, enforce retention/access rules, and add an authorized playback route. |
-| Customers need a combined model usage report | Combine `asr-usage` and native `llm-requests` / `ModelCallExtension` telemetry by tenant, Bank, and time window in their respective units. |
+| Upstream merges [`#7197`](https://github.com/hindsightai/hindsight/issues/7197), or recordings exceed Base64 RAM limits | Drop the temporary `hindsight-ext-composite` `MemoryEngine.initialize` shim and switch to the official upstream `FileParser` SPI; adopt storage-backed `speech_url` to unlock 500 MB / 1h uploads (or move to a standalone extension-managed queue architecture with `speech_url` if upstream remains `bytes`-only and >100 MB is required immediately). |
+| Long recordings hit Qianfan `topspeed` HTTP timeout | Add `qianfan:file_task` inside `QianfanASRParser` (`llm/voice/create` + `llm/voice/query`) or migrate to durable job polling. |
+| Customers need transcoding for non-16 kHz audio or MP4/MOV audio extraction | Add optional worker-side `ffmpeg` preprocessing before calling Qianfan. |
+| Add another ASR provider (Whisper, etc.) | Register a second `FileParser` or wrap providers behind an internal `ASRProvider` interface inside the parser. |
 
 ## 6. Design review and acceptance
 
 | Principle | Finding |
 | --- | --- |
-| First principles | Audio ingestion is an async ETL pipeline like `/files/retain`: durable staging on upload, immediate `202`, background ASR + native enqueue, and cleanup on completion. Agents issue contextual text queries via native `recall`. |
-| Occam's razor | Reuse Hindsight's `FileStorage`, native `MemoryEngine.submit_async_retain`, and `hindsight-worker` via `hindsight-ext-composite`; one Qianfan `topspeed` adapter in Phase 1; accept mainstream pure audio (`wav`/`mp3`/`m4a`) with pure-Python header checks (`wave` + `tinytag`), no `ffmpeg`, no voice `recall`, no duplicate `voice-memory-worker` service. |
-| Extensibility | `ASRProvider`, `FileStorage`, and `worker_runner` isolate provider wire formats (`file_task`, Whisper), storage backends, and topologies behind stable contracts. |
+| First principles | Audio-to-text-to-memory is literally Hindsight's native `file_convert_retain` pattern. Implementing Qianfan as a `FileParser` eliminates duplicate queues, job tables, and operation APIs. |
+| Occam's razor | Zero custom upload endpoints, zero admin HTTP endpoints/keys, zero new job tables, zero custom `SKIP LOCKED` pollers, zero custom job status APIs; one `QianfanASRParser`, one centralized `_omh_voice_memory.asr_usage` billing table (single-SQL multi-tenant aggregation) with two native-style per-bank query routes, and native `/files/retain` + `/operations` + `retain.completed` webhooks. |
+| Extensibility | Upstream `FileParserRegistry` fallback chains let `qianfan_asr` coexist with `markitdown`/`iris` while isolating ASR metering in `asr_usage`. |
 
-Before implementation, run a small proof of concept with a real Qianfan key and representative customer recordings (`wav`, `mp3`, and `m4a`, including 15–60 minute recordings via `speech_url` against target object storage and 44.1/48 kHz stereo `mp3`/`m4a` samples under `rate=16000`) to confirm `topspeed` HTTP stability, P95/P99 latency, resampling behavior, and presigned URL fetching.
+Pre-implementation PoC against live Qianfan `topspeed` verified: `Bearer bce-v3/...` + `model="qianfan-asr-v1"`, `smooth_text=0` preserving self-corrections, auto-resampling of 48 kHz stereo `wav`/`m4a`, silent HTTP-200 responses (`result: [""]` without `detailed_result`; `-5000` on empty input), multi-chunk `corpus_no` suffixes (`-0`/`-1`) on long audio, `9.89s` latency on a 54-min M4A (`3,266,550 ms`), and `12.57s` latency on an `88.3 MB` WAV (`117.8 MB` Base64). (`mp3` remains supported via `tinytag` + Qianfan contract; not locally live-tested here due to no local MP3 encoder.)
 
 Acceptance after implementation covers:
-
-- Upload historical calls (`wav`, `mp3`, and `m4a`, including corrections and relative dates) with `context`, `timestamp`, `document_id`, and `tags`; receive `202` + `job_id`, disconnect immediately, track `GET /jobs/{job_id}` through `queued -> transcribing -> retaining -> completed`, and verify memories via native text `recall`.
-- Verify server-side format sniffing and validation before staging: reject video containers (`mp4`, `mov`), headerless `pcm`, `amr`, truncated WAV/MP3/M4A files, >500 MB uploads without `Content-Length`, and >3600s recordings.
-- Verify upload-time auth, `precheck`, Bank alias resolution, write/tag-scope enforcement (blocking unauthorized writes before `FileStorage` upload or job creation), and background `submit_async_retain` execution without persisting caller Bearer tokens.
-- Verify both deployment topologies (`HINDSIGHT_API_WORKER_ENABLED=true` all-in-one API, and `HINDSIGHT_API_WORKER_ENABLED=false` API replicas without Qianfan credentials + dedicated `hindsight-worker` pods running `worker_runner` via `omh-bootstrap`).
-- Verify `FileStorage` reuse under both `s3` (streaming `store_stream` + `speech_url` up to 500 MB / 1h) and `native` PG (4 MiB chunked stream + Base64 fallback + `BASE64_MAX_BYTES` cap), automatic `storage_key` deletion after handoff/failure, and native `delete_bank` prefix cleanup.
-- Verify worker lease expiry / crash recovery marks in-flight ASR attempts as `unknown` and fails the job (`transcription_outcome_unknown`) without silent ASR re-billing.
-- Verify `asr-usage` and `/stats` filtering, retention, `bank_internal_id` isolation across same-name Bank recreation, OpenTelemetry `/metrics` on both API and worker processes, and the Grafana dashboard.
-
-## 7. Core references
-
-### Baidu AI Cloud Qianfan
-
-- [High-speed audio file transcription model](https://cloud.baidu.com/doc/qianfan-api/s/Tmwkh4e2e)
-- [Baidu AI Cloud API key authentication](https://cloud.baidu.com/doc/AI_REFERENCE/s/Hm5us339w)
-
-### Hindsight v1.3.0 & oh-my-hindsight
-
-- [Native `FileStorage` backends (`storage/`)](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/storage/__init__.py)
-- [Native `/files/retain` pre-checks & async handoff](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L24463)
-- [Native `submit_async_retain` & `internal` context](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L24169)
-- [Native `hindsight-worker` entrypoint](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/worker/main.py#L342)
-- [Native retain](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/retain.mdx) · [Native recall](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/recall.mdx) · [Operations API](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-docs/versioned_docs/version-1.3/developer/api/operations.mdx)
-- [oh-my-hindsight extension package registration](../../docs/extension-composition.md)
+- Validation inside `QianfanASRParser.convert()` before calling Qianfan: synchronous `400` on native `/files/retain` when exceeding `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`; immediate worker `failed` (`0` retries, `0` Qianfan calls, no `asr_usage` row) with `parser="qianfan_asr"` on `mp4`/`mov`/`pcm`/`amr`, truncated WAV, spoofed file, `>3600s`, or `>500 MB`.
+- Coexistence in `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown`: valid audio converts via Qianfan while `.pdf`/`.txt` fall through cleanly to `markitdown`.
+- Distributed topology verification (`hindsight-api` + dedicated `hindsight-worker` via `omh-bootstrap`): `QianfanASRParser` registered in both processes, API without Qianfan key can still enqueue via `/files/retain`, worker runs ASR, records `asr_usage` with `bank_internal_id` isolation, enqueues `retain`, and triggers `retain.completed` webhook + deletes temporary audio.
+- `asr_usage` / `stats` queries (per-bank `/banks/{bank_id}/asr-usage*` with single-tenant `'public'` + multi-tenant `tenant_schema` isolation, `validate_bank_read` / `_refuse_bank_wide_if_scoped` authorization, single-SQL cross-tenant aggregation including deleted banks, 90-day retention, `unknown` on stale `in_progress`), OTel `/metrics` on both API and worker, and Grafana import alongside `hindsight-operations.json`.

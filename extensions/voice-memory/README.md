@@ -2,13 +2,11 @@
 
 [简体中文](README.zh-CN.md)
 
-Fully asynchronous voice ingestion for Hindsight Memory Banks. Clients upload a recording to `POST /ext/voice/v1/banks/{bank_id}/retain`, receive `202 Accepted` with a `job_id` immediately, and track progress through `GET /ext/voice/v1/banks/{bank_id}/jobs/{job_id}`. Background workers transcribe the audio, hand the transcript to native asynchronous `retain`, and delete the temporary audio object. Agents search the resulting memories through native text `recall`.
+Native `FileParser`-based voice ingestion for Hindsight Memory Banks. Clients upload recordings (`wav`, `mp3`, `m4a`) directly through Hindsight's native `POST /v1/default/banks/{bank_id}/files/retain` endpoint (with `parser="qianfan_asr"` or server default `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown`), track execution via native `/operations` and success-only `retain.completed` webhooks, and search extracted memories through native text `recall`. [Ingestion route](DESIGN.md#ingestion-route)
 
-When importing historical recordings, pass the actual recording time as `timestamp`. Supply `document_id` to identify the recording when replacing its memories, and `tags` for native visibility scoping. [Retain form fields](DESIGN.md#voice-retain-post)
+Phase 1 implements Baidu AI Cloud Qianfan's high-speed ASR (`topspeed`) as `QianfanASRParser`, adds pure-Python audio validation (`wave` + `tinytag`), records an authoritative centralized billing/reconciliation ledger in PostgreSQL (`_omh_voice_memory.asr_usage` with 90-day retention and `tenant_schema` / `bank_internal_id` isolation), exposes native-style per-bank query endpoints (`GET /ext/voice/v1/banks/{bank_id}/asr-usage` and `/stats`), and ships OTel metrics + a standalone Grafana dashboard. [ASR usage ledger](DESIGN.md#asr-usage-ledger--billing-query-apis)
 
-Phase 1 uses Baidu AI Cloud Qianfan's high-speed audio file transcription model (`topspeed`) inside the worker, reuses Hindsight's `FileStorage` (`s3` / `gcs` / `azure` via presigned `speech_url`, or `native` PostgreSQL fallback via Base64), and includes per-Bank ASR usage history, operational metrics, and a Grafana dashboard. [ASR usage APIs](DESIGN.md#asr-usage-apis)
-
-The extension is in the design phase. The Python package namespace is in place for implementation. The planned integration registers an `HttpExtension` (`id="voice_memory"`) for ingress/status APIs and a `worker_runner` via `hindsight-ext-composite` so ASR execution follows the worker role in both single-node and distributed topologies.
+The extension is in the pre-implementation design phase, with the Python package namespace in place. Integration extends `hindsight-ext-composite` (`ExtensionPackageManifest.file_parsers` + `omh-worker`) alongside `HttpExtension` (`id="voice_memory"`), registering `qianfan_asr` and running migrations safely in both `hindsight-api` and standalone `hindsight-worker` without modifying `upstream/hindsight/`. [Extension integration](DESIGN.md#3-extension-integration--zero-upstream-edits-wiring)
 
 ```text
 voice-memory/
@@ -19,13 +17,13 @@ voice-memory/
   src/voice_memory/__init__.py
 ```
 
-Add `pyproject.toml` and the manifest once the first working routes and behavior tests are ready. The repository's build and CI automatically discover extension directories that contain `pyproject.toml`.
+Add `pyproject.toml` (`httpx`, `tinytag`), Alembic migrations, and the manifest once implementation starts. The repository's build and CI automatically discover extension directories that contain `pyproject.toml`.
 
 ## Deployment configuration
 
-Enable `voice_memory` in `OMH_ENABLED_EXTENSIONS` on both API and worker workloads, and supply `EXT_VOICE_MEMORY_QIANFAN_API_KEY` on the worker runtime (the same API process when `HINDSIGHT_API_WORKER_ENABLED=true`, or dedicated `hindsight-worker` pods when separated). Use an object-store `FileStorage` (`s3` / `gcs` / `azure`) for production recordings up to Qianfan's 500 MB / 1-hour limit. [Environment variables](DESIGN.md#environment-variables)
+Enable `voice_memory` in `OMH_ENABLED_EXTENSIONS` on both API and worker workloads, supply `EXT_VOICE_MEMORY_QIANFAN_API_KEY` wherever ASR runs (`hindsight-api` with `HINDSIGHT_API_WORKER_ENABLED=true`, or dedicated `hindsight-worker` via `omh-worker`), and set `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true` if scraping `hindsight_async_operations` queue panels. Audio size limits reuse native `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` (default `100` MB), capped in code at Qianfan's 500 MB ceiling. [Environment variables](DESIGN.md#environment-variables)
 
-Phase 1 includes an importable Grafana dashboard for ASR operations, scraping metrics from both API and worker `/metrics` endpoints.
+Phase 1 includes a standalone Grafana dashboard (`monitoring/grafana/dashboards/voice-memory.json`) covering `file_convert_retain` backlog metrics and ASR latency/outcome/duration panels scraped from both API and worker `/metrics` endpoints.
 
 ## Documentation
 
