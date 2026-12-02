@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voice-memory"
+version = "0.1.0"
+description = "Voice recording ingestion extension for Hindsight using Qianfan high-speed ASR"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.17.1",
+    "asyncpg>=0.32.0",
+    "hindsight-api-slim",
+    "hindsight-ext-composite",
+    "httpx>=0.27.0",
+    "tinytag>=2.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pg0-embedded>=0.17.0",
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_memory"]
+
+[tool.uv.sources]
+hindsight-api-slim = { path = "../../upstream/hindsight/hindsight-api-slim", editable = true }
+hindsight-ext-composite = { path = "../hindsight-ext-composite", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
