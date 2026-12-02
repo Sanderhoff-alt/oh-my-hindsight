@@ -2,13 +2,11 @@
 
 [English](README.md)
 
-为 Hindsight Memory Bank 提供彻底全异步的录音写入能力。客户端向 `POST /ext/voice/v1/banks/{bank_id}/retain` 上传录音后立即拿到 `202 Accepted` 和 `job_id`，通过 `GET /ext/voice/v1/banks/{bank_id}/jobs/{job_id}` 追踪全链路进度。后台 Worker 完成转写后将文本交接给原生异步 `retain`，随后清理临时录音对象；Agent 使用原生文本 `recall` 查询写入后的记忆。
+基于 Hindsight 原生 `FileParser` 管道构建的语音记忆扩展。客户端直接通过原生 `POST /v1/default/banks/{bank_id}/files/retain` 上传音频（`wav`、`mp3`、`m4a`，指定 `parser="qianfan_asr"` 或配置默认解析链 `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown`），通过原生 `/operations` 轮询或成功回调 `retain.completed` Webhook 追踪进展，最终由 Agent 使用原生文本 `recall` 检索提取出的记忆。 [写入入口](DESIGN.zh-CN.md#写入入口)
 
-导入历史录音时可用 `timestamp` 指定实际录音时间，用 `document_id` 标识要替换记忆的录音，用 `tags` 指定原生召回可见范围。 [写入表单字段](DESIGN.zh-CN.md#语音写入post)
+一期将百度智能云千帆极速版（`topspeed`）实现为 `QianfanASRParser`，内置纯 Python 音频校验（`wave` + `tinytag`），在独立中心化扩展 schema 落库权威计费与对账账本（`_omh_voice_memory.asr_usage`，默认保留 90 天，按 `tenant_schema` + `bank_internal_id` 隔离，支持单租户与多租户统一对账），提供与原生 `llm-requests` 对齐的 Bank 级查询接口（`GET /ext/voice/v1/banks/{bank_id}/asr-usage` 与 `/stats`），并交付 OTel 指标与独立 Grafana 看板。 [ASR 计费账本](DESIGN.zh-CN.md#asr-计费账本与查询接口)
 
-一期在 Worker 内接入百度智能云千帆音频文件转写极速版大模型（`topspeed`），直接复用 Hindsight 的 `FileStorage`（`s3` / `gcs` / `azure` 走预签名 `speech_url`，或 `native` PostgreSQL 回退走 Base64），并提供按 Bank 查询的 ASR 用量明细与汇总、运维指标及 Grafana 看板。 [ASR 用量接口](DESIGN.zh-CN.md#asr-用量接口)
-
-目前处于设计阶段，目录中的 Python 命名空间用于后续实现。计划通过 `HttpExtension`（`id="voice_memory"`）挂载接入与查询接口，并通过 `hindsight-ext-composite` 挂载 `worker_runner`，使后台 ASR 执行在单机一体和分布式部署下均自然跟随 Worker 角色运行。
+当前已完成定稿并保留 Python 包命名空间待实现。计划通过扩展 `hindsight-ext-composite`（`ExtensionPackageManifest.file_parsers` + `omh-worker`）配合 `HttpExtension`（`id="voice_memory"`），在不修改 `upstream/hindsight/` 的前提下同时向 `hindsight-api` 与独立 `hindsight-worker` 安全注册 `qianfan_asr` 并运行迁移。 [扩展集成与零上游修改接线](DESIGN.zh-CN.md#3-扩展集成与零上游修改接线)
 
 ```text
 voice-memory/
@@ -19,13 +17,13 @@ voice-memory/
   src/voice_memory/__init__.py
 ```
 
-首批可运行路由和行为测试完成后再加入 `pyproject.toml` 和 Manifest。现有构建与 CI 会自动发现含 `pyproject.toml` 的扩展目录。
+进入编码实现时再添加 `pyproject.toml`（声明 `httpx`、`tinytag`）、Alembic 迁移与 Manifest；仓库构建和 CI 会自动识别含 `pyproject.toml` 的扩展目录。
 
 ## 部署配置
 
-在 API 与 Worker 工作负载的 `OMH_ENABLED_EXTENSIONS` 中启用 `voice_memory`，并在 Worker 运行时注入 `EXT_VOICE_MEMORY_QIANFAN_API_KEY`（单机 `HINDSIGHT_API_WORKER_ENABLED=true` 时即 API 自身；分布式分离时为独立 `hindsight-worker`）。生产跑满千帆 500 MB / 1 小时上限需配置对象存储 `FileStorage`（`s3` / `gcs` / `azure`）。 [环境变量](DESIGN.zh-CN.md#环境变量)
+在 API 与 Worker 工作负载的 `OMH_ENABLED_EXTENSIONS` 中启用 `voice_memory`，在执行 ASR 的运行时提供 `EXT_VOICE_MEMORY_QIANFAN_API_KEY`（单机一体 `HINDSIGHT_API_WORKER_ENABLED=true` 为 API 进程，分布式分离时为接入 `omh-worker` 的独立 `hindsight-worker`）；如需展示队列深度指标请开启 `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true`。音频体积门禁直接复用原生 `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`（默认 `100` MB），并在代码内强制不超过千帆 500 MB 硬上限。 [环境变量](DESIGN.zh-CN.md#环境变量)
 
-一期交付可导入的 Grafana ASR 运维看板，采集 API 与 Worker 两侧 `/metrics` 端点的指标。
+一期交付独立的 Grafana 运维看板（`monitoring/grafana/dashboards/voice-memory.json`），采集 API 与 Worker 两侧 `/metrics` 的 `file_convert_retain` 队列面板与 ASR 成功率/时长/延迟面板。
 
 ## 文档
 
