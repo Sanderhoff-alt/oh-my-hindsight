@@ -59,7 +59,7 @@ from hindsight_ext_composite.migrations import run_extension_migrations
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.memories import ShardedPostgresMemories
 from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, RouteStore, ShardingConfig
-from pg_bank_sharding.upgrade import reconcile_schema_templates_and_shards
+from pg_bank_sharding.upgrade import reconcile_schema_templates_and_shards, reconcile_shard_vector_indexes
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +231,56 @@ def migrate(
         )
     )
     typer.echo(f"Migrated and synced pg_bank_sharding across {len(schemas)} schema(s).")
+
+
+async def _run_cli_repair_vector_indexes(
+    config: HindsightConfig,
+    *,
+    schema: str | None,
+) -> int:
+    core_raw = config.migration_database_url or config.database_url
+    resolved_core = to_libpq_url(await resolve_database_url(core_raw))
+    ctx = DefaultExtensionContext(database_url=resolved_core)
+    data_conn = await asyncpg.connect(resolved_core)
+    try:
+        async with _open_route_conn(data_conn, resolved_core) as (route_conn, _):
+            tenant_ext: TenantExtension | None = None
+            try:
+                tenant_ext = load_extension("TENANT", TenantExtension, context=ctx)
+            except Exception:
+                tenant_ext = None
+            return await reconcile_shard_vector_indexes(
+                data_conn,
+                route_conn=route_conn,
+                schemas=[schema] if schema else None,
+                vector_extension=config.vector_extension,
+                tenant_extension=tenant_ext,
+                context=ctx,
+            )
+    finally:
+        await data_conn.close()
+
+
+@app.command(name="repair-vector-indexes")
+def repair_vector_indexes(
+    schema: str | None = typer.Option(
+        None,
+        "--schema",
+        "-s",
+        help="Database schema to inspect. If omitted, reconciles the base schema and all discovered tenant schemas.",
+    ),
+) -> None:
+    """Build missing or newly eligible shard vector indexes (e.g. AlloyDB ScaNN >= 10k rows) CONCURRENTLY."""
+    config = HindsightConfig.from_env()
+    if not config.database_url:
+        typer.echo("Error: Database URL not configured.", err=True)
+        raise typer.Exit(1)
+    if is_oracle_url(config.database_url):
+        typer.echo("Error: repair-vector-indexes is PostgreSQL-only.", err=True)
+        raise typer.Exit(1)
+
+    built = asyncio.run(_run_cli_repair_vector_indexes(config, schema=schema))
+    typer.echo(f"Built {built} missing/deferred shard vector index(es).")
 
 
 # ---------------------------------------------------------------------- rename-bank

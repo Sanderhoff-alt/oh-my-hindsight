@@ -456,6 +456,28 @@ async def sync_table_constraints_and_indexes(
         await conn.execute(ddl_sql)
 
 
+async def is_shard_reembed_active(conn: asyncpg.Connection, schema: str, table_name: str) -> bool:
+    """Return True when ``hindsight_reembed`` trigger is active on ``schema.table_name``."""
+    return bool(
+        await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_trigger tg
+                JOIN pg_class t ON t.oid = tg.tgrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                WHERE n.nspname = $1
+                  AND t.relname = $2
+                  AND tg.tgname = 'hindsight_reembed'
+                  AND NOT tg.tgisinternal
+            )
+            """,
+            schema,
+            table_name,
+        )
+    )
+
+
 async def ensure_shard_vector_index(
     conn: asyncpg.Connection,
     schema: str,
@@ -463,8 +485,11 @@ async def ensure_shard_vector_index(
     *,
     vector_extension: str | None = None,
     concurrently: bool = False,
-) -> None:
-    """Ensure the single full-table vector index exists on ``<prefix>_memory_units``."""
+) -> bool:
+    """Ensure the single full-table vector index exists on ``<prefix>_memory_units``.
+
+    Returns True when a new vector index was created, or False when already present or deferred.
+    """
     shard_mu = f"{prefix}_memory_units"
     configured = vector_extension or configured_vector_extension()
     resolved_ext = await detect_vector_extension_async(conn, configured)
@@ -475,14 +500,16 @@ async def ensure_shard_vector_index(
         )
 
     if await _has_valid_vector_index(conn, schema, shard_mu):
-        return
+        return False
 
-    if resolved_ext == "scann":
+    min_rows = minimum_rows_for_index(resolved_ext)
+    if min_rows > 0:
         row_count = await conn.fetchval(
-            f"SELECT COUNT(*) FROM {fq_ident(schema, shard_mu)} WHERE embedding IS NOT NULL"
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {fq_ident(schema, shard_mu)} WHERE embedding IS NOT NULL LIMIT $1) sub",
+            min_rows,
         )
         if should_defer_index_creation(resolved_ext, int(row_count or 0)):
-            return
+            return False
 
     await _drop_invalid_indexes(
         conn,
@@ -498,6 +525,7 @@ async def ensure_shard_vector_index(
         f"CREATE INDEX {conc_kw}IF NOT EXISTS {quote_ident(idx_name)} "
         f"ON {fq_ident(schema, shard_mu)} {index_using_clause(resolved_ext)}"
     )
+    return True
 
 
 def _infer_text_search_extension(
@@ -793,14 +821,9 @@ async def shard_tables_and_vector_index_ready(
         return False
     if not bool(row["has_vector_idx"]) and not bool(row["is_reembedding"]):
         resolved_ext = await detect_vector_extension_async(conn, configured_vector_extension())
-        min_rows = minimum_rows_for_index(resolved_ext)
-        if min_rows <= 0:
-            return False
-        bounded_count = await conn.fetchval(
-            f"SELECT COUNT(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE embedding IS NOT NULL LIMIT $1) sub",
-            min_rows,
-        )
-        if not should_defer_index_creation(resolved_ext, int(bounded_count or 0)):
+        # Backends with a minimum row floor (AlloyDB ScaNN) defer empty-shard index builds and are
+        # reconciled out-of-band (CONCURRENTLY) rather than blocking the synchronous write hot path.
+        if minimum_rows_for_index(resolved_ext) <= 0:
             return False
     if expected_dimension is not None and row["embedding_dim"] != int(expected_dimension):
         return False
@@ -869,25 +892,7 @@ async def provision_bank_tables(
                 concurrently=False,
             )
 
-        reembed_active = bool(
-            await conn.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_trigger tg
-                    JOIN pg_class t ON t.oid = tg.tgrelid
-                    JOIN pg_namespace n ON n.oid = t.relnamespace
-                    WHERE n.nspname = $1
-                      AND t.relname = $2
-                      AND tg.tgname = 'hindsight_reembed'
-                      AND NOT tg.tgisinternal
-                )
-                """,
-                schema,
-                f"{prefix}_memory_units",
-            )
-        )
-        if not reembed_active:
+        if not await is_shard_reembed_active(conn, schema, f"{prefix}_memory_units"):
             await ensure_shard_vector_index(
                 conn,
                 schema,

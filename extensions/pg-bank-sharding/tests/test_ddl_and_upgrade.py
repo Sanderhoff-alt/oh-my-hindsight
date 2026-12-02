@@ -830,3 +830,129 @@ def test_shard_text_search_extension_reconcile_parity(
             await conn.close()
 
     asyncio.run(_run())
+
+
+def test_scann_deferred_index_stays_off_write_path_and_reconciles_concurrently(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred scann builds never block write-path readiness and run CONCURRENTLY out-of-band."""
+    from hindsight_api.config import clear_config_cache
+    from hindsight_api.engine.retain.types import embedding_to_pgvector
+    from pg_bank_sharding.cli import _run_cli_repair_vector_indexes
+    from pg_bank_sharding.ddl import ensure_shard_vector_index, shard_tables_and_vector_index_ready
+    from pg_bank_sharding.upgrade import reconcile_shard_vector_indexes
+
+    async def _run() -> None:
+        await asyncio.to_thread(run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384)
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=pg_db_url,
+        )
+
+        store = RouteStore(ShardingConfig(mode="all_new"))
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            route = await store.ensure_route(conn, "public", "scann-bank-1")
+            route2 = await store.ensure_route(conn, "public", "scann-bank-2")
+            assert route.table_prefix and route2.table_prefix
+
+            # Simulate AlloyDB ScaNN (floor = 2 rows for test speed, backed by valid hnsw DDL on pg0).
+            async def _fake_detect(*_args, **_kwargs) -> str:
+                return "scann"
+
+            monkeypatch.setattr("pg_bank_sharding.ddl.detect_vector_extension_async", _fake_detect)
+            monkeypatch.setattr("pg_bank_sharding.upgrade.detect_vector_extension_async", _fake_detect)
+            monkeypatch.setattr("pg_bank_sharding.ddl.minimum_rows_for_index", lambda _ext: 2)
+            monkeypatch.setattr("pg_bank_sharding.upgrade.minimum_rows_for_index", lambda _ext: 2)
+            monkeypatch.setattr("pg_bank_sharding.ddl.should_defer_index_creation", lambda _ext, n: n < 2)
+            monkeypatch.setattr("pg_bank_sharding.upgrade.should_defer_index_creation", lambda _ext, n: n < 2)
+            monkeypatch.setattr(
+                "pg_bank_sharding.ddl.index_using_clause",
+                lambda _ext: "USING hnsw (embedding vector_cosine_ops)",
+            )
+            monkeypatch.setattr(
+                "pg_bank_sharding.ddl.index_type_keyword",
+                lambda _ext: "scann",
+            )
+
+            # Initial provisioning (< 2 rows) skips creating vector index cleanly.
+            await provision_bank_tables(conn, route, embedding_dimension=384, vector_extension="scann")
+            await provision_bank_tables(conn, route2, embedding_dimension=384, vector_extension="scann")
+            assert await ensure_shard_vector_index(conn, "public", route.table_prefix, vector_extension="scann") is False
+
+            # Stamp synced_core_revision to match core (simulating unchanged revision on restart).
+            assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], vector_extension="scann") == 2
+            # Below threshold -> subsequent reconcile still returns 0 without creating indexes.
+            assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], vector_extension="scann") == 0
+
+            # Populate route1 >= 2 rows (route2 stays at 0 rows).
+            for i in range(2):
+                await conn.execute(
+                    f'INSERT INTO "public"."{route.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) '
+                    "VALUES ($1, 'scann-bank-1', $2, 'world', $3)",
+                    uuid.uuid4(),
+                    f"row {i}",
+                    embedding_to_pgvector([0.05] * 384),
+                )
+
+            # Write-path readiness STILL returns True so ensure_bank_storage never blocks writes!
+            assert (
+                await shard_tables_and_vector_index_ready(
+                    conn,
+                    "public",
+                    route.table_prefix,
+                    expected_dimension=384,
+                )
+                is True
+            )
+
+            # Out-of-band reconcile MUST detect route1 even though synced_core_revision == core_revision,
+            # and build the index CONCURRENTLY (autocommit).
+            executed_sql: list[str] = []
+
+            class _SpyConn:
+                def __init__(self, inner: asyncpg.Connection) -> None:
+                    self._inner = inner
+
+                async def execute(self, query: str, *args, **kwargs):
+                    executed_sql.append(query)
+                    return await self._inner.execute(query, *args, **kwargs)
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+            spy_conn = _SpyConn(conn)
+            reconciled = await reconcile_schema_templates_and_shards(
+                spy_conn,  # type: ignore[arg-type]
+                route_conn=conn,
+                schemas=["public"],
+                vector_extension="scann",
+            )
+
+            assert reconciled == 1
+            assert any("CREATE INDEX CONCURRENTLY" in q for q in executed_sql)
+
+            # Populate route2 >= 2 rows and verify CLI repair-vector-indexes builds it concurrently too.
+            for i in range(2):
+                await conn.execute(
+                    f'INSERT INTO "public"."{route2.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) '
+                    "VALUES ($1, 'scann-bank-2', $2, 'world', $3)",
+                    uuid.uuid4(),
+                    f"row2 {i}",
+                    embedding_to_pgvector([0.07] * 384),
+                )
+            monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+            clear_config_cache()
+            from hindsight_api.config import HindsightConfig
+
+            built_cli = await _run_cli_repair_vector_indexes(HindsightConfig.from_env(), schema="public")
+            assert built_cli == 1
+            assert await reconcile_shard_vector_indexes(conn, schemas=["public"], vector_extension="scann") == 0
+        finally:
+            clear_config_cache()
+            store.close()
+            await conn.close()
+
+    asyncio.run(_run())
