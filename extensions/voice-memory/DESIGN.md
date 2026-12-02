@@ -130,7 +130,7 @@ flowchart LR
 
 ### Registering `QianfanASRParser` in both API and Worker (3-phase `#7197` / `#7207` roadmap)
 
-Upstream `v1.3.0` currently lacks both (a) a pluggable out-of-band `FileParser` SPI (tracked in [`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197)) and (b) storage reference/stream/presigned-URL input on `FileParser` (`convert` receives only `bytes`, tracked in [`vectorize-io/hindsight#7207`](https://github.com/hindsightai/hindsight/issues/7207)).
+Upstream `v1.3.0` currently lacks a pluggable out-of-band `FileParser` SPI (tracked in [`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197)), storage reference/stream/presigned-URL input on `FileParser` (`convert` receives only `bytes`, tracked in [`vectorize-io/hindsight#7207`](https://github.com/hindsightai/hindsight/issues/7207)), and streaming `/files/retain` upload ingress (`store_stream()`, tracked separately in [`vectorize-io/hindsight#7208`](https://github.com/hindsightai/hindsight/issues/7208)).
 
 **Phase 1 (before `#7197` merges — zero `upstream/hindsight/` edits):**
 Upstream `hindsight-api` loads `HttpExtension`, whereas dedicated `hindsight-worker` (`hindsight_api/worker/main.py`) loads `TenantExtension`, `OperationValidatorExtension`, and `MemoryEngine`—not `HttpExtension`. To let `qianfan_asr` coexist cleanly across both processes:
@@ -144,8 +144,8 @@ Upstream `hindsight-api` loads `HttpExtension`, whereas dedicated `hindsight-wor
 **Phase 2 (after [`#7197`](https://github.com/hindsightai/hindsight/issues/7197) merges — Pluggable `FileParser` SPI):**
 - Delete the temporary `MemoryEngine.initialize` / `close` wrappers, `ExtensionPackageManifest.file_parsers` registry injection, and `omh-worker` parser wiring from `hindsight-ext-composite`; wire `QianfanASRParser` through the official upstream `FileParser` configuration SPI while keeping Base64 `speech` transport (`bytes`) until `#7207` lands.
 
-**Phase 3 (after [`#7207`](https://github.com/hindsightai/hindsight/issues/7207) merges — Storage reference/stream `FileSource` input):**
-- Implement the storage-backed `FileSource` / stream hook in `QianfanASRParser` to pass `FileStorage.get_download_url()` as `speech_url` when object storage is configured, removing the Base64 memory ceiling (allowing `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` up to Qianfan's 500 MB limit with negligible worker RAM) without changing the HTTP upload contract.
+**Phase 3 (after [`#7207`](https://github.com/hindsightai/hindsight/issues/7207) merges, paired with [`#7208`](https://github.com/hindsightai/hindsight/issues/7208) for end-to-end streaming):**
+- Implement the storage-backed `FileSource` / stream hook in `QianfanASRParser` (`#7207`) to pass `FileStorage.get_download_url()` as `speech_url` when object storage is configured, removing worker Base64 RAM; pair with `#7208` (`FileStorage.store_stream()` on `/files/retain` ingress) to remove API-side whole-file buffering so `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` can safely rise up to Qianfan's 500 MB limit end-to-end without changing the HTTP upload contract.
 
 ### Attributing `asr_usage` inside `FileParser.convert`
 
@@ -186,7 +186,7 @@ Enable `voice_memory` in `OMH_ENABLED_EXTENSIONS` on both API and worker workloa
 | Trigger | Follow-up change |
 | --- | --- |
 | Upstream merges [`#7197`](https://github.com/hindsightai/hindsight/issues/7197) (Phase 2) | Drop the temporary `hindsight-ext-composite` `MemoryEngine.initialize` / `close` shims and switch to the official upstream `FileParser` SPI. |
-| Upstream merges [`#7207`](https://github.com/hindsightai/hindsight/issues/7207) (Phase 3), or >100 MB recordings exceed Base64 RAM limits beforehand | Adopt storage-backed `FileSource` + `speech_url` to unlock 500 MB / 1h uploads cleanly (or move to a standalone extension-managed queue architecture with `speech_url` if upstream remains `bytes`-only and >100 MB is required immediately). |
+| Upstream merges [`#7207`](https://github.com/hindsightai/hindsight/issues/7207) + [`#7208`](https://github.com/hindsightai/hindsight/issues/7208) (Phase 3), or >100 MB recordings exceed RAM limits beforehand | Adopt storage-backed `FileSource` + `speech_url` (`#7207`) and streaming ingress (`#7208`) to unlock 500 MB / 1h uploads end-to-end (or move to a standalone extension-managed queue architecture with `speech_url` if upstream remains buffered/`bytes`-only and >100 MB is required immediately). |
 | Long recordings hit Qianfan `topspeed` HTTP timeout | Add `qianfan:file_task` inside `QianfanASRParser` (`llm/voice/create` + `llm/voice/query`) or migrate to durable job polling. |
 | Customers need transcoding for non-16 kHz audio or MP4/MOV audio extraction | Add optional worker-side `ffmpeg` preprocessing before calling Qianfan. |
 | Add another ASR provider (Whisper, etc.) | Register a second `FileParser` or wrap providers behind an internal `ASRProvider` interface inside the parser. |

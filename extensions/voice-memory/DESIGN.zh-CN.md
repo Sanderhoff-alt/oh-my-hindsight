@@ -130,7 +130,7 @@ flowchart LR
 
 ### 在 API 与 Worker 两侧注册 `QianfanASRParser`（三阶段 `#7197` / `#7207` 演进路径）
 
-上游 `v1.3.0` 目前缺少两项能力：一是在 API 与 Worker 两侧加载自定义 `FileParser` 的插件化 SPI（已拆分跟踪于 [`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197)）；二是向 `FileParser` 传入存储引用 / 流 / 预签名链接 `FileSource`（当前 `convert` 仅收 `bytes`，已拆分跟踪于 [`vectorize-io/hindsight#7207`](https://github.com/hindsightai/hindsight/issues/7207)）。
+上游 `v1.3.0` 目前缺少三项演进能力：API 与 Worker 两侧加载自定义 `FileParser` 的插件化 SPI（[`vectorize-io/hindsight#7197`](https://github.com/hindsightai/hindsight/issues/7197)）、向 `FileParser` 传入存储引用/流/预签名链接 `FileSource`（[`vectorize-io/hindsight#7207`](https://github.com/hindsightai/hindsight/issues/7207)），以及 `/files/retain` 入站侧流式写入 `store_stream()`（[`vectorize-io/hindsight#7208`](https://github.com/hindsightai/hindsight/issues/7208)）。
 
 **一期（`#7197` 合入前——零修改 `upstream/hindsight/`）：**
 上游 `hindsight-api` 会加载 `HttpExtension`，而独立 `hindsight-worker`（`hindsight_api/worker/main.py`）只加载 `TenantExtension`、`OperationValidatorExtension` 和 `MemoryEngine`、不加载 `HttpExtension`。为了让 `qianfan_asr` 同时存在于两端：
@@ -144,8 +144,8 @@ flowchart LR
 **二期（[`#7197`](https://github.com/hindsightai/hindsight/issues/7197) 合入后——官方插件化 `FileParser` SPI）：**
 - 删除 `hindsight-ext-composite` 里对 `MemoryEngine.initialize` / `close` 的临时包装、私有 `_parser_registry` 注入以及 `omh-worker` 解析器接线，改为直接对接上游官方 `FileParser` SPI 注册 `QianfanASRParser`；在 `#7207` 落地前继续沿用 `bytes` + Base64 `speech`。
 
-**三期（[`#7207`](https://github.com/hindsightai/hindsight/issues/7207) 合入后——存储引用 / 流式 `FileSource` 输入）：**
-- 让 `QianfanASRParser` 实现上游新的 `FileSource` / 流式接口，在配置了对象存储时直接通过 `FileStorage.get_download_url()` 传 `speech_url`，在不改动 HTTP 上传契约的前提下摆脱 Base64 内存上限（`HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` 可直接放宽至千帆 500 MB 上限且 Worker 几乎不吃内存）。
+**三期（[`#7207`](https://github.com/hindsightai/hindsight/issues/7207) 合入，配合 [`#7208`](https://github.com/hindsightai/hindsight/issues/7208) 打通端到端流式）：**
+- 让 `QianfanASRParser` 实现上游新的 `FileSource` / 流式接口（`#7207`），在配置了对象存储时直接通过 `FileStorage.get_download_url()` 传 `speech_url` 消除 Worker Base64 内存开销；配合 `#7208`（`/files/retain` 入站切到 `FileStorage.store_stream()`）消除 API 侧整包读入内存，从而在不改动 HTTP 上传契约的前提下把 `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` 安全放宽至千帆 500 MB 上限。
 
 ### 在 `FileParser.convert` 内归属 `asr_usage`
 
@@ -186,7 +186,7 @@ flowchart LR
 | 触发条件 | 后续变更 |
 | --- | --- |
 | 上游合入 [`#7197`](https://github.com/hindsightai/hindsight/issues/7197)（二期） | 移除 `hindsight-ext-composite` 中临时的 `MemoryEngine.initialize` / `close` 包装，切换为官方 `FileParser` SPI。 |
-| 上游合入 [`#7207`](https://github.com/hindsightai/hindsight/issues/7207)（三期），或合入前录音已超过 Base64 内存上限 | 实现存储引用 `FileSource` 并切换为 `speech_url` 放宽至 500 MB / 1 小时（若在此之前急需突破 100 MB 且上游未合入，可转向独立的扩展侧任务队列 + `speech_url` 架构）。 |
+| 上游合入 [`#7207`](https://github.com/hindsightai/hindsight/issues/7207) + [`#7208`](https://github.com/hindsightai/hindsight/issues/7208)（三期），或合入前录音已超过内存上限 | 实现存储引用 `FileSource` + `speech_url`（`#7207`）与入站流式写入（`#7208`），端到端放宽至 500 MB / 1 小时（若在此之前急需突破 100 MB 且上游未合入，可转向独立的扩展侧任务队列 + `speech_url` 架构）。 |
 | 超长录音触及千帆 `topspeed` 服务端 HTTP 超时 | 在 `QianfanASRParser` 内部切换为 `qianfan:file_task`（`llm/voice/create` + `llm/voice/query`），或演进至可恢复任务轮询。 |
 | 需要对非 16 kHz 录音做服务端转码或从 MP4/MOV 抽取音轨 | 在 Worker 侧显式增加 `ffmpeg` 预处理步骤。 |
 | 接入其他 ASR 引擎（如 Whisper） | 新增第二个 `FileParser` 或在 parser 内部抽象 `ASRProvider` 接口。 |
