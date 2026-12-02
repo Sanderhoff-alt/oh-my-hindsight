@@ -7,6 +7,7 @@ import logging
 from collections.abc import Sequence
 
 import asyncpg
+from hindsight_api._pg_search import pg_search_bm25_columns
 from hindsight_api._vector_index import (
     configured_vector_extension,
     index_type_keyword,
@@ -14,6 +15,7 @@ from hindsight_api._vector_index import (
     minimum_rows_for_index,
     should_defer_index_creation,
 )
+from hindsight_api.config import get_config
 
 from pg_bank_sharding.router import BankRoute, fq_ident, quote_ident
 
@@ -35,6 +37,13 @@ SHARD_STORE_TABLE_SET = frozenset(SHARD_TABLE_ORDER)
 
 _ADVISORY_CLASS_ID = 0x4F4D4853  # 'OMHS'
 _VECTOR_AM_NAMES = frozenset({"hnsw", "diskann", "vchordrq", "scann", "ivfflat"})
+_TEXT_SEARCH_SPECS: dict[str, tuple[str, str, str, bool]] = {
+    "native": ("tsvector", "tsvector", "gin", False),
+    "vchord": ("bm25vector", "bm25_catalog.bm25vector", "bm25", False),
+    "pg_textsearch": ("text", "TEXT", "bm25", False),
+    "pgroonga": ("text", "TEXT", "pgroonga", False),
+    "pg_search": ("text", "TEXT", "bm25", True),
+}
 _FK_ACTIONS = {
     "a": "NO ACTION",
     "r": "RESTRICT",
@@ -489,6 +498,190 @@ async def ensure_shard_vector_index(
         f"CREATE INDEX {conc_kw}IF NOT EXISTS {quote_ident(idx_name)} "
         f"ON {fq_ident(schema, shard_mu)} {index_using_clause(resolved_ext)}"
     )
+
+
+def _infer_text_search_extension(
+    col_type: str | None, idx_type: str | None, *, is_pg_search: bool
+) -> str:
+    if col_type == "tsvector":
+        return "native"
+    if col_type == "bm25vector":
+        return "vchord"
+    if col_type == "text":
+        if idx_type == "pgroonga":
+            return "pgroonga"
+        if idx_type == "bm25":
+            return "pg_search" if is_pg_search else "pg_textsearch"
+    return "unknown"
+
+
+async def _create_shard_text_search_index(
+    conn: asyncpg.Connection,
+    schema: str,
+    shard_mu: str,
+    idx_name: str,
+    text_search_extension: str,
+    pg_search_tokenizer: str | None,
+    *,
+    concurrently: bool,
+) -> None:
+    conc_kw = "CONCURRENTLY " if concurrently and not conn.is_in_transaction() else ""
+    q_idx = quote_ident(idx_name)
+    shard_fq = fq_ident(schema, shard_mu)
+
+    if text_search_extension == "vchord":
+        using_sql = "USING bm25 (search_vector bm25_catalog.bm25_ops)"
+    elif text_search_extension == "pg_textsearch":
+        using_sql = "USING bm25((COALESCE(text, '') || ' ' || COALESCE(context, ''))) WITH (text_config='english')"
+    elif text_search_extension == "pgroonga":
+        has_pgroonga = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgroonga')"
+        )
+        if not has_pgroonga:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS pgroonga")
+        expr = "(COALESCE(text, '') || ' ' || COALESCE(context, '') || ' ' || COALESCE(text_signals, ''))"
+        using_sql = f"USING pgroonga ({expr}) WITH (tokenizer='TokenBigram', normalizer='NormalizerNFKC150')"
+    elif text_search_extension == "pg_search":
+        bm25_cols = pg_search_bm25_columns("id", ("text", "context", "text_signals"), pg_search_tokenizer)
+        using_sql = f"USING bm25 ({bm25_cols}) WITH (key_field='id')"
+    else:
+        using_sql = "USING gin(search_vector)"
+
+    await conn.execute(f"CREATE INDEX {conc_kw}IF NOT EXISTS {q_idx} ON {shard_fq} {using_sql}")
+
+
+async def ensure_shard_text_search_reconciled(
+    conn: asyncpg.Connection,
+    schema: str,
+    prefix: str,
+    *,
+    bank_id: str | None = None,
+    text_search_extension: str | None = None,
+    pg_search_tokenizer: str | None = None,
+    concurrently: bool = False,
+    check_only: bool = False,
+) -> bool:
+    """Ensure ``<prefix>_memory_units`` matches ``HINDSIGHT_API_TEXT_SEARCH_EXTENSION``.
+
+    Mirrors upstream ``ensure_text_search_extension``: rebuilds missing/invalid indexes
+    when ``search_vector`` matches, recreates column+index when mismatched on an empty
+    shard, and fails fast with ``RuntimeError`` when mismatched on a populated shard.
+    When ``check_only=True``, validates populated shards without executing any DDL.
+    """
+    cfg = get_config()
+    target_ext = (text_search_extension or cfg.text_search_extension or "native").strip().lower()
+    if target_ext not in _TEXT_SEARCH_SPECS:
+        valid = ", ".join(sorted(_TEXT_SEARCH_SPECS))
+        raise ValueError(f"Invalid text_search_extension: {target_ext!r}. Must be one of: {valid}")
+    tokenizer = cfg.text_search_extension_pg_search_tokenizer if pg_search_tokenizer is None else pg_search_tokenizer
+
+    target_col_type, target_col_ddl, target_idx_type, want_pg_search = _TEXT_SEARCH_SPECS[target_ext]
+    shard_mu = f"{prefix}_memory_units"
+    shard_idx_name = safe_prefixed_ident(prefix, "idx_memory_units_text_search")
+
+    current_col_type = await conn.fetchval(
+        """
+        SELECT t.typname
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_type t ON t.oid = a.atttypid
+        WHERE n.nspname = $1
+          AND c.relname = $2
+          AND a.attname = 'search_vector'
+          AND NOT a.attisdropped
+        """,
+        schema,
+        shard_mu,
+    )
+    idx_row = await conn.fetchrow(
+        """
+        SELECT am.amname, ix.indisvalid, pg_get_indexdef(ix.indexrelid) AS indexdef
+        FROM pg_index ix
+        JOIN pg_class t ON t.oid = ix.indrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_class ci ON ci.oid = ix.indexrelid
+        JOIN pg_am am ON am.oid = ci.relam
+        WHERE n.nspname = $1
+          AND t.relname = $2
+          AND ci.relname = $3
+        """,
+        schema,
+        shard_mu,
+        shard_idx_name,
+    )
+
+    current_idx_type = idx_row["amname"] if idx_row is not None else None
+    current_idx_valid = bool(idx_row["indisvalid"]) if idx_row is not None else False
+    current_idx_def = idx_row["indexdef"] if idx_row is not None else None
+    current_is_pg_search = bool(current_idx_def and "key_field" in current_idx_def)
+
+    column_matches = current_col_type == target_col_type
+    index_matches = current_idx_type == target_idx_type and current_idx_valid
+    if column_matches and index_matches and target_idx_type == "bm25" and target_col_type == "text":
+        if current_is_pg_search != want_pg_search:
+            index_matches = False
+
+    if column_matches and index_matches:
+        return False
+
+    if column_matches and (current_idx_type is None or not current_idx_valid):
+        if check_only:
+            return True
+        if current_idx_type is not None and not current_idx_valid:
+            await _drop_invalid_indexes(
+                conn,
+                schema,
+                shard_mu,
+                index_names=[shard_idx_name],
+                concurrently=concurrently,
+            )
+        await _create_shard_text_search_index(
+            conn,
+            schema,
+            shard_mu,
+            shard_idx_name,
+            target_ext,
+            tokenizer,
+            concurrently=concurrently,
+        )
+        return True
+
+    shard_fq = fq_ident(schema, shard_mu)
+    has_rows = bool(await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {shard_fq})"))
+    if has_rows:
+        row_count = int(await conn.fetchval(f"SELECT COUNT(*) FROM {shard_fq}") or 0)
+        current_ext = _infer_text_search_extension(
+            current_col_type,
+            current_idx_type,
+            is_pg_search=current_is_pg_search,
+        )
+        bank_note = f" (bank '{bank_id}')" if bank_id else ""
+        raise RuntimeError(
+            f"Cannot change text search extension from {current_ext} to {target_ext}: "
+            f"sharded table {schema}.{shard_mu}{bank_note} contains {row_count} row(s). "
+            f"To resolve, either revert HINDSIGHT_API_TEXT_SEARCH_EXTENSION='{current_ext}' "
+            f"or clear/delete the affected bank before switching."
+        )
+
+    if check_only:
+        return True
+
+    await conn.execute(f"DROP INDEX IF EXISTS {fq_ident(schema, shard_idx_name)}")
+    if not column_matches:
+        if current_col_type is not None:
+            await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS search_vector")
+        await conn.execute(f"ALTER TABLE {shard_fq} ADD COLUMN IF NOT EXISTS search_vector {target_col_ddl}")
+    await _create_shard_text_search_index(
+        conn,
+        schema,
+        shard_mu,
+        shard_idx_name,
+        target_ext,
+        tokenizer,
+        concurrently=concurrently,
+    )
+    return True
 
 
 async def ensure_mental_models_vector_index(

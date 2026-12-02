@@ -186,6 +186,8 @@ async def _run_cli_migrate(
                 schemas=[schema] if schema else None,
                 embedding_dimension=embedding_dimension,
                 vector_extension=config.vector_extension,
+                text_search_extension=config.text_search_extension,
+                pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
                 tenant_extension=tenant_ext,
                 context=ctx,
             )

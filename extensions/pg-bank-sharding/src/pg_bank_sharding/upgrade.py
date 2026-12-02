@@ -27,6 +27,7 @@ from pg_bank_sharding.ddl import (
     detect_vector_extension_async,
     ensure_empty_vector_dimension,
     ensure_mental_models_vector_index,
+    ensure_shard_text_search_reconciled,
     ensure_shard_vector_index,
     list_shard_tables_for_prefix,
     safe_prefixed_ident,
@@ -150,12 +151,14 @@ async def sync_route_tables_and_revision(
     route_conn: asyncpg.Connection | None = None,
     embedding_dimension: int | None = None,
     vector_extension: str | None = None,
+    text_search_extension: str | None = None,
+    pg_search_tokenizer: str | None = None,
     concurrently: bool = True,
 ) -> bool:
     """Sync all 8 ``<prefix>_*`` tables for ``route`` to match current core templates.
 
-    Returns True if sync ran (False when ``synced_core_revision`` already matched or
-    shard tables are not yet provisioned).
+    Returns True if sync ran (False when ``synced_core_revision`` already matched and
+    text-search schema/indexes match, or when shard tables are not yet provisioned).
     """
     if not route.is_sharded or route.table_prefix is None:
         return False
@@ -174,6 +177,16 @@ async def sync_route_tables_and_revision(
         )
         return False
 
+    fts_reconciled = await ensure_shard_text_search_reconciled(
+        conn,
+        schema,
+        route.table_prefix,
+        bank_id=route.bank_id,
+        text_search_extension=text_search_extension,
+        pg_search_tokenizer=pg_search_tokenizer,
+        concurrently=concurrently,
+    )
+
     if core_revision is not None:
         recorded = await r_conn.fetchval(
             f"SELECT synced_core_revision FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
@@ -181,7 +194,7 @@ async def sync_route_tables_and_revision(
             route.bank_id,
         )
         if recorded == core_revision and embedding_dimension is None:
-            return False
+            return fts_reconciled
         if recorded == core_revision and embedding_dimension is not None:
             current_dim = await conn.fetchval(
                 """
@@ -195,7 +208,7 @@ async def sync_route_tables_and_revision(
                 f"{route.table_prefix}_memory_units",
             )
             if current_dim == embedding_dimension:
-                return False
+                return fts_reconciled
 
     for logical_table in SHARD_TABLE_ORDER:
         await sync_shard_table_from_template(
@@ -333,6 +346,8 @@ async def reconcile_schema_templates_and_shards(
     schemas: list[str] | None = None,
     embedding_dimension: int | None = None,
     vector_extension: str | None = None,
+    text_search_extension: str | None = None,
+    pg_search_tokenizer: str | None = None,
     config: ShardingConfig | None = None,
     tenant_extension: TenantExtension | None = None,
     context: Any | None = None,
@@ -398,6 +413,21 @@ async def reconcile_schema_templates_and_shards(
 
             core_rev = await _get_core_alembic_revision(conn, schema)
             routes = await route_store.list_sharded_routes(r_conn, tenant_schema=schema)
+            # Validate all provisioned shards before mutating any empty shard (mirrors upstream two-pass check).
+            for route in routes:
+                if not route.table_prefix:
+                    continue
+                if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(SHARD_TABLE_ORDER):
+                    continue
+                await ensure_shard_text_search_reconciled(
+                    conn,
+                    schema,
+                    route.table_prefix,
+                    bank_id=route.bank_id,
+                    text_search_extension=text_search_extension,
+                    pg_search_tokenizer=pg_search_tokenizer,
+                    check_only=True,
+                )
             for route in routes:
                 did_sync = await sync_route_tables_and_revision(
                     conn,
@@ -406,6 +436,8 @@ async def reconcile_schema_templates_and_shards(
                     route_conn=r_conn,
                     embedding_dimension=embedding_dimension,
                     vector_extension=vec_ext,
+                    text_search_extension=text_search_extension,
+                    pg_search_tokenizer=pg_search_tokenizer,
                     concurrently=not conn.is_in_transaction(),
                 )
                 if did_sync:
