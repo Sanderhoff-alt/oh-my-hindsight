@@ -68,7 +68,7 @@ HTTP 层校验（鉴权、`FILES_RETAIN` 预检、非法 multipart/`request` JSO
 
 | 字段分组 | `_omh_voice_memory.asr_usage` 字段 | 对标与计费用途 |
 | --- | --- | --- |
-| 归属与追踪 | `id`（`UUID PK`）、`tenant_schema`（`TEXT NOT NULL`）、`tenant_id`（`TEXT`）、`api_key_id`（`TEXT`）、`bank_id`（`TEXT NOT NULL`）、`bank_internal_id`（`UUID NOT NULL`）、`operation_id`（`UUID`） | `tenant_schema` 隔离租户（单租户为 `'public'`）；`bank_internal_id` 防删库重建同名混账；`tenant_id`/`api_key_id`/`operation_id` 一期可空，待 `#7197` 透传上下文后自动补齐。 |
+| 归属 | `id`（`UUID PK`）、`tenant_schema`（`TEXT NOT NULL`）、`bank_id`（`TEXT NOT NULL`）、`bank_internal_id`（`UUID NOT NULL`） | 与原生 `llm_requests` 一致按租户 + Bank 归属：`tenant_schema` 隔离租户（单租户为 `'public'`）；`bank_internal_id` 防删库重建同名混账（不额外引入多余上下文字段）。 |
 | 供应商与耗时 | `provider`（`'qianfan'`）、`model`（`'qianfan-asr-v1'`）、`status`、`started_at`、`ended_at`、`deadline_at`、`duration_ms` | 命名对齐原生 `llm_requests`（`started_at`、`ended_at`、`duration_ms`）；`in_progress` + `deadline_at` 负责将 Worker 强杀兜底识别为 `unknown`。 |
 | 计费时长与审计 | `input_audio_ms`（`NOT NULL`）、`provider_audio_ms`、`provider_request_id`（`corpus_no`）、`error_code`、`error` | `input_audio_ms` 作为 `timeout`/`unknown` 兜底口径；只要千帆返回即落库 `provider_audio_ms`（含纯静音 `no_usable_transcript`）。不存任何录音字节、转写文本、文件名或凭证。 |
 
@@ -78,11 +78,8 @@ CREATE SCHEMA IF NOT EXISTS _omh_voice_memory;
 CREATE TABLE IF NOT EXISTS _omh_voice_memory.asr_usage (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_schema TEXT NOT NULL,
-    tenant_id TEXT,
-    api_key_id TEXT,
     bank_id TEXT NOT NULL,
     bank_internal_id UUID NOT NULL,
-    operation_id UUID,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -105,15 +102,13 @@ CREATE INDEX IF NOT EXISTS idx_asr_usage_started
     ON _omh_voice_memory.asr_usage (started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_asr_usage_in_progress_deadline
     ON _omh_voice_memory.asr_usage (deadline_at) WHERE status = 'in_progress';
-CREATE INDEX IF NOT EXISTS idx_asr_usage_operation_id
-    ON _omh_voice_memory.asr_usage (operation_id) WHERE operation_id IS NOT NULL;
 ```
 
 **查询方式**（HTTP 侧与原生 `/v1/default/banks/{bank_id}/llm-requests` 和 `/stats` 1:1 对齐；运营跨租户计费直查单表 SQL）：
 
 | 访问路径 | 作用域与鉴权 | 返回 / 用途 |
 | --- | --- | --- |
-| `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | 放行**租户全量调用者**与**授权的指定 Bank 受限调用者**（`refuse_knowledge_bank`、`get_bank_profile` / `validate_bank_read`、`_refuse_bank_wide_if_scoped`；Knowledge Bank 返回 `400`，Tag 受限调用者返回 `403`）；处理函数在当前租户内查出当前 `banks.internal_id` 并按 `(tenant_schema, bank_internal_id)` 过滤，确保删库重建同名 Bank 不混账 | 对齐 `LLMRequestListResponse`（`bank_id`、`total`、`limit` 默认 `50`/最大 `500`、`offset`、`items`、`retention_days`），支持按 `provider`、`model`、`status`（含 `unknown`）、`operation_id`、`start_date`/`end_date` 筛选。 |
+| `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | 放行**租户全量调用者**与**授权的指定 Bank 受限调用者**（`refuse_knowledge_bank`、`get_bank_profile` / `validate_bank_read`、`_refuse_bank_wide_if_scoped`；Knowledge Bank 返回 `400`，Tag 受限调用者返回 `403`）；处理函数在当前租户内查出当前 `banks.internal_id` 并按 `(tenant_schema, bank_internal_id)` 过滤，确保删库重建同名 Bank 不混账 | 对齐 `LLMRequestListResponse`（`bank_id`、`total`、`limit` 默认 `50`/最大 `500`、`offset`、`items`、`retention_days`），支持按 `provider`、`model`、`status`（含 `unknown`）、`start_date`/`end_date` 筛选。 |
 | `GET /ext/voice/v1/banks/{bank_id}/asr-usage/stats` | 同上（`refuse_knowledge_bank` + `get_bank_profile` + `_refuse_bank_wide_if_scoped` + `banks.internal_id` 查询） | 沿用 `LLMRequestStatsResponse` 基础结构（`bank_id`、`period` `1d`/`7d`/`30d` 或自定义区间设为 `"custom"`、`trunc` 在 `1d` 为 `hour`/其余为 `day`、`start`、`retention_days`、`buckets`）并面向计费扩展：增加顶层 `totals`、在 `totals` 与各 `bucket` 中返回时长汇总（`input_audio_ms`、`provider_audio_ms`、`provider_duration_count`），及 `split_by=model\|provider` 时的 `series: dict[str, ...]`（`attempts`、`input_audio_ms`、`provider_audio_ms`、`provider_duration_count`）；`start_date >= end_date` 或与非默认 `period` 混用时返回 `422`。 |
 | 运营直连 SQL（`_omh_voice_memory.asr_usage`） | 计费/出账后台服务直查（不暴露跨租户 HTTP 接口） | 一条 `GROUP BY tenant_schema, bank_id` SQL 即可拿齐所有租户用量（含月中已删 Bank），按自有单价推账单并与百度总账核对，无需像原生 `llm_requests` 那样循环扫 N 个 Schema。 |
 
@@ -154,9 +149,9 @@ flowchart LR
 
 整体行为与原生解析器（`IrisParser`、`LlamaParseParser`）保持一致，**不入侵拦截 `MemoryEngine._handle_file_convert_retain`**：
 - **数据库连接池**：`create_qianfan_parser(memory)` 在同库部署下直接复用 `memory._pool`，若配置了 `EXT_VOICE_MEMORY_DATABASE_URL` 则懒建扩展连接池，并在停机时经解析器 `close()` 释放。
-- **租户与 Bank 上下文**：必须调用 `hindsight_api.schema_context.get_current_schema()`（单租户默认 schema 下 `poller.py#L1358-L1363` 会剥离 `_schema` 使 `_current_schema.get()` 返回 `None`，`get_current_schema()` 会安全回退到 `get_config().database_schema`，即 `'public'`），并读取 `hindsight_api.engine.bank_life._job_bank`（[`bank_life.py#L31`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/bank_life.py#L31)）获取 `bank_id` 与 `internal_id`（若在 `MemoryEngine` 之外单测直调导致 `_job_bank.get()` 为 `None`，则优雅跳过 `asr_usage` 落库而非触犯 `NOT NULL`）；`v1.3.0` 无跨全链路保障的 `operation_id` 上下文变量，因此 `asr_usage.operation_id` 在一期允许为空（待 `#7197` 传入转换上下文后再填充）。
+- **租户与 Bank 上下文**：必须调用 `hindsight_api.schema_context.get_current_schema()`（单租户默认 schema 下 `poller.py#L1358-L1363` 会剥离 `_schema` 使 `_current_schema.get()` 返回 `None`，`get_current_schema()` 会安全回退到 `get_config().database_schema`，即 `'public'`），并读取 `hindsight_api.engine.bank_life._job_bank`（[`bank_life.py#L31`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/bank_life.py#L31)）获取 `bank_id` 与 `internal_id`（若在 `MemoryEngine` 之外单测直调导致 `_job_bank.get()` 为 `None`，则优雅跳过 `asr_usage` 落库而非触犯 `NOT NULL`）。
 
-本地校验失败会在调用千帆前直接拦截，**不写入 `asr_usage`**。确认校验通过、准备调千帆前，`QianfanASRParser` 向 `_omh_voice_memory.asr_usage` 提交带 `deadline_at = started_at + connect(10s) + write(120s) + EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS + 30s 宽限` 的 `in_progress` 行，并在完成、`Exception` 或 `BaseException`（如 `asyncio.CancelledError`）时按尝试 ID 幂等更新状态；超过 `deadline_at` 仍为 `in_progress` 的崩溃遗留记录按 `unknown` 展示与过滤，超过 `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` 的旧记录由写入/查询时的节流清理删掉。如需对接外部全局计费插件，可在成功路径的 `OperationValidatorExtension.on_file_convert_complete` 中携带 `operation_id` 联动。
+本地校验失败会在调用千帆前直接拦截，**不写入 `asr_usage`**。确认校验通过、准备调千帆前，`QianfanASRParser` 向 `_omh_voice_memory.asr_usage` 提交带 `deadline_at = started_at + connect(10s) + write(120s) + EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS + 30s 宽限` 的 `in_progress` 行，并在完成、`Exception` 或 `BaseException`（如 `asyncio.CancelledError`）时按尝试 ID 幂等更新状态；超过 `deadline_at` 仍为 `in_progress` 的崩溃遗留记录按 `unknown` 展示与过滤，超过 `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` 的旧记录由写入/查询时的节流清理删掉。如需对接外部全局计费插件，可在成功路径的 `OperationValidatorExtension.on_file_convert_complete` 中联动。
 
 ### 指标与 Grafana 看板
 

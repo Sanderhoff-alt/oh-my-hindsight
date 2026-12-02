@@ -68,7 +68,7 @@ To support both single-tenant deployments and multi-tenant SaaS billing (e.g., S
 
 | Column group | `_omh_voice_memory.asr_usage` columns | Parity & billing purpose |
 | --- | --- | --- |
-| Identity & tenant | `id` (`UUID PK`), `tenant_schema` (`TEXT NOT NULL`), `tenant_id` (`TEXT`), `api_key_id` (`TEXT`), `bank_id` (`TEXT NOT NULL`), `bank_internal_id` (`UUID NOT NULL`), `operation_id` (`UUID`) | `tenant_schema` isolates tenants (`'public'` in single-tenant); `bank_internal_id` survives bank delete/recreate; `tenant_id`/`api_key_id`/`operation_id` stay nullable in Phase 1 until `#7197` passes parser context. |
+| Identity & tenant | `id` (`UUID PK`), `tenant_schema` (`TEXT NOT NULL`), `bank_id` (`TEXT NOT NULL`), `bank_internal_id` (`UUID NOT NULL`) | Mirrors `llm_requests`'s tenant+bank attribution: `tenant_schema` isolates tenants (`'public'` in single-tenant), `bank_internal_id` survives bank delete/recreate (no extra context columns needed). |
 | Provider & timing | `provider` (`'qianfan'`), `model` (`'qianfan-asr-v1'`), `status`, `started_at`, `ended_at`, `deadline_at`, `duration_ms` | Matches `llm_requests` (`started_at`, `ended_at`, `duration_ms`); `in_progress` + `deadline_at` surfaces worker crashes as `unknown`. |
 | Billable duration & audit | `input_audio_ms` (`NOT NULL`), `provider_audio_ms`, `provider_request_id` (`corpus_no`), `error_code`, `error` | `input_audio_ms` covers `timeout`/`unknown` fallback; `provider_audio_ms` records Qianfan `audio_duration` whenever returned (including silence/`no_usable_transcript`). No audio bytes, transcripts, filenames, or credentials stored. |
 
@@ -78,11 +78,8 @@ CREATE SCHEMA IF NOT EXISTS _omh_voice_memory;
 CREATE TABLE IF NOT EXISTS _omh_voice_memory.asr_usage (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_schema TEXT NOT NULL,
-    tenant_id TEXT,
-    api_key_id TEXT,
     bank_id TEXT NOT NULL,
     bank_internal_id UUID NOT NULL,
-    operation_id UUID,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -105,15 +102,13 @@ CREATE INDEX IF NOT EXISTS idx_asr_usage_started
     ON _omh_voice_memory.asr_usage (started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_asr_usage_in_progress_deadline
     ON _omh_voice_memory.asr_usage (deadline_at) WHERE status = 'in_progress';
-CREATE INDEX IF NOT EXISTS idx_asr_usage_operation_id
-    ON _omh_voice_memory.asr_usage (operation_id) WHERE operation_id IS NOT NULL;
 ```
 
 **HTTP query APIs** (1:1 symmetric with native `/v1/default/banks/{bank_id}/llm-requests` and `/stats`, plus centralized SQL for operator billing):
 
 | Access path | Scope & authorization | Result |
 | --- | --- | --- |
-| `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | Tenant-wide + authorized Bank-scoped callers (`refuse_knowledge_bank`, `get_bank_profile` / `validate_bank_read`, `_refuse_bank_wide_if_scoped`; rejects Knowledge Banks `400` and Tag-scoped callers `403`); handler resolves current `banks.internal_id` and filters by `(tenant_schema, bank_internal_id)` so recreated banks never inherit deleted-bank rows | Mirrors `LLMRequestListResponse` (`bank_id`, `total`, `limit` default `50`/max `500`, `offset`, `items`, `retention_days`); filters by `provider`, `model`, `status` (including `unknown`), `operation_id`, `start_date`, `end_date`. |
+| `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | Tenant-wide + authorized Bank-scoped callers (`refuse_knowledge_bank`, `get_bank_profile` / `validate_bank_read`, `_refuse_bank_wide_if_scoped`; rejects Knowledge Banks `400` and Tag-scoped callers `403`); handler resolves current `banks.internal_id` and filters by `(tenant_schema, bank_internal_id)` so recreated banks never inherit deleted-bank rows | Mirrors `LLMRequestListResponse` (`bank_id`, `total`, `limit` default `50`/max `500`, `offset`, `items`, `retention_days`); filters by `provider`, `model`, `status` (including `unknown`), `start_date`, `end_date`. |
 | `GET /ext/voice/v1/banks/{bank_id}/asr-usage/stats` | Same as above (`refuse_knowledge_bank` + `get_bank_profile` + `_refuse_bank_wide_if_scoped` + `banks.internal_id` lookup) | Follows `LLMRequestStatsResponse` (`bank_id`, `period` `1d`/`7d`/`30d` or `"custom"` when `start_date`/`end_date` are provided, `trunc` `hour` on `1d` / `day` otherwise, `start`, `retention_days`, `buckets`) and extends it for billing with top-level `totals`, audio duration sums (`input_audio_ms`, `provider_audio_ms`, `provider_duration_count`) per bucket/total, and `series: dict[str, ...]` (`attempts`, `input_audio_ms`, `provider_audio_ms`, `provider_duration_count`) when `split_by=model\|provider` (`422` if `start_date >= end_date` or combined with a non-default `period`). |
 | Operator SQL query (`_omh_voice_memory.asr_usage`) | Direct read by billing service / BI (no public cross-tenant admin HTTP surface) | One SQL `GROUP BY tenant_schema, bank_id` aggregates all tenants (including deleted banks mid-cycle) for custom-priced SaaS invoicing and Baidu bill reconciliation, with zero multi-schema loops. |
 
@@ -154,9 +149,9 @@ Upstream `hindsight-api` loads `HttpExtension`, whereas dedicated `hindsight-wor
 
 Keeping `QianfanASRParser` identical in behavior to native parsers (`IrisParser`, `LlamaParseParser`) without patching `MemoryEngine._handle_file_convert_retain`:
 - **Database pool**: `create_qianfan_parser(memory)` reuses `memory._pool` when targeting Hindsight's primary PostgreSQL DB, or lazily initializes an extension pool closed via parser `close()` on shutdown when `EXT_VOICE_MEMORY_DATABASE_URL` is configured.
-- **Tenant & bank context**: Call `hindsight_api.schema_context.get_current_schema()` (falling back cleanly to `get_config().database_schema`, i.e., `"public"` in single-tenant mode where `poller.py#L1358-L1363` strips `_schema` so `_current_schema.get()` is `None`) and read `hindsight_api.engine.bank_life._job_bank` ([`bank_life.py#L31`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/bank_life.py#L31)) for `bank_id` / `internal_id` (if `_job_bank.get()` is `None`, e.g., standalone unit tests outside `MemoryEngine`, skip `asr_usage` persistence rather than failing on `NOT NULL`); `operation_id` has no guaranteed `ContextVar` across all paths in `v1.3.0`, so `asr_usage.operation_id` stays nullable (`NULL` in Phase 1 until `#7197` passes parser metadata).
+- **Tenant & bank context**: Call `hindsight_api.schema_context.get_current_schema()` (falling back cleanly to `get_config().database_schema`, i.e., `"public"` in single-tenant mode where `poller.py#L1358-L1363` strips `_schema` so `_current_schema.get()` is `None`) and read `hindsight_api.engine.bank_life._job_bank` ([`bank_life.py#L31`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/engine/bank_life.py#L31)) for `bank_id` / `internal_id` (if `_job_bank.get()` is `None`, e.g., standalone unit tests outside `MemoryEngine`, skip `asr_usage` persistence rather than failing on `NOT NULL`).
 
-Local audio validation failures stop before Qianfan and write **no** `asr_usage` row. Right before calling Qianfan, `QianfanASRParser` commits an `in_progress` row (with `deadline_at = started_at + 10s connect + 120s write + EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS + 30s grace`) into `_omh_voice_memory.asr_usage`, then updates it idempotently on `Exception`, `BaseException` (`asyncio.CancelledError`), or completion (rows past `deadline_at` surface and filter as `unknown`, and rows older than `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` are pruned via throttled cleanup on writes/reads). Optionally, `OperationValidatorExtension.on_file_convert_complete` can emit external billing events on success with `operation_id`.
+Local audio validation failures stop before Qianfan and write **no** `asr_usage` row. Right before calling Qianfan, `QianfanASRParser` commits an `in_progress` row (with `deadline_at = started_at + 10s connect + 120s write + EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS + 30s grace`) into `_omh_voice_memory.asr_usage`, then updates it idempotently on `Exception`, `BaseException` (`asyncio.CancelledError`), or completion (rows past `deadline_at` surface and filter as `unknown`, and rows older than `EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS` are pruned via throttled cleanup on writes/reads). Optionally, `OperationValidatorExtension.on_file_convert_complete` can emit external billing events on success.
 
 ### Metrics & Grafana dashboard
 
