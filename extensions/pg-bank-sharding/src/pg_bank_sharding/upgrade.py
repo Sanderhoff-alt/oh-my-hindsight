@@ -11,6 +11,7 @@ from hindsight_api._vector_index import (
     configured_vector_extension,
     index_type_keyword,
     index_using_clause,
+    minimum_rows_for_index,
     per_bank_indexes_are_eager,
     should_defer_index_creation,
     uses_per_bank_vector_indexes,
@@ -29,6 +30,7 @@ from pg_bank_sharding.ddl import (
     ensure_mental_models_vector_index,
     ensure_shard_text_search_reconciled,
     ensure_shard_vector_index,
+    is_shard_reembed_active,
     list_shard_tables_for_prefix,
     safe_prefixed_ident,
     sync_table_constraints_and_indexes,
@@ -143,6 +145,32 @@ async def sync_shard_table_from_template(
     )
 
 
+async def maybe_build_deferred_shard_vector_index(
+    conn: asyncpg.Connection,
+    route: BankRoute,
+    *,
+    vector_extension: str | None = None,
+    concurrently: bool = True,
+) -> bool:
+    """Build a deferred min-rows vector index (e.g. AlloyDB ScaNN) when a shard becomes eligible."""
+    if not route.is_sharded or route.table_prefix is None:
+        return False
+    configured = vector_extension or configured_vector_extension()
+    resolved_ext = await detect_vector_extension_async(conn, configured)
+    if minimum_rows_for_index(resolved_ext) <= 0:
+        return False
+    shard_mu = f"{route.table_prefix}_memory_units"
+    if await is_shard_reembed_active(conn, route.tenant_schema, shard_mu):
+        return False
+    return await ensure_shard_vector_index(
+        conn,
+        route.tenant_schema,
+        route.table_prefix,
+        vector_extension=resolved_ext,
+        concurrently=concurrently,
+    )
+
+
 async def sync_route_tables_and_revision(
     conn: asyncpg.Connection,
     route: BankRoute,
@@ -194,7 +222,13 @@ async def sync_route_tables_and_revision(
             route.bank_id,
         )
         if recorded == core_revision and embedding_dimension is None:
-            return fts_reconciled
+            vec_built = await maybe_build_deferred_shard_vector_index(
+                conn,
+                route,
+                vector_extension=vector_extension,
+                concurrently=concurrently,
+            )
+            return fts_reconciled or vec_built
         if recorded == core_revision and embedding_dimension is not None:
             current_dim = await conn.fetchval(
                 """
@@ -208,7 +242,13 @@ async def sync_route_tables_and_revision(
                 f"{route.table_prefix}_memory_units",
             )
             if current_dim == embedding_dimension:
-                return fts_reconciled
+                vec_built = await maybe_build_deferred_shard_vector_index(
+                    conn,
+                    route,
+                    vector_extension=vector_extension,
+                    concurrently=concurrently,
+                )
+                return fts_reconciled or vec_built
 
     for logical_table in SHARD_TABLE_ORDER:
         await sync_shard_table_from_template(
@@ -237,13 +277,14 @@ async def sync_route_tables_and_revision(
                 exc,
             )
 
-    await ensure_shard_vector_index(
-        conn,
-        schema,
-        route.table_prefix,
-        vector_extension=vector_extension,
-        concurrently=concurrently,
-    )
+    if not await is_shard_reembed_active(conn, schema, f"{route.table_prefix}_memory_units"):
+        await ensure_shard_vector_index(
+            conn,
+            schema,
+            route.table_prefix,
+            vector_extension=vector_extension,
+            concurrently=concurrently,
+        )
 
     if core_revision is not None and dim_aligned:
         await r_conn.execute(
@@ -443,6 +484,70 @@ async def reconcile_schema_templates_and_shards(
                 if did_sync:
                     synced_count += 1
         return synced_count
+    finally:
+        route_store.close()
+
+
+async def reconcile_shard_vector_indexes(
+    conn: asyncpg.Connection,
+    *,
+    route_conn: asyncpg.Connection | None = None,
+    schemas: list[str] | None = None,
+    vector_extension: str | None = None,
+    config: ShardingConfig | None = None,
+    tenant_extension: TenantExtension | None = None,
+    context: Any | None = None,
+) -> int:
+    """Build missing/newly eligible shard vector indexes (e.g. deferred AlloyDB ScaNN) concurrently."""
+    cfg = config or ShardingConfig.from_env()
+    r_conn = route_conn or conn
+    route_store = RouteStore(cfg)
+    built_count = 0
+    try:
+        target_schemas = (
+            schemas
+            if schemas is not None
+            else await _discover_candidate_schemas(
+                r_conn,
+                route_store,
+                tenant_extension=tenant_extension,
+                context=context,
+            )
+        )
+        vec_ext = vector_extension or configured_vector_extension()
+        conc = not conn.is_in_transaction()
+        for schema in target_schemas:
+            mu_exists = await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = $1 AND table_name = 'memory_units')",
+                schema,
+            )
+            if not mu_exists:
+                continue
+            await ensure_mental_models_vector_index(
+                conn,
+                schema,
+                vector_extension=vec_ext,
+                concurrently=conc,
+            )
+            routes = await route_store.list_sharded_routes(r_conn, tenant_schema=schema)
+            for route in routes:
+                if not route.table_prefix:
+                    continue
+                existing_shards = await list_shard_tables_for_prefix(conn, schema, route.table_prefix)
+                if len(existing_shards) < len(SHARD_TABLE_ORDER):
+                    continue
+                if await is_shard_reembed_active(conn, schema, f"{route.table_prefix}_memory_units"):
+                    continue
+                if await ensure_shard_vector_index(
+                    conn,
+                    schema,
+                    route.table_prefix,
+                    vector_extension=vec_ext,
+                    concurrently=conc,
+                ):
+                    built_count += 1
+        return built_count
     finally:
         route_store.close()
 
