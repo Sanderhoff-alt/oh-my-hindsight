@@ -465,10 +465,13 @@ class ExtensionHygieneGateTests(unittest.TestCase):
                 "down_revision = '003_merge'\n"
                 "def _helper():\n"
                 "    op.execute(sa.text('ALTER TABLE ext_billing RENAME COLUMN a TO a2'))\n"
+                "def _pg_cb():\n"
+                "    op.drop_column('ext_billing', 'cb_col')\n"
                 "def upgrade():\n"
                 "    op.drop_column('ext_billing', 'b')\n"
                 "    op.alter_column('ext_billing', 'a', new_column_name='a3')\n"
                 "    _helper()\n"
+                "    run_for_dialect(pg=_pg_cb)\n"
                 "def downgrade():\n"
                 "    op.drop_table('ext_billing')\n"
             ),
@@ -486,7 +489,7 @@ class ExtensionHygieneGateTests(unittest.TestCase):
         )
         violation_list = check_migration_hygiene(self.root)
         violations = "\n".join(violation_list)
-        self.assertIn("op.drop_column()", violations)
+        self.assertEqual(sum(1 for v in violation_list if "op.drop_column()" in v), 2)
         self.assertIn("op.alter_column(..., new_column_name=...)", violations)
         self.assertIn("SQL 'RENAME COLUMN'", violations)
         # Wrapped op.execute(sa.text(...)) must report exactly once, not twice

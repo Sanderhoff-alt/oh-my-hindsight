@@ -76,20 +76,66 @@ def _advisory_key(tenant_schema: str, bank_id: str) -> int:
 
 
 @asynccontextmanager
+async def bank_xact_advisory_lock(
+    conn: asyncpg.Connection,
+    tenant_schema: str,
+    bank_id: str,
+) -> AsyncIterator[None]:
+    """Run a transaction holding ``pg_advisory_xact_lock`` for ``(tenant_schema, bank_id)``.
+
+    Safe on pooled runtime connections (including PgBouncer transaction-mode pooling and
+    ``_NoResetConnection``) because no session-level advisory lock is acquired, while
+    rolling back contested probes before sleeping avoids holding a VirtualXid/snapshot
+    (preventing deadlocks against concurrent ``CREATE INDEX CONCURRENTLY``).
+    """
+    lock_key = _advisory_key(tenant_schema, bank_id)
+    if conn.is_in_transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+        yield
+        return
+
+    while True:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            acquired = bool(
+                await conn.fetchval(
+                    "SELECT pg_try_advisory_xact_lock($1, $2)",
+                    _ADVISORY_CLASS_ID,
+                    lock_key,
+                )
+            )
+        except BaseException:
+            if not conn.is_closed():
+                await tx.rollback()
+            raise
+        if acquired:
+            try:
+                yield
+            except BaseException:
+                if not conn.is_closed():
+                    await tx.rollback()
+                raise
+            await tx.commit()
+            return
+        await tx.rollback()
+        await asyncio.sleep(_ADVISORY_LOCK_POLL_INTERVAL_SECS)
+
+
+@asynccontextmanager
 async def bank_advisory_lock(
     conn: asyncpg.Connection,
     tenant_schema: str,
     bank_id: str,
 ) -> AsyncIterator[None]:
-    """Serialize DDL/lifecycle operations for ``(tenant_schema, bank_id)``.
+    """Serialize DDL/evolution operations for ``(tenant_schema, bank_id)`` on dedicated connections.
 
     Uses ``pg_advisory_xact_lock`` when ``conn`` is already inside a transaction and
-    non-blocking ``pg_try_advisory_lock`` polling otherwise so autocommit callers do
-    not hold snapshots while waiting (preventing deadlocks with ``CREATE INDEX CONCURRENTLY``).
+    non-blocking ``pg_try_advisory_lock`` polling otherwise so autocommit callers running
+    ``CREATE INDEX CONCURRENTLY`` do not hold snapshots while waiting.
 
-    Because upstream ``PostgreSQLBackend`` disables ``pg_advisory_unlock_all()`` on pool
-    release, any cancellation during lock probing or failure to unlock terminates ``conn``
-    so a session-level advisory lock can never leak back into a connection pool.
+    Any failure/cancellation during lock probing or unlock terminates ``conn`` so a
+    session-level advisory lock can never leak.
     """
     lock_key = _advisory_key(tenant_schema, bank_id)
     if conn.is_in_transaction():
@@ -108,10 +154,11 @@ async def bank_advisory_lock(
                         lock_key,
                     )
                 )
-            except asyncio.CancelledError:
-                # Server may have granted the lock right before cancellation; drop the socket
-                # so PostgreSQL releases it and pooled callers never reuse a locked connection.
-                conn.terminate()
+            except BaseException:
+                # Server may have granted the lock right before cancellation/timeout; drop the
+                # socket so PostgreSQL releases it immediately.
+                if not conn.is_closed():
+                    conn.terminate()
                 raise
             if acquired:
                 break
@@ -120,7 +167,16 @@ async def bank_advisory_lock(
     finally:
         if acquired and not conn.is_closed():
             try:
-                await conn.execute("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+                unlocked = bool(
+                    await conn.fetchval("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+                )
+                if not unlocked:
+                    logger.warning(
+                        "pg_advisory_unlock returned false for (%s, %s); terminating connection",
+                        tenant_schema,
+                        bank_id,
+                    )
+                    conn.terminate()
             except BaseException as exc:
                 logger.warning(
                     "Failed to release shard advisory lock for (%s, %s); terminating connection",
@@ -960,12 +1016,8 @@ async def provision_bank_tables(
                 concurrently=False,
             )
 
-    async with bank_advisory_lock(conn, schema, route.bank_id):
-        if conn.is_in_transaction():
-            await _provision()
-        else:
-            async with conn.transaction():
-                await _provision()
+    async with bank_xact_advisory_lock(conn, schema, route.bank_id):
+        await _provision()
 
 
 async def drop_bank_tables(

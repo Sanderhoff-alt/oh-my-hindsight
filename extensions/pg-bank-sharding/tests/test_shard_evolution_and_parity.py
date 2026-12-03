@@ -105,6 +105,12 @@ def test_shard_steps_registry_invariants_and_validation() -> None:
     """Verify production SHARD_STEPS is strictly linear and invalid step sequences fail fast."""
     validated = validate_shard_steps(SHARD_STEPS)
     assert latest_shard_schema_version() == len(validated)
+    known_upstream_revs = {rev.revision for rev in _load_upstream_script_directory().walk_revisions()}
+    for step in validated:
+        assert step.upstream_revision in known_upstream_revs, (
+            f"SHARD_STEPS v{step.version} ({step.name!r}) references unknown upstream_revision "
+            f"{step.upstream_revision!r} not found in hindsight_api/alembic/versions"
+        )
 
     async def _noop(_conn: asyncpg.Connection, _route: BankRoute) -> None:
         return None

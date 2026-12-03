@@ -93,9 +93,15 @@ def latest_shard_schema_version(steps: Sequence[ShardStep] | None = None) -> int
     return validated[-1].version if validated else 0
 
 
-@functools.lru_cache(maxsize=1)
+_CACHED_SCRIPT_DIR: Any | None = None
+_CACHED_KNOWN_REVS: frozenset[str] | None = None
+
+
 def _upstream_alembic_script_directory() -> Any | None:
     """Return Alembic ``ScriptDirectory`` for upstream ``hindsight_api``, or None if unavailable."""
+    global _CACHED_SCRIPT_DIR
+    if _CACHED_SCRIPT_DIR is not None:
+        return _CACHED_SCRIPT_DIR
     try:
         import hindsight_api
         from alembic.config import Config
@@ -106,18 +112,22 @@ def _upstream_alembic_script_directory() -> Any | None:
             return None
         cfg = Config()
         cfg.set_main_option("script_location", str(alembic_dir).replace("%", "%%"))
-        return ScriptDirectory.from_config(cfg)
+        _CACHED_SCRIPT_DIR = ScriptDirectory.from_config(cfg)
+        return _CACHED_SCRIPT_DIR
     except Exception:
         return None
 
 
-@functools.lru_cache(maxsize=1)
 def _known_upstream_revisions() -> frozenset[str]:
     """Return all revision IDs present in upstream ``hindsight_api``'s Alembic graph."""
+    global _CACHED_KNOWN_REVS
+    if _CACHED_KNOWN_REVS is not None:
+        return _CACHED_KNOWN_REVS
     script_dir = _upstream_alembic_script_directory()
     if script_dir is None:
         return frozenset()
-    return frozenset(script.revision for script in script_dir.walk_revisions())
+    _CACHED_KNOWN_REVS = frozenset(script.revision for script in script_dir.walk_revisions())
+    return _CACHED_KNOWN_REVS
 
 
 @functools.lru_cache(maxsize=64)
@@ -141,7 +151,8 @@ def initial_shard_schema_version_for_revisions(
     """Compute the longest contiguous ShardStep prefix already satisfied by ``current_revisions``.
 
     - When ``current_revisions`` is ``None`` (e.g. target schema has no ``alembic_version``
-      table), falls back to :func:`latest_shard_schema_version`.
+      table) or upstream's Alembic graph cannot be loaded, falls back to
+      :func:`latest_shard_schema_version`.
     - When ``current_revisions`` contains revisions known to upstream's Alembic graph, only
       the contiguous prefix of steps whose ``upstream_revision`` is reachable is satisfied.
     - During a rolling upgrade where the DB is already at a newer revision unknown to this
@@ -151,7 +162,7 @@ def initial_shard_schema_version_for_revisions(
     validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
     if not validated:
         return 0
-    if current_revisions is None:
+    if current_revisions is None or _upstream_alembic_script_directory() is None:
         return validated[-1].version
 
     normalized = [r.strip() for r in current_revisions if r and r.strip()]

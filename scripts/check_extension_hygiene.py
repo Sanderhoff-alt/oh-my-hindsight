@@ -695,7 +695,7 @@ def _check_rolling_upgrade_safety(
     if upgrade_fn is None:
         return []
 
-    # Traverse upgrade() and any module-level helpers reachable from it (never downgrade()).
+    # Traverse upgrade() and any module-level helpers reachable from it (direct calls or callbacks, never downgrade()).
     reachable_fns: list[ast.FunctionDef] = []
     queue: list[ast.FunctionDef] = [upgrade_fn]
     visited: set[str] = {"upgrade"}
@@ -703,8 +703,8 @@ def _check_rolling_upgrade_safety(
         fn = queue.pop(0)
         reachable_fns.append(fn)
         for sub in ast.walk(fn):
-            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
-                callee = sub.func.id
+            if isinstance(sub, ast.Name):
+                callee = sub.id
                 if callee != "downgrade" and callee not in visited and callee in top_fns:
                     visited.add(callee)
                     queue.append(top_fns[callee])
