@@ -16,11 +16,11 @@ Deployments select **packages** via a single source-of-truth switch rather than 
 OMH_ENABLED_EXTENSIONS=auth,billing,audit
 ```
 
-- **Declarative manifest**: Each Python extension package registers an `ExtensionPackageManifest` via `entry_points` (`"oh_my_hindsight.extensions"`), declaring its `id`, every backend extension class (`http`, `operation_validator`, `model_call`, etc.), optional migration metadata (`migration_versions`, `migration_script_location`, `migration_schema`, `migration_hook`), `has_ui`, `requires` (package dependencies), and `required_envs`.
-- **Pre-flight bootstrap (`omh-bootstrap`)**: Runs before `exec hindsight-api` / `exec hindsight-worker`:
+- **Declarative manifest**: Each Python extension package registers an `ExtensionPackageManifest` via `entry_points` (`"oh_my_hindsight.extensions"`), declaring its `id`, every backend extension class (`http`, `operation_validator`, `llm_request`, `model_call`, etc.), optional `file_parsers` factories/classes, optional migration metadata (`migration_versions`, `migration_script_location`, `migration_schema`, `migration_hook`), `has_ui`, `requires` (package dependencies), and `required_envs`.
+- **Pre-flight bootstrap (`omh-bootstrap`)**: Runs before `exec hindsight-api` / `exec omh-worker` (via `docker/omh-bin/hindsight-worker`):
   1. Loads `.env` (`load_dotenv_for_entrypoint()`) and reads `OMH_ENABLED_EXTENSIONS`.
   2. Fails fast if any package is missing, dependencies (`requires`) are unsatisfied, required env vars are absent, >1 package claims `TenantExtension` or `MemoriesExtension`, or `.env` mixes manual `HINDSIGHT_API_*_EXTENSION` overrides with `OMH_ENABLED_EXTENSIONS` (which `load_dotenv(..., override=True)` would otherwise clobber).
-  3. Expands each active extension point into `HINDSIGHT_API_<TYPE>_EXTENSION` (direct class for 1 target, `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS` for $\ge 2$ targets), automatically injects `OmhLifecycleBridgeHttpExtension` into `http` when any active package declares migrations or uses `operation_validator`/`memory_defense`, and passes the resolved environment via `os.execvpe`.
+  3. Expands each active extension point into `HINDSIGHT_API_<TYPE>_EXTENSION` (direct class for 1 target, `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS` for $\ge 2$ targets), automatically injects `OmhLifecycleBridgeHttpExtension` into `http` when any active package declares migrations, `file_parsers`, or uses `operation_validator`/`memory_defense`, and passes the resolved environment via `os.execvpe`.
 - **Frontend alignment**: Control Plane reads the same `OMH_ENABLED_EXTENSIONS` (or a dataplane discovery endpoint backed by it), ensuring backend hooks and UI tabs toggle atomically.
 
 ## 3. Backend Composition (`hindsight-ext-composite`)
@@ -36,11 +36,12 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
    - `on_*_complete`: Broadcast to all children.
    - `filter_*`: Pipeline output of each child into the next.
 4. **`MemoryDefenseExtension`**: Pipeline `screen()`; short-circuit on `block`, pass redacted `content` to the next child on `redact`.
-5. **`ModelCallExtension`**: Fan-out `record()` and `record_operation()` to all children.
-6. **Context & Lifecycle**: `set_context()`, `on_startup()`, and `on_shutdown()` forward to every child. `OmhLifecycleBridgeHttpExtension` runs manifest-declared migrations after `MemoryEngine.initialize()` (so embedded `pg0` is already running) and bridges `on_startup()` / `on_shutdown()` to `OperationValidatorExtension` and `MemoryDefenseExtension` in the API process; composite wrappers keep `alembic_version_locations()` returning `[]`.
-7. **Config isolation**: Each sub-extension should read its own custom env prefix (e.g., `EXT_BILLING_*`) or a dedicated sub-prefix stripped by the composite.
-8. **Zero cross-extension imports (even in unified builds)**: Extension packages (`extensions/<pkg>/` and `control-plane/overlay/src/extensions/<pkg>/`) must never directly `import` another extension package (`hindsight_ext_<other>` or `@/extensions/<other>`). Even though all packages are bundled together in the unified image, runtime deployments can enable `OMH_ENABLED_EXTENSIONS=B` without `A` (bypassing `omh-bootstrap` activation, `requires`, env, and migration checks if `B` imports `A` directly) and future distributions may prune or split individual extension directories. Declare runtime dependencies via `manifest.requires` and collaborate through extension-point pipelines, shared core/composition SDKs, or HTTP/data contracts instead.
-9. **Deterministic execution ordering & side-effect hygiene**: Because pipelines (`validate_*`, `filter_*`, `screen()`) are order-sensitive, `omh-bootstrap` orders active packages by `manifest.requires` topological sort first and preserves the declared order in `OMH_ENABLED_EXTENSIONS` on ties. Keep `precheck` / `validate_*` free of irreversible side effects (e.g., billing deductions or audit commits) and defer state-mutating commits to `on_*_complete` so later validators rejecting a request never leave partial side effects.
+5. **`LLMRequestExtension`**: Sequential override resolution merging `llm`, `api_key`, and `headers` across children (`CompositeLLMRequestExtension`).
+6. **`ModelCallExtension`**: Fan-out `record()` and `record_operation()` to all children.
+7. **Context, Lifecycle & `file_parsers`**: `set_context()`, `on_startup()`, and `on_shutdown()` forward to every child. `OmhLifecycleBridgeHttpExtension` wraps `MemoryEngine.initialize()` (with `on_startup()` as an idempotent fallback) to run manifest-declared migrations and register `file_parsers` onto `memory._parser_registry` before background pollers start, bridges `on_startup()` / `on_shutdown()` to `OperationValidatorExtension` and `MemoryDefenseExtension` in the API process, and closes registered `file_parsers` on shutdown; standalone workers use `omh-worker` (`docker/omh-bin/hindsight-worker`) to run file-parser extension migrations and register/close `file_parsers`. Composite wrappers keep `alembic_version_locations()` returning `[]`.
+8. **Config isolation**: Each sub-extension should read its own custom env prefix (e.g., `EXT_BILLING_*`) or a dedicated sub-prefix stripped by the composite.
+9. **Zero cross-extension imports (even in unified builds)**: Extension packages (`extensions/<pkg>/` and `control-plane/overlay/src/extensions/<pkg>/`) must never directly `import` another extension package (`hindsight_ext_<other>` or `@/extensions/<other>`). Even though all packages are bundled together in the unified image, runtime deployments can enable `OMH_ENABLED_EXTENSIONS=B` without `A` (bypassing `omh-bootstrap` activation, `requires`, env, and migration checks if `B` imports `A` directly) and future distributions may prune or split individual extension directories. Declare runtime dependencies via `manifest.requires` and collaborate through extension-point pipelines, shared core/composition SDKs, or HTTP/data contracts instead.
+10. **Deterministic execution ordering & side-effect hygiene**: Because pipelines (`validate_*`, `filter_*`, `screen()`) are order-sensitive, `omh-bootstrap` orders active packages by `manifest.requires` topological sort first and preserves the declared order in `OMH_ENABLED_EXTENSIONS` on ties. Keep `precheck` / `validate_*` free of irreversible side effects (e.g., billing deductions or audit commits) and defer state-mutating commits to `on_*_complete` so later validators rejecting a request never leave partial side effects.
 
 ## 4. Database Selection & Auto-Migration Rules
 
@@ -66,6 +67,6 @@ Sharing Hindsight's `alembic_version` table breaks when switching packages (e.g.
 
 ## 6. Unified Packaging Checklist
 
-1. Package all standalone Python extensions + `hindsight-ext-composite` (including `omh-bootstrap`) into the unified API image.
-2. Assemble the unified Control Plane image (`apply-overlay.sh` -> `pnpm build`).
+1. Package all standalone Python extensions + `hindsight-ext-composite` (including `omh-bootstrap` and `omh-worker`) into the unified API image.
+2. Assemble the unified Control Plane image (`apply-overlay.sh` -> `npm run build`).
 3. Activate the desired extension packages at runtime via `OMH_ENABLED_EXTENSIONS` (validated and expanded automatically by `omh-bootstrap`).

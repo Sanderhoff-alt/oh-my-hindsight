@@ -14,12 +14,13 @@
   - `CompositeLLMRequestExtension`：按顺序合并 `llm`、`api_key` 与 `headers` 覆盖配置。
   - `CompositeModelCallExtension`：同步扇出 `record()` 与 `record_operation()`。
   - 所有组合包装器均透传 `set_context()`、`on_startup()` 与 `on_shutdown()`，且 `alembic_version_locations()` 固定返回 `[]`。
-- **包清单与启动引导** (`omh-bootstrap`)：
-  - 从 `oh_my_hindsight.extensions` entry points 发现 `ExtensionPackageManifest`（支持可选 `migration_versions`、`migration_script_location`、`migration_schema` 与 `migration_hook`）。
+- **包清单与启动引导** (`omh-bootstrap`、`omh-worker`)：
+  - 从 `oh_my_hindsight.extensions` entry points 发现 `ExtensionPackageManifest`（支持可选 `file_parsers`、`migration_versions`、`migration_script_location`、`migration_schema` 与 `migration_hook`）。
   - 加载 `.env`（`override=True`）并校验 `OMH_ENABLED_EXTENSIONS`（缺失包、`requires` 依赖、`required_envs`、`TenantExtension`/`MemoriesExtension` 互斥、`.env` 中混用 `HINDSIGHT_API_*_EXTENSION` 冲突检查）。
-  - 自动展开为单目标直连或 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`，当激活包声明了迁移或使用 `operation_validator`/`memory_defense` 时自动注入 `OmhLifecycleBridgeHttpExtension`，并执行 `os.execvpe`。
+  - 自动展开为单目标直连或 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`，当激活包声明了迁移、`file_parsers` 或使用 `operation_validator`/`memory_defense` 时自动注入 `OmhLifecycleBridgeHttpExtension`，并执行 `os.execvpe`。
+  - `omh-worker`（`hindsight_ext_composite.worker:main`，由 `docker/omh-bin/hindsight-worker` 桥接）在 `hindsight_api.worker.main:main()` 外层包装 `MemoryEngine.initialize()` / `close()`，确保独立 Worker 在轮询启动前执行 `file_parsers` 扩展迁移并注册/关闭声明的 `file_parsers`。
 - **后置 `pg0` 生命周期桥与独立迁移助手**（`OmhLifecycleBridgeHttpExtension`、`run_extension_migrations()`）：
-  - 在 HTTP lifespan `on_startup()`（即 `MemoryEngine.initialize()` 与 `pg0` 启动之后）按依赖拓扑序统一执行各包声明的迁移，并将 `on_startup()`/`on_shutdown()` 桥接转发至 `OperationValidatorExtension` 与 `MemoryDefenseExtension`。
+  - 在 `get_router()` 中包装 `memory.initialize`，使各包声明的迁移与 `file_parsers` 注册紧随核心 `MemoryEngine.initialize()`（及 `pg0` 启动）之后、后台轮询器启动之前按依赖拓扑序完成（`on_startup()` 保留幂等兜底），并将 `on_startup()`/`on_shutdown()` 桥接转发至 `OperationValidatorExtension` 与 `MemoryDefenseExtension`，同时在 `on_shutdown()` 释放已注册的 `file_parsers`。
   - 优先读取 `EXT_<PKG>_MIGRATION_DATABASE_URL` / `EXT_<PKG>_DATABASE_URL`，未配置时回退至 `HINDSIGHT_API_MIGRATION_DATABASE_URL` / `HINDSIGHT_API_DATABASE_URL`。
   - 非 PostgreSQL 方言立即报错（快速失败）。
   - 通过 `asyncio.to_thread()` 运行 Alembic，使用独立版本表 `alembic_version_ext_<pkg>`，并通过双参数 PG 咨询锁 `(0x4F4D48, objid)` 协调多副本并发启动。

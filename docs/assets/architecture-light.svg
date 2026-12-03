@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" width="960" height="380" role="img" aria-label="oh-my-hindsight System Architecture">
+  <defs>
+    <marker id="ar-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#A1A1AA"/>
+    </marker>
+    <marker id="ar-hi-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#52525B"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="380" rx="14" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="10.5" font-weight="500" letter-spacing="1" fill="#71717A">
+    <text x="114" y="30" text-anchor="middle">INGRESS &amp; UI</text>
+    <text x="364" y="30" text-anchor="middle">RUNTIME CORE &amp; COMPOSITE</text>
+    <text x="624" y="30" text-anchor="middle">DOMAIN EXTENSIONS</text>
+    <text x="854" y="30" text-anchor="middle">DATA &amp; SERVICES</text>
+  </g>
+
+  <line x1="220" y1="44" x2="220" y2="358" stroke="#E4E4E7" stroke-width="1"/>
+  <line x1="506" y1="44" x2="506" y2="358" stroke="#E4E4E7" stroke-width="1"/>
+  <line x1="748" y1="44" x2="748" y2="358" stroke="#E4E4E7" stroke-width="1"/>
+
+  <!-- Col 1 -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif">
+    <rect x="24" y="60" width="176" height="78" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <text x="112" y="94" text-anchor="middle" font-size="13.5" font-weight="600" fill="#09090B">Clients &amp; SDKs</text>
+    <text x="112" y="114" text-anchor="middle" font-size="11.5" fill="#52525B">REST · MCP · Web UI</text>
+
+    <rect x="24" y="186" width="176" height="114" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <rect x="36" y="198" width="66" height="19" rx="4" fill="#F4F4F5" stroke="#E4E4E7"/>
+    <text x="69" y="211" text-anchor="middle" font-size="9.5" font-weight="500" letter-spacing="0.5" fill="#52525B">OVERLAY</text>
+    <text x="112" y="242" text-anchor="middle" font-size="13.5" font-weight="600" fill="#09090B">Control Plane</text>
+    <text x="112" y="262" text-anchor="middle" font-size="11.5" fill="#52525B">Seam Patches</text>
+    <text x="112" y="280" text-anchor="middle" font-size="11.5" fill="#71717A">Gated /api/ext/*</text>
+  </g>
+
+  <!-- Col 2 -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif">
+    <rect x="242" y="60" width="242" height="66" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <text x="363" y="88" text-anchor="middle" font-size="13.5" font-weight="600" fill="#09090B">omh-bootstrap / omh-worker</text>
+    <text x="363" y="108" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#52525B">OMH_ENABLED_EXTENSIONS</text>
+
+    <rect x="242" y="150" width="242" height="84" rx="10" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.2"/>
+    <circle cx="260" cy="169" r="3.2" fill="#059669"/>
+    <text x="270" y="172.5" font-size="9.5" font-weight="600" letter-spacing="0.6" fill="#52525B">UNMODIFIED SUBMODULE</text>
+    <text x="363" y="201" text-anchor="middle" font-size="14.5" font-weight="600" fill="#09090B">Hindsight v1.3.0 Core</text>
+    <text x="363" y="220" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">upstream/hindsight/</text>
+
+    <rect x="242" y="258" width="242" height="90" rx="10" fill="#FFFFFF" stroke="#D4D4D8"/>
+    <text x="363" y="286" text-anchor="middle" font-size="13.5" font-weight="600" fill="#09090B">hindsight-ext-composite</text>
+    <text x="363" y="308" text-anchor="middle" font-size="11.5" fill="#52525B">6 Composites · file_parsers</text>
+    <text x="363" y="326" text-anchor="middle" font-size="11.5" fill="#71717A">Lifecycle Bridge · PG Migrations</text>
+  </g>
+
+  <!-- Col 3 -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif">
+    <rect x="526" y="74" width="202" height="114" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <rect x="538" y="86" width="136" height="19" rx="4" fill="#F4F4F5" stroke="#E4E4E7"/>
+    <text x="606" y="99" text-anchor="middle" font-size="9.5" font-weight="500" letter-spacing="0.4" fill="#52525B">MEMORIES · EXCLUSIVE</text>
+    <text x="627" y="131" text-anchor="middle" font-size="14" font-weight="600" fill="#09090B">pg-bank-sharding</text>
+    <text x="627" y="151" text-anchor="middle" font-size="11.5" fill="#52525B">Per-bank PG Shards</text>
+    <text x="627" y="169" text-anchor="middle" font-size="11.5" fill="#71717A">Template-Diff &amp; CLI</text>
+
+    <rect x="526" y="216" width="202" height="114" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <rect x="538" y="228" width="122" height="19" rx="4" fill="#F4F4F5" stroke="#E4E4E7"/>
+    <text x="599" y="241" text-anchor="middle" font-size="9.5" font-weight="500" letter-spacing="0.4" fill="#52525B">HTTP · FILE_PARSER</text>
+    <text x="627" y="273" text-anchor="middle" font-size="14" font-weight="600" fill="#09090B">voice-memory</text>
+    <text x="627" y="293" text-anchor="middle" font-size="11.5" fill="#52525B">Qianfan ASR Parser</text>
+    <text x="627" y="311" text-anchor="middle" font-size="11.5" fill="#71717A">/ext/voice &amp; OTel</text>
+  </g>
+
+  <!-- Col 4 -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif">
+    <rect x="768" y="80" width="168" height="102" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <text x="852" y="114" text-anchor="middle" font-size="13.5" font-weight="600" fill="#09090B">PostgreSQL / pg0</text>
+    <text x="852" y="136" text-anchor="middle" font-size="11.5" fill="#52525B">Core Tenant Schemas</text>
+    <text x="852" y="155" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#18181B">_omh_* Schemas</text>
+
+    <rect x="768" y="222" width="168" height="102" rx="10" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <text x="852" y="256" text-anchor="middle" font-size="13.5" font-weight="600" fill="#09090B">External &amp; Metrics</text>
+    <text x="852" y="278" text-anchor="middle" font-size="11.5" fill="#52525B">Qianfan ASR API</text>
+    <text x="852" y="297" text-anchor="middle" font-size="11.5" fill="#71717A">Prometheus · Grafana</text>
+  </g>
+
+  <!-- Clean orthogonal connectors -->
+  <g fill="none" stroke="#D4D4D8" stroke-width="1.3" marker-end="url(#ar-l)">
+    <path d="M 112 138 L 112 182"/>
+    <path d="M 200 94 L 238 94"/>
+    <path d="M 200 243 L 220 243 L 220 192 L 238 192"/>
+    <path d="M 363 126 L 363 146" stroke="#71717A" marker-end="url(#ar-hi-l)"/>
+    <path d="M 363 234 L 363 254" stroke="#71717A" marker-end="url(#ar-hi-l)"/>
+    <path d="M 484 294 L 506 294 L 506 131 L 522 131"/>
+    <path d="M 484 310 L 522 310"/>
+    <path d="M 728 131 L 764 131"/>
+    <path d="M 728 256 L 748 256 L 748 156 L 764 156"/>
+    <path d="M 728 282 L 764 282"/>
+  </g>
+</svg>

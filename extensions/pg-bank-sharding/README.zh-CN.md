@@ -25,6 +25,7 @@ EXT_PG_BANK_SHARDING_MODE=all_new   # none | all_new | allowlist
 - `pg-bank-sharding-admin migrate`：执行核心迁移、扩展迁移及分表模板增量同步
 - `pg-bank-sharding-admin rename-bank --from <old> --to <new>`：重命名共享或分表 Bank 并同步路由表
 - `pg-bank-sharding-admin reembed --schema <schema>`：对核心表与各 `<prefix>_memory_units` 分表执行在线 `embedding_next` 重嵌入
+- `pg-bank-sharding-admin repair-vector-indexes [--schema <schema>]`：以 `CONCURRENTLY` 补建缺失或刚达阈值的分表向量索引
 
 ## 文档
 
