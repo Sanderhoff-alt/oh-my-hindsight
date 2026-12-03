@@ -562,9 +562,9 @@ async def reconcile_schema_templates_and_shards(
                 bank_id = route.bank_id
                 needs_fts = await run_ignoring_missing_table(
                     conn,
-                    lambda p=prefix, b=bank_id: ensure_shard_text_search_reconciled(
+                    lambda s=schema, p=prefix, b=bank_id: ensure_shard_text_search_reconciled(
                         conn,
-                        schema,
+                        s,
                         p,
                         bank_id=b,
                         text_search_extension=text_search_extension,
