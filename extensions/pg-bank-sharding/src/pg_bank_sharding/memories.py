@@ -518,14 +518,21 @@ class ShardedPostgresMemories(MemoriesExtension):
         backend = await self._ensure_core_backend()
         async with acquire_with_retry(backend) as core_conn:
             raw_core = _unwrap_asyncpg_conn(core_conn)
-            async with bank_xact_advisory_lock(raw_core, tenant_schema, bank_id):
-                async with self._acquire_route_conn(raw_core) as rconn:
+            async with self._acquire_route_conn(raw_core) as rconn:
+                same_conn = rconn is raw_core
+                should_delete_route = False
+                async with bank_xact_advisory_lock(raw_core, tenant_schema, bank_id):
                     route = await self._route_store.get_route(rconn, tenant_schema, bank_id, use_cache=False)
                     if route is None:
                         self._route_store.cache.invalidate(tenant_schema, bank_id)
                         return
                     if route.is_sharded and route.table_prefix:
                         await drop_bank_tables(raw_core, tenant_schema, route.table_prefix)
+                    if same_conn:
+                        await self._route_store.delete_route(rconn, tenant_schema, bank_id)
+                    else:
+                        should_delete_route = True
+                if should_delete_route:
                     await self._route_store.delete_route(rconn, tenant_schema, bank_id)
 
     # ------------------------------------------------------------------ retain & writes

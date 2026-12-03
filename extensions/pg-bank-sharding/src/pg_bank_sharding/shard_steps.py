@@ -136,6 +136,8 @@ def _ancestors_for_revision(rev: str) -> tuple[frozenset[str], bool]:
     script_dir = _upstream_alembic_script_directory()
     if script_dir is None:
         return frozenset({rev}), False
+    if rev not in _known_upstream_revisions():
+        return frozenset({rev}), True
     try:
         revs = frozenset(script.revision for script in script_dir.iterate_revisions(rev, "base"))
         return revs | {rev}, False

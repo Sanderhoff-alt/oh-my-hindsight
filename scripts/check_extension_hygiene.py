@@ -518,7 +518,7 @@ def _strip_sql_comments(sql: str) -> str:
 
 def _strip_sql_comments_and_literals(sql: str) -> str:
     return _SQL_COMMENT_OR_LITERAL_RE.sub(
-        lambda m: "''" if m.group("str") is not None else "",
+        lambda m: "''" if m.group("str") is not None else " ",
         sql,
     )
 
