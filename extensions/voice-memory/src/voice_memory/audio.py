@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import struct
 import wave
 from dataclasses import dataclass
 
@@ -87,9 +88,64 @@ def supports_audio_input(filename: str, content_type: str | None = None) -> bool
     ext = os.path.splitext(filename)[1].lower()
     if ext in SUPPORTED_AUDIO_EXTENSIONS:
         return True
+    if ext in UNSUPPORTED_MEDIA_EXTENSIONS:
+        return False
     if content_type:
         mime = content_type.split(";", 1)[0].strip().lower()
         return mime in SUPPORTED_AUDIO_CONTENT_TYPES
+    return False
+
+
+def _sniff_supported_audio_format(file_data: bytes) -> str | None:
+    """Detect supported audio container/stream format from bytes when filename lacks an audio extension."""
+    if len(file_data) >= 12 and file_data[:4] == b"RIFF" and file_data[8:12] == b"WAVE":
+        return "wav"
+    if len(file_data) >= 12 and file_data[4:8] == b"ftyp" and file_data[8:12] in _ACCEPTED_M4A_BRANDS:
+        return "m4a"
+    if not file_data.startswith(_DISALLOWED_NON_MP3_MAGICS) and (
+        file_data.startswith(b"ID3")
+        or (len(file_data) >= 2 and file_data[0] == 0xFF and (file_data[1] & 0xE0) == 0xE0)
+    ):
+        return "mp3"
+    return None
+
+
+def _iter_bmff_boxes(data: bytes, start: int, end: int):
+    """Yield ``(box_type, body_start, box_end)`` for ISO BMFF / QuickTime boxes in ``[start, end)``."""
+    offset = start
+    while offset + 8 <= end:
+        size, box_type = struct.unpack_from(">I4s", data, offset)
+        header_size = 8
+        if size == 1:
+            if offset + 16 > end:
+                break
+            (size,) = struct.unpack_from(">Q", data, offset + 8)
+            header_size = 16
+        elif size == 0:
+            size = end - offset
+        if size < header_size or offset + size > end:
+            break
+        yield box_type, offset + header_size, offset + size
+        offset += size
+
+
+def _has_m4a_video_track(file_data: bytes) -> bool:
+    """Walk ISO BMFF / QuickTime metadata boxes (skipping ``mdat``) to detect any ``vide`` handler."""
+    total = len(file_data)
+    for top_type, moov_start, moov_end in _iter_bmff_boxes(file_data, 0, total):
+        if top_type != b"moov":
+            continue
+        for moov_child, trak_start, trak_end in _iter_bmff_boxes(file_data, moov_start, moov_end):
+            if moov_child != b"trak":
+                continue
+            for trak_child, mdia_start, mdia_end in _iter_bmff_boxes(file_data, trak_start, trak_end):
+                if trak_child != b"mdia":
+                    continue
+                for mdia_child, hdlr_start, hdlr_end in _iter_bmff_boxes(file_data, mdia_start, mdia_end):
+                    if mdia_child == b"hdlr" and hdlr_end - hdlr_start >= 12:
+                        # FullBox: 4B version+flags, 4B pre_defined/component_type (0 or 'mhlr'), 4B handler_type
+                        if file_data[hdlr_start + 8 : hdlr_start + 12] == b"vide":
+                            return True
     return False
 
 
@@ -152,11 +208,12 @@ def _inspect_m4a(file_data: bytes, filename: str) -> AudioMetadata:
             f"Unsupported container brand {brand.decode('latin-1', 'replace')!r} in '{filename}'; "
             "pure M4A audio required"
         )
-    if b"hdlr\x00\x00\x00\x00\x00\x00\x00\x00vide" in file_data:
+    if _has_m4a_video_track(file_data):
         raise RuntimeError(f"Video track is not supported inside M4A container '{filename}'")
 
+    hint_name = filename if filename.lower().endswith(".m4a") else f"{filename}.m4a"
     try:
-        tag = TinyTag.get(file_obj=io.BytesIO(file_data), filename=filename, tags=False, duration=True, image=False)
+        tag = TinyTag.get(file_obj=io.BytesIO(file_data), filename=hint_name, tags=False, duration=True, image=False)
     except TinyTagException as exc:
         raise RuntimeError(f"Corrupt or invalid M4A file '{filename}': {exc}") from exc
 
@@ -179,14 +236,14 @@ def _inspect_mp3(file_data: bytes, filename: str) -> AudioMetadata:
     ):
         raise RuntimeError(f"Invalid MP3 content or spoofed extension for '{filename}'")
 
+    hint_name = filename if filename.lower().endswith(".mp3") else f"{filename}.mp3"
     try:
-        tag = TinyTag.get(file_obj=io.BytesIO(file_data), filename=filename, tags=False, duration=True, image=False)
+        tag = TinyTag.get(file_obj=io.BytesIO(file_data), filename=hint_name, tags=False, duration=True, image=False)
     except TinyTagException as exc:
         raise RuntimeError(f"Corrupt or invalid MP3 file '{filename}': {exc}") from exc
 
     if (
-        getattr(tag, "mime_type", None) not in (None, "audio/mpeg")
-        or not tag.duration
+        not tag.duration
         or tag.duration <= 0
         or not tag.samplerate
         or tag.samplerate <= 0
@@ -227,6 +284,8 @@ def inspect_audio(
         )
 
     fmt = SUPPORTED_AUDIO_EXTENSIONS.get(ext)
+    if fmt is None:
+        fmt = _sniff_supported_audio_format(file_data)
     if fmt is None:
         media_hint = _looks_like_unsupported_media_bytes(file_data)
         if media_hint is not None:

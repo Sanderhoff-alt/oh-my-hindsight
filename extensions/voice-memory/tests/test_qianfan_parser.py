@@ -7,6 +7,7 @@ import base64
 import json
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import httpx
 import pytest
@@ -347,6 +348,63 @@ async def test_parser_factory_allows_missing_key_on_api_and_exports_otel(
     assert 'le="1.0"' in output
     assert 'le="2.5"' in output
     assert "voice_memory_asr_audio_duration_seconds_total" in output
-
     mp.shutdown()
+
+
+async def test_parser_shields_success_settlement_on_cancellation(migrated_db_url: str) -> None:
+    repo = AsrUsageRepository(config=VoiceMemoryConfig(database_url=migrated_db_url))
+    bank_internal_id = uuid.uuid4()
+    token = _job_bank.set(_JobBank(bank_id="shield-bank", internal_id=str(bank_internal_id)))
+    settle_started = asyncio.Event()
+    allow_settle_finish = asyncio.Event()
+    orig_settle = repo.settle_attempt
+
+    async def delayed_settle(*args: Any, **kwargs: Any) -> bool:
+        settle_started.set()
+        await allow_settle_finish.wait()
+        return await orig_settle(*args, **kwargs)
+
+    repo.settle_attempt = delayed_settle  # type: ignore[method-assign]
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "error_code": 0,
+                "result": ["Shielded transcript"],
+                "audio_duration": 1500,
+                "detailed_result": [{"corpus_no": "req-shield-1", "res": ["Shielded transcript"]}],
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+    parser = QianfanASRParser(
+        config=VoiceMemoryConfig(qianfan_api_key="k", database_url=migrated_db_url),
+        repository=repo,
+        http_client=client,
+    )
+    try:
+        task = asyncio.create_task(parser.convert(make_wav_bytes(), "shield.wav"))
+        await settle_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Shielded settlement task is still strongly referenced and finishes cleanly when DB responds.
+        allow_settle_finish.set()
+        await parser.close()
+
+        listed = await repo.list_usage(
+            tenant_schema="public",
+            bank_id="shield-bank",
+            bank_internal_id=bank_internal_id,
+        )
+        assert listed.total == 1
+        assert listed.items[0].status == "succeeded"
+        assert listed.items[0].provider_audio_ms == 1500
+        assert listed.items[0].provider_request_id == "req-shield-1"
+    finally:
+        _job_bank.reset(token)
+        await client.aclose()
+        await repo.close()
     await parser.close()

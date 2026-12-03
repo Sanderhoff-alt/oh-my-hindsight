@@ -356,10 +356,24 @@ async def test_repository_shared_pool_and_retention_pruning(migrated_db_url: str
         assert repo_0.retention_days is None
         assert await repo_0.prune_expired(now=now) == 0
 
-        # retention_days=90 deletes only the 95-day row
+        # retention_days=90 deletes expired rows in bounded batches
+        for extra_idx in range(3):
+            await repo_0.insert_in_progress(
+                tenant_schema="public",
+                bank_id="prune-bank",
+                bank_internal_id=internal_id,
+                provider="qianfan",
+                model="qianfan-asr-v1",
+                started_at=now - timedelta(days=95, minutes=extra_idx + 1),
+                deadline_at=now - timedelta(days=95),
+                input_audio_ms=1000,
+            )
+
         assert repo_90.retention_days == 90
-        deleted = await repo_90.prune_expired(now=now)
-        assert deleted == 1
+        first_batch = await repo_90.prune_expired(now=now, batch_size=2, max_batches=1)
+        assert first_batch == 2
+        rest = await repo_90.prune_expired(now=now, batch_size=2)
+        assert rest == 2
 
         remaining = await repo_90.list_usage(
             tenant_schema="public",

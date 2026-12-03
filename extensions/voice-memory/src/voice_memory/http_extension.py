@@ -87,21 +87,27 @@ class VoiceMemoryHttpExtension(HttpExtension):
         memory: Any,
         bank_id: str,
         request_context: RequestContext,
-    ) -> tuple[str, UUID]:
-        """Authorize tenant + bank read and resolve the live ``banks.internal_id``."""
-        await memory.refuse_knowledge_bank(bank_id, request_context=request_context)
-        if await memory.get_bank_profile(bank_id, request_context=request_context) is None:
+    ) -> tuple[str, str, UUID]:
+        """Resolve bank alias, authorize tenant + bank read, and resolve the live ``banks.internal_id``."""
+        resolve_alias = getattr(memory, "resolve_bank_alias", None)
+        canonical_bank_id = (
+            await resolve_alias(bank_id, request_context=request_context)
+            if callable(resolve_alias)
+            else bank_id
+        )
+        await memory.refuse_knowledge_bank(canonical_bank_id, request_context=request_context)
+        if await memory.get_bank_profile(canonical_bank_id, request_context=request_context) is None:
             raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
         await memory._refuse_bank_wide_if_scoped(
-            bank_id,
+            canonical_bank_id,
             request_context,
             "read the bank's ASR usage",
         )
         tenant_schema = resolve_current_schema_name()
-        bank_internal_id = await resolve_bank_internal_id(memory, bank_id)
+        bank_internal_id = await resolve_bank_internal_id(memory, canonical_bank_id)
         if bank_internal_id is None:
             raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
-        return tenant_schema, bank_internal_id
+        return tenant_schema, canonical_bank_id, bank_internal_id
 
     def get_router(self, memory: Any) -> APIRouter:
         self._memory = memory
@@ -139,14 +145,14 @@ class VoiceMemoryHttpExtension(HttpExtension):
             try:
                 parsed_start = _parse_iso_datetime(start_date, "start_date")
                 parsed_end = _parse_iso_datetime(end_date, "end_date")
-                tenant_schema, bank_internal_id = await self._authorize_bank_usage_read(
+                tenant_schema, canonical_bank_id, bank_internal_id = await self._authorize_bank_usage_read(
                     memory,
                     bank_id,
                     request_context,
                 )
                 return await self._get_repository(memory).list_usage(
                     tenant_schema=tenant_schema,
-                    bank_id=bank_id,
+                    bank_id=canonical_bank_id,
                     bank_internal_id=bank_internal_id,
                     provider=provider,
                     model=model,
@@ -175,9 +181,9 @@ class VoiceMemoryHttpExtension(HttpExtension):
         async def api_asr_usage_stats(
             bank_id: str,
             request_context: Annotated[RequestContext, Depends(_get_request_context)],
-            period: Literal["1d", "7d", "30d"] = Query(
-                "7d",
-                description="Time period: 1d (by hour), 7d, or 30d (by day)",
+            period: Literal["1d", "7d", "30d"] | None = Query(
+                None,
+                description="Time period: 1d (by hour), 7d (default), or 30d (by day)",
             ),
             split_by: Literal["model", "provider"] | None = Query(
                 None,
@@ -190,26 +196,27 @@ class VoiceMemoryHttpExtension(HttpExtension):
                 parsed_start = _parse_iso_datetime(start_date, "start_date")
                 parsed_end = _parse_iso_datetime(end_date, "end_date")
                 if parsed_start is not None or parsed_end is not None:
-                    if period != "7d":
+                    if period is not None:
                         raise HTTPException(
                             status_code=422,
-                            detail="Cannot combine custom start_date/end_date with a non-default period.",
+                            detail="Cannot combine custom start_date/end_date with period.",
                         )
                     if parsed_start is not None and parsed_end is not None and parsed_start >= parsed_end:
                         raise HTTPException(
                             status_code=422,
                             detail="start_date must be earlier than end_date.",
                         )
-                tenant_schema, bank_internal_id = await self._authorize_bank_usage_read(
+                effective_period: Literal["1d", "7d", "30d"] = period or "7d"
+                tenant_schema, canonical_bank_id, bank_internal_id = await self._authorize_bank_usage_read(
                     memory,
                     bank_id,
                     request_context,
                 )
                 return await self._get_repository(memory).get_usage_stats(
                     tenant_schema=tenant_schema,
-                    bank_id=bank_id,
+                    bank_id=canonical_bank_id,
                     bank_internal_id=bank_internal_id,
-                    period=period,
+                    period=effective_period,
                     split_by=split_by,
                     start_date=parsed_start,
                     end_date=parsed_end,

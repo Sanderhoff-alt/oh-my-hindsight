@@ -71,6 +71,8 @@ def test_supports_audio_input() -> None:
     assert not supports_audio_input("report.pdf", "application/pdf")
     assert not supports_audio_input("notes.txt", "text/plain")
     assert not supports_audio_input("clip.mp4", "video/mp4")
+    assert not supports_audio_input("clip.mp4", "audio/mp4")
+    assert supports_audio_input("recording", "audio/wav")
 
 
 def test_inspect_audio_accepts_valid_wav_mp3_and_48khz_stereo_m4a() -> None:
@@ -137,3 +139,38 @@ def test_inspect_audio_rejects_unsupported_media_spoofing_truncation_and_limits(
         inspect_audio(wav_2s, "long.wav", max_audio_seconds=1)
     with pytest.raises(RuntimeError, match="500 MB limit"):
         inspect_audio(wav_2s, "huge.wav", max_file_bytes=100)
+
+
+def test_inspect_audio_sniffs_extensionless_and_bin_audio() -> None:
+    wav_meta = inspect_audio(make_wav_bytes(duration_seconds=0.5), "recording")
+    assert wav_meta.audio_format == "wav"
+    assert wav_meta.duration_ms == 500
+
+    mp3_meta = inspect_audio(make_mp3_bytes(4), "upload.bin")
+    assert mp3_meta.audio_format == "mp3"
+    assert mp3_meta.duration_ms > 0
+
+    m4a_meta = inspect_audio(make_m4a_bytes(duration_ms=1200), "upload.bin")
+    assert m4a_meta.audio_format == "m4a"
+    assert m4a_meta.duration_ms == 1200
+
+
+def test_inspect_m4a_rejects_quicktime_video_track_and_ignores_mdat_bytes() -> None:
+    base_m4a = make_m4a_bytes(duration_ms=1500)
+
+    # Bytes matching hdlr...vide inside mdat must NOT falsely trigger video-track rejection.
+    mdat_with_decoy = _atom(b"mdat", b"\x00" * 64 + b"hdlr\x00\x00\x00\x00\x00\x00\x00\x00vide" + b"\x00" * 64)
+    meta = inspect_audio(base_m4a + mdat_with_decoy, "decoy_mdat.m4a")
+    assert meta.audio_format == "m4a"
+    assert meta.duration_ms == 1500
+
+    # QuickTime-muxed video track (component_type='mhlr', handler_type='vide') inside moov/trak/mdia/hdlr MUST fail.
+    qt_video_hdlr = _atom(b"hdlr", b"\x00\x00\x00\x00" + b"mhlr" + b"vide" + b"\x00" * 12)
+    qt_video_trak = _atom(b"trak", _atom(b"mdia", qt_video_hdlr))
+    # Insert qt_video_trak inside the existing moov box (rebuild ftyp + expanded moov)
+    ftyp_size = struct.unpack_from(">I", base_m4a, 0)[0]
+    ftyp = base_m4a[:ftyp_size]
+    moov_body = base_m4a[ftyp_size + 8 :]
+    m4a_with_qt_video = ftyp + _atom(b"moov", moov_body + qt_video_trak)
+    with pytest.raises(RuntimeError, match="Video track is not supported"):
+        inspect_audio(m4a_with_qt_video, "qt_video.m4a")

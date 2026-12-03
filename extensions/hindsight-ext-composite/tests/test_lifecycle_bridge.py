@@ -548,3 +548,29 @@ def test_worker_hooks_migrate_register_and_close(
     finally:
         verify_eng.dispose()
 
+
+def test_instantiate_file_parser_passes_keyword_only_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hindsight_ext_composite.lifecycle import instantiate_file_parser
+
+    class _KwOnlyParser:
+        def __init__(self, *, memory: object = None, extra: str = "ok") -> None:
+            self.memory = memory
+            self.extra = extra
+
+        def name(self) -> str:
+            return "kw_only_parser"
+
+        async def convert(self, file_data: bytes, filename: str) -> str:
+            return filename
+
+    mod_name = f"_omh_kwonly_mod_{uuid.uuid4().hex[:8]}"
+    mod = types.ModuleType(mod_name)
+    mod.KwOnlyParser = _KwOnlyParser  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sentinel_memory = object()
+    parser = instantiate_file_parser(f"{mod_name}:KwOnlyParser", sentinel_memory)
+    assert isinstance(parser, _KwOnlyParser)
+    assert parser.memory is sentinel_memory
+    assert parser.extra == "ok"
+

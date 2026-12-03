@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import logging
 import time
 import uuid
@@ -124,6 +125,24 @@ class _QianfanCallFailure(RuntimeError):
         self.provider_request_id = provider_request_id
 
 
+def _encode_topspeed_payload(file_data: bytes, audio_format: str) -> bytes:
+    """Base64-encode audio and serialize Qianfan topspeed JSON body off the event loop."""
+    payload = {
+        "model": QIANFAN_MODEL_NAME,
+        "rate": 16000,
+        "channel": 1,
+        "format": audio_format,
+        "cuid": f"omh-{uuid.uuid4().hex[:24]}",
+        "len": len(file_data),
+        "speech": base64.b64encode(file_data).decode("ascii"),
+        "enable_detail": 1,
+        "enable_subtitle": 0,
+        "smooth_text": 0,
+        "filter_sensitive": 0,
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
 class QianfanASRParser(FileParser):
     """Native Hindsight ``FileParser`` backed by Baidu AI Cloud Qianfan ``topspeed`` ASR."""
 
@@ -144,6 +163,7 @@ class QianfanASRParser(FileParser):
         self._owns_http_client = http_client is None
         self._http_lock = asyncio.Lock()
         self._metrics = metrics or VoiceMemoryMetrics()
+        self._bg_settle_tasks: set[asyncio.Task[None]] = set()
 
     def name(self) -> str:
         return QIANFAN_PARSER_NAME
@@ -165,6 +185,12 @@ class QianfanASRParser(FileParser):
     async def close(self) -> None:
         """Close owned HTTP client and dedicated extension DB pool (if any)."""
         first_error: BaseException | None = None
+        if self._bg_settle_tasks:
+            pending = tuple(self._bg_settle_tasks)
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5.0)
+            except BaseException:
+                pass
         if self._owns_http_client and self._http_client is not None:
             client = self._http_client
             self._http_client = None
@@ -211,16 +237,91 @@ class QianfanASRParser(FileParser):
         except Exception:
             logger.warning("Failed to settle asr_usage row %s", usage_id, exc_info=True)
 
-    async def _safe_settle_shielded(self, usage_id: UUID | None, **kwargs: Any) -> None:
+    async def _safe_settle_shielded(
+        self,
+        usage_id: UUID | None,
+        *,
+        suppress_cancel: bool = False,
+        **kwargs: Any,
+    ) -> None:
         if usage_id is None:
             return
         task = asyncio.create_task(self._safe_settle(usage_id, **kwargs))
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        self._bg_settle_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[None]) -> None:
+            self._bg_settle_tasks.discard(done_task)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for shielded asr_usage settlement %s; continuing in background",
+                usage_id,
+            )
+        except asyncio.CancelledError:
+            if not suppress_cancel:
+                raise
         except BaseException:
-            # Best-effort shielded settlement during task cancellation; task keeps running briefly.
-            pass
+            if not suppress_cancel:
+                raise
+
+    async def _finish_attempt(
+        self,
+        usage_id: UUID | None,
+        *,
+        meta: AudioMetadata,
+        tenant_label: str,
+        started_mono: float,
+        status: str,
+        outcome: str,
+        provider_audio_ms: int | None = None,
+        provider_request_id: str | None = None,
+        error_code: str | None = None,
+        error: str | None = None,
+        shielded: bool = False,
+        suppress_cancel: bool = False,
+    ) -> None:
+        ended_at = datetime.now(timezone.utc)
+        elapsed_seconds = max(0.0, time.monotonic() - started_mono)
+        duration_ms = round(elapsed_seconds * 1000.0)
+        try:
+            if shielded:
+                await self._safe_settle_shielded(
+                    usage_id,
+                    suppress_cancel=suppress_cancel,
+                    status=status,
+                    ended_at=ended_at,
+                    duration_ms=duration_ms,
+                    provider_audio_ms=provider_audio_ms,
+                    provider_request_id=provider_request_id,
+                    error_code=error_code,
+                    error=error,
+                )
+            else:
+                await self._safe_settle(
+                    usage_id,
+                    status=status,
+                    ended_at=ended_at,
+                    duration_ms=duration_ms,
+                    provider_audio_ms=provider_audio_ms,
+                    provider_request_id=provider_request_id,
+                    error_code=error_code,
+                    error=error,
+                )
+        finally:
+            self._metrics.record_asr_attempt(
+                provider=QIANFAN_PROVIDER_NAME,
+                model=QIANFAN_MODEL_NAME,
+                audio_format=meta.audio_format,
+                outcome=outcome,
+                tenant=tenant_label,
+                duration_seconds=elapsed_seconds,
+                audio_seconds=meta.duration_seconds,
+            )
 
     async def _call_topspeed(
         self,
@@ -230,25 +331,13 @@ class QianfanASRParser(FileParser):
     ) -> tuple[str, int | None, str | None]:
         client = await self._get_http_client()
         endpoint = f"{self._config.qianfan_base_url}{QIANFAN_TOPSPEED_PATH}"
-        payload = {
-            "model": QIANFAN_MODEL_NAME,
-            "rate": 16000,
-            "channel": 1,
-            "format": meta.audio_format,
-            "cuid": f"omh-{uuid.uuid4().hex[:24]}",
-            "len": len(file_data),
-            "speech": base64.b64encode(file_data).decode("ascii"),
-            "enable_detail": 1,
-            "enable_subtitle": 0,
-            "smooth_text": 0,
-            "filter_sensitive": 0,
-        }
+        body = await asyncio.to_thread(_encode_topspeed_payload, file_data, meta.audio_format)
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         try:
-            response = await client.post(endpoint, json=payload, headers=headers)
+            response = await client.post(endpoint, content=body, headers=headers)
         except httpx.TimeoutException as exc:
             raise _QianfanCallFailure(
                 f"Qianfan ASR request timed out after {self._config.asr_timeout_seconds}s: {type(exc).__name__}",
@@ -313,7 +402,8 @@ class QianfanASRParser(FileParser):
 
     async def convert(self, file_data: bytes, filename: str) -> str:
         """Validate audio bytes, call Qianfan ``topspeed``, record usage/metrics, and return text."""
-        meta = inspect_audio(
+        meta = await asyncio.to_thread(
+            inspect_audio,
             file_data,
             filename,
             max_audio_seconds=self._config.max_audio_seconds,
@@ -351,93 +441,58 @@ class QianfanASRParser(FileParser):
                 api_key,
             )
         except _QianfanCallFailure as exc:
-            ended_at = datetime.now(timezone.utc)
-            elapsed_seconds = max(0.0, time.monotonic() - started_mono)
-            duration_ms = round(elapsed_seconds * 1000.0)
-            await self._safe_settle(
+            await self._finish_attempt(
                 usage_id,
+                meta=meta,
+                tenant_label=tenant_label,
+                started_mono=started_mono,
                 status="failed",
-                ended_at=ended_at,
-                duration_ms=duration_ms,
+                outcome=exc.outcome,
                 provider_audio_ms=exc.provider_audio_ms,
                 provider_request_id=exc.provider_request_id,
                 error_code=exc.error_code,
                 error=str(exc),
-            )
-            self._metrics.record_asr_attempt(
-                provider=QIANFAN_PROVIDER_NAME,
-                model=QIANFAN_MODEL_NAME,
-                audio_format=meta.audio_format,
-                outcome=exc.outcome,
-                tenant=tenant_label,
-                duration_seconds=elapsed_seconds,
-                audio_seconds=meta.duration_seconds,
+                shielded=True,
             )
             raise RuntimeError(str(exc)) from exc
         except Exception as exc:
-            ended_at = datetime.now(timezone.utc)
-            elapsed_seconds = max(0.0, time.monotonic() - started_mono)
-            duration_ms = round(elapsed_seconds * 1000.0)
-            await self._safe_settle(
+            await self._finish_attempt(
                 usage_id,
+                meta=meta,
+                tenant_label=tenant_label,
+                started_mono=started_mono,
                 status="failed",
-                ended_at=ended_at,
-                duration_ms=duration_ms,
+                outcome="transcription_failed",
                 error_code="transcription_failed",
                 error=f"{type(exc).__name__}: {exc}",
-            )
-            self._metrics.record_asr_attempt(
-                provider=QIANFAN_PROVIDER_NAME,
-                model=QIANFAN_MODEL_NAME,
-                audio_format=meta.audio_format,
-                outcome="transcription_failed",
-                tenant=tenant_label,
-                duration_seconds=elapsed_seconds,
-                audio_seconds=meta.duration_seconds,
+                shielded=True,
             )
             raise
         except BaseException as exc:
-            ended_at = datetime.now(timezone.utc)
-            elapsed_seconds = max(0.0, time.monotonic() - started_mono)
-            duration_ms = round(elapsed_seconds * 1000.0)
-            await self._safe_settle_shielded(
+            await self._finish_attempt(
                 usage_id,
+                meta=meta,
+                tenant_label=tenant_label,
+                started_mono=started_mono,
                 status="failed",
-                ended_at=ended_at,
-                duration_ms=duration_ms,
+                outcome="cancelled",
                 error_code="cancelled",
                 error=f"{type(exc).__name__}",
-            )
-            self._metrics.record_asr_attempt(
-                provider=QIANFAN_PROVIDER_NAME,
-                model=QIANFAN_MODEL_NAME,
-                audio_format=meta.audio_format,
-                outcome="cancelled",
-                tenant=tenant_label,
-                duration_seconds=elapsed_seconds,
-                audio_seconds=meta.duration_seconds,
+                shielded=True,
+                suppress_cancel=True,
             )
             raise
 
-        ended_at = datetime.now(timezone.utc)
-        elapsed_seconds = max(0.0, time.monotonic() - started_mono)
-        duration_ms = round(elapsed_seconds * 1000.0)
-        await self._safe_settle(
+        await self._finish_attempt(
             usage_id,
+            meta=meta,
+            tenant_label=tenant_label,
+            started_mono=started_mono,
             status="succeeded",
-            ended_at=ended_at,
-            duration_ms=duration_ms,
+            outcome="succeeded",
             provider_audio_ms=provider_audio_ms,
             provider_request_id=provider_request_id,
-        )
-        self._metrics.record_asr_attempt(
-            provider=QIANFAN_PROVIDER_NAME,
-            model=QIANFAN_MODEL_NAME,
-            audio_format=meta.audio_format,
-            outcome="succeeded",
-            tenant=tenant_label,
-            duration_seconds=elapsed_seconds,
-            audio_seconds=meta.duration_seconds,
+            shielded=True,
         )
         return transcript
 

@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 ASR_USAGE_TABLE = "_omh_voice_memory.asr_usage"
 _PRUNE_INTERVAL_SECONDS = 300.0
+_PRUNE_CATCHUP_INTERVAL_SECONDS = 5.0
+_PRUNE_BATCH_SIZE = 1000
 
 
 def normalize_utc(dt: datetime) -> datetime:
@@ -81,8 +83,8 @@ class AsrUsageRepository:
         self._config = config or load_voice_memory_config()
         self._owned_pool: asyncpg.Pool | None = None
         self._pool_lock = asyncio.Lock()
-        self._prune_lock = asyncio.Lock()
-        self._last_prune_monotonic: float | None = None
+        self._next_prune_monotonic: float = 0.0
+        self._prune_task: asyncio.Task[None] | None = None
 
     @property
     def retention_days(self) -> int | None:
@@ -120,51 +122,102 @@ class AsrUsageRepository:
 
     async def close(self) -> None:
         """Close the dedicated extension pool if one was opened (never closes ``memory._pool``)."""
+        prune_task = self._prune_task
+        self._prune_task = None
+        if prune_task is not None and not prune_task.done():
+            prune_task.cancel()
+            try:
+                await prune_task
+            except BaseException:
+                pass
         async with self._pool_lock:
             pool = self._owned_pool
             self._owned_pool = None
         if pool is not None:
             await pool.close()
 
-    async def prune_expired(self, *, now: datetime | None = None) -> int:
-        """Delete rows older than ``usage_retention_days``; no-op when disabled (0)."""
+    async def prune_expired(
+        self,
+        *,
+        now: datetime | None = None,
+        batch_size: int = _PRUNE_BATCH_SIZE,
+        max_batches: int | None = None,
+    ) -> int:
+        """Delete rows older than ``usage_retention_days`` in bounded ``SKIP LOCKED`` batches."""
         days = self._config.usage_retention_days
         if days <= 0:
             return 0
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         ref_now = normalize_utc(now) if now is not None else datetime.now(timezone.utc)
         cutoff = ref_now - timedelta(days=days)
-        async with self.acquire() as conn:
-            status_tag = await conn.execute(
-                f"DELETE FROM {ASR_USAGE_TABLE} WHERE started_at < $1",
-                cutoff,
-            )
-        # asyncpg command tag format: "DELETE <count>"
-        try:
-            return int(str(status_tag).rsplit(" ", 1)[-1])
-        except (ValueError, IndexError):
-            return 0
+        total_deleted = 0
+        batches = 0
+        while max_batches is None or batches < max_batches:
+            async with self.acquire() as conn:
+                status_tag = await conn.execute(
+                    f"""
+                    DELETE FROM {ASR_USAGE_TABLE}
+                    WHERE id IN (
+                        SELECT id
+                        FROM {ASR_USAGE_TABLE}
+                        WHERE started_at < $1
+                        ORDER BY started_at ASC
+                        LIMIT $2
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    """,
+                    cutoff,
+                    batch_size,
+                )
+            # asyncpg command tag format: "DELETE <count>"
+            try:
+                deleted = int(str(status_tag).rsplit(" ", 1)[-1])
+            except (ValueError, IndexError):
+                deleted = 0
+            total_deleted += deleted
+            batches += 1
+            if deleted < batch_size:
+                break
+        return total_deleted
 
-    async def _maybe_prune_expired(self, *, now: datetime | None = None) -> None:
+    async def _run_background_prune(self, *, now: datetime | None = None) -> None:
+        try:
+            deleted = await self.prune_expired(now=now, batch_size=_PRUNE_BATCH_SIZE, max_batches=1)
+            cooldown = (
+                _PRUNE_CATCHUP_INTERVAL_SECONDS
+                if deleted >= _PRUNE_BATCH_SIZE
+                else _PRUNE_INTERVAL_SECONDS
+            )
+            self._next_prune_monotonic = time.monotonic() + cooldown
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._next_prune_monotonic = time.monotonic() + _PRUNE_INTERVAL_SECONDS
+            logger.warning("Failed to prune expired _omh_voice_memory.asr_usage rows", exc_info=True)
+
+    def _schedule_prune_expired(self, *, now: datetime | None = None) -> None:
+        """Opportunistically schedule a single bounded background prune batch if cooldown elapsed."""
         if self._config.usage_retention_days <= 0:
             return
-        monotonic_now = time.monotonic()
-        if (
-            self._last_prune_monotonic is not None
-            and monotonic_now - self._last_prune_monotonic < _PRUNE_INTERVAL_SECONDS
-        ):
+        if self._prune_task is not None and not self._prune_task.done():
             return
-        async with self._prune_lock:
-            monotonic_now = time.monotonic()
-            if (
-                self._last_prune_monotonic is not None
-                and monotonic_now - self._last_prune_monotonic < _PRUNE_INTERVAL_SECONDS
-            ):
-                return
-            try:
-                await self.prune_expired(now=now)
-                self._last_prune_monotonic = time.monotonic()
-            except Exception:
-                logger.warning("Failed to prune expired _omh_voice_memory.asr_usage rows", exc_info=True)
+        if time.monotonic() < self._next_prune_monotonic:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._run_background_prune(now=now))
+        self._prune_task = task
+
+        def _on_done(done_task: asyncio.Task[None]) -> None:
+            if self._prune_task is done_task:
+                self._prune_task = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
 
     async def insert_in_progress(
         self,
@@ -179,7 +232,7 @@ class AsrUsageRepository:
         input_audio_ms: int,
     ) -> UUID:
         """Insert a new ``in_progress`` attempt row and return its UUID."""
-        await self._maybe_prune_expired(now=started_at)
+        self._schedule_prune_expired(now=started_at)
         async with self.acquire() as conn:
             row_id = await conn.fetchval(
                 f"""
@@ -263,7 +316,7 @@ class AsrUsageRepository:
     ) -> AsrUsageListResponse:
         """List ASR usage rows for a single bank instance, newest first."""
         ref_now = normalize_utc(now) if now is not None else datetime.now(timezone.utc)
-        await self._maybe_prune_expired(now=ref_now)
+        self._schedule_prune_expired(now=ref_now)
         if bank_internal_id is None:
             return AsrUsageListResponse(
                 bank_id=bank_id,
@@ -415,7 +468,7 @@ class AsrUsageRepository:
                 trunc = "day"
                 effective_start = ref_now - timedelta(days=7)
 
-        await self._maybe_prune_expired(now=ref_now)
+        self._schedule_prune_expired(now=ref_now)
 
         empty_totals = AsrUsageStatsTotals(
             statuses={},

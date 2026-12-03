@@ -63,20 +63,31 @@ def instantiate_file_parser(ref: str, memory: Any) -> Any:
         except (TypeError, ValueError):
             parser = obj(memory)
         else:
+            memory_param_names = ("memory", "memory_engine", "engine")
             positional = [
                 param
                 for param in sig.parameters.values()
                 if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             ]
+            kw_only_memory = next(
+                (
+                    param.name
+                    for param in sig.parameters.values()
+                    if param.kind == inspect.Parameter.KEYWORD_ONLY and param.name in memory_param_names
+                ),
+                None,
+            )
             has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
-            accepts_memory = False
-            if positional:
-                first = positional[0]
-                if first.default is inspect.Parameter.empty or first.name in ("memory", "memory_engine", "engine"):
-                    accepts_memory = True
-            elif has_varargs and not isinstance(obj, type):
-                accepts_memory = True
-            parser = obj(memory) if accepts_memory else obj()
+            if positional and (
+                positional[0].default is inspect.Parameter.empty or positional[0].name in memory_param_names
+            ):
+                parser = obj(memory)
+            elif kw_only_memory is not None:
+                parser = obj(**{kw_only_memory: memory})
+            elif not positional and has_varargs and not isinstance(obj, type):
+                parser = obj(memory)
+            else:
+                parser = obj()
 
     if not (callable(getattr(parser, "convert", None)) and callable(getattr(parser, "name", None))):
         raise TypeError(

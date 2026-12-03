@@ -357,6 +357,24 @@ async def test_http_routes_auth_knowledge_bank_scope_recreation_and_stats(
             )
             assert r_422_mix.status_code == 422
 
+            r_422_mix_default = await client.get(
+                f"/ext/voice/v1/banks/bank-1/asr-usage/stats?period=7d&start_date={start_iso}"
+            )
+            assert r_422_mix_default.status_code == 422
+
+            # 5b. Bank alias resolves to canonical bank on both /asr-usage and /asr-usage/stats
+            r_alias_add = await client.post("/v1/default/banks/bank-1/aliases", json={"alias": "bank-1-alias"})
+            assert r_alias_add.status_code == 201, r_alias_add.text
+            r_alias_list = await client.get("/ext/voice/v1/banks/bank-1-alias/asr-usage")
+            assert r_alias_list.status_code == 200, r_alias_list.text
+            assert r_alias_list.json()["bank_id"] == "bank-1"
+            assert r_alias_list.json()["total"] == 2
+
+            r_alias_stats = await client.get("/ext/voice/v1/banks/bank-1-alias/asr-usage/stats")
+            assert r_alias_stats.status_code == 200, r_alias_stats.text
+            assert r_alias_stats.json()["bank_id"] == "bank-1"
+            assert r_alias_stats.json()["totals"]["total"] == 2
+
             # 6. Delete and recreate bank-1 -> new bank instance sees empty usage while billing rows survive
             r_del = await client.delete("/v1/default/banks/bank-1")
             assert r_del.status_code == 200
