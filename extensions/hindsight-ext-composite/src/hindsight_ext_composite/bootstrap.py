@@ -42,6 +42,7 @@ def _find_manual_override_keys(mapping: Mapping[str, str | None]) -> list[str]:
 def _needs_lifecycle_bridge(active_manifests: Sequence[ExtensionPackageManifest]) -> bool:
     return any(
         m.has_migrations
+        or bool(m.file_parsers)
         or "operation_validator" in m.extensions
         or "memory_defense" in m.extensions
         for m in active_manifests

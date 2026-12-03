@@ -320,3 +320,38 @@ def test_bootstrap_cli_execvpe_and_subprocess_e2e(
         check=True,
     )
     assert proc.stdout.strip() == "ok"
+
+
+def test_manifest_file_parsers_validation_and_bridge_injection() -> None:
+    manifest = ExtensionPackageManifest(
+        id="voice",
+        file_parsers=("voice_memory.parser:create_parser", "voice_memory.parser:create_parser"),
+    )
+    assert manifest.file_parsers == ("voice_memory.parser:create_parser",)
+
+    with pytest.raises(ManifestError, match="file_parsers must be a sequence"):
+        ExtensionPackageManifest(id="voice", file_parsers="voice_memory.parser:create_parser")  # type: ignore[arg-type]
+
+    with pytest.raises(ManifestError, match="module.path:attr"):
+        ExtensionPackageManifest(id="voice", file_parsers=("invalid_ref",))
+
+    # Standalone file_parsers-only manifest injects OmhLifecycleBridgeHttpExtension.
+    resolved_only, _ = resolve_bootstrap_env(
+        {"OMH_ENABLED_EXTENSIONS": "voice"},
+        {"voice": manifest},
+    )
+    assert resolved_only["HINDSIGHT_API_HTTP_EXTENSION"] == BRIDGE_HTTP_CLASS
+    assert "HINDSIGHT_API_HTTP_TARGETS" not in resolved_only
+
+    # file_parsers + http manifest composes bridge ahead of the extension HttpExtension.
+    with_http = {
+        "voice": ExtensionPackageManifest(
+            id="voice",
+            extensions={"http": "voice_memory:VoiceHttp"},
+            file_parsers=("voice_memory.parser:create_parser",),
+        )
+    }
+    resolved_http, _ = resolve_bootstrap_env({"OMH_ENABLED_EXTENSIONS": "voice"}, with_http)
+    assert resolved_http["HINDSIGHT_API_HTTP_EXTENSION"] == "hindsight_ext_composite:CompositeHttpExtension"
+    assert resolved_http["HINDSIGHT_API_HTTP_TARGETS"] == f"{BRIDGE_HTTP_CLASS},voice_memory:VoiceHttp"
+

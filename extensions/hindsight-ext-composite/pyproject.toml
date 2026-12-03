@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 omh-bootstrap = "hindsight_ext_composite.bootstrap:main"
+omh-worker = "hindsight_ext_composite.worker:main"
 
 [dependency-groups]
 dev = [

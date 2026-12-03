@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "${_OMH_BOOTSTRAPPED:-0}" = "1" ]]; then
-  exec /app/api/.venv/bin/hindsight-worker "$@"
+  exec /app/api/.venv/bin/omh-worker "$@"
 fi
 
-exec /app/api/.venv/bin/omh-bootstrap /app/api/.venv/bin/hindsight-worker "$@"
+exec /app/api/.venv/bin/omh-bootstrap /app/api/.venv/bin/omh-worker "$@"

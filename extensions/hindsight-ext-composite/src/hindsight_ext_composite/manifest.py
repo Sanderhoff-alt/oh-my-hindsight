@@ -91,6 +91,16 @@ def _normalize_str_tuple(values: Iterable[str], *, pkg_id: str, field_name: str)
     return tuple(dict.fromkeys(result))
 
 
+def _normalize_ref_tuple(values: Iterable[str], *, pkg_id: str, field_name: str) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)):
+        raise ManifestError(f"Package {pkg_id!r} {field_name} must be a sequence of object refs, got {type(values).__name__}")
+    result: list[str] = []
+    for item in values:
+        cleaned = _validate_object_ref(item, label=f"Package {pkg_id!r} {field_name}")
+        result.append(cleaned)
+    return tuple(dict.fromkeys(result))
+
+
 @dataclass(frozen=True)
 class ExtensionPackageManifest:
     """Declarative metadata registered via entry_points('oh_my_hindsight.extensions')."""
@@ -101,6 +111,7 @@ class ExtensionPackageManifest:
     requires: tuple[str, ...] = ()
     required_envs: tuple[str, ...] = ()
     description: str = ""
+    file_parsers: tuple[str, ...] = ()
     migration_versions: str | None = None
     migration_script_location: str | None = None
     migration_schema: str | None = None
@@ -152,6 +163,11 @@ class ExtensionPackageManifest:
             self,
             "required_envs",
             _normalize_str_tuple(self.required_envs, pkg_id=pkg_id, field_name="required_envs"),
+        )
+        object.__setattr__(
+            self,
+            "file_parsers",
+            _normalize_ref_tuple(self.file_parsers, pkg_id=pkg_id, field_name="file_parsers"),
         )
 
         for field_name in ("migration_versions", "migration_script_location", "migration_hook"):
