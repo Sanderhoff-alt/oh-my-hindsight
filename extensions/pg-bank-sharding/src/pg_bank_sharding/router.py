@@ -54,6 +54,21 @@ def fq_ident(schema: str, table: str) -> str:
     return f"{quote_ident(schema)}.{quote_ident(table)}"
 
 
+async def run_ignoring_missing_table(
+    conn: asyncpg.Connection,
+    fn: Callable[[], Any],
+    default: Any,
+) -> Any:
+    """Execute ``fn()`` returning ``default`` on ``UndefinedTableError`` without aborting open transactions."""
+    try:
+        if conn.is_in_transaction():
+            async with conn.transaction():
+                return await fn()
+        return await fn()
+    except asyncpg.UndefinedTableError:
+        return default
+
+
 def make_table_resolver(tenant_schema: str, table_prefix: str | None) -> Callable[[str], str]:
     """Build a synchronous ``fq_table(logical_table)`` resolver for a bank route.
 
@@ -265,13 +280,7 @@ class RouteStore:
         fn: Callable[[], Any],
         default: Any,
     ) -> Any:
-        try:
-            if conn.is_in_transaction():
-                async with conn.transaction():
-                    return await fn()
-            return await fn()
-        except asyncpg.UndefinedTableError:
-            return default
+        return await run_ignoring_missing_table(conn, fn, default)
 
     async def get_route(
         self,

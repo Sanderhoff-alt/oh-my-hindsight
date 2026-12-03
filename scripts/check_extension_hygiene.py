@@ -482,8 +482,7 @@ _SQL_DESTRUCTIVE_UPGRADE_RE = re.compile(
     rf"\b(?:DROP\s+TABLE|DROP\s+COLUMN|RENAME\s+COLUMN)\b"
     rf"|\bALTER\s+TABLE\b[^;]*\bRENAME\s+TO\b"
     rf"|\bALTER\s+TABLE\b[^;]*\bDROP\s+"
-    rf"(?!COLUMN\b|CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b"
-    rf"|INDEX\b|TRIGGER\b|RULE\b|POLICY\b|VIEW\b|EXTENSION\b|TYPE\b|FUNCTION\b|PROCEDURE\b|SEQUENCE\b|SCHEMA\b)"
+    rf"(?!COLUMN\b|CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b)"
     rf"(?:IF\s+EXISTS\s+)?{_SQL_IDENT_OR_VAR}"
     rf"|\bALTER\s+TABLE\b[^;]*\bRENAME\s+(?!COLUMN\b|CONSTRAINT\b|TO\b){_SQL_IDENT_OR_VAR}\s+TO\b",
     re.IGNORECASE,
@@ -652,10 +651,7 @@ def _unwrapped_execute_text_call_ids(fn: ast.AST) -> set[int]:
     ids: set[int] = set()
     for node in ast.walk(fn):
         if isinstance(node, ast.Call) and _call_name(node.func) == "execute":
-            raw_args = [*node.args[:1]] + [
-                kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
-            ]
-            for arg in raw_args:
+            for arg in _sql_args_for_call(node):
                 if isinstance(arg, ast.Call) and _call_name(arg.func) == "text":
                     ids.add(id(arg))
     return ids

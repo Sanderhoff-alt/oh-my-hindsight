@@ -39,13 +39,22 @@ from pg_bank_sharding.ddl import (
     sync_table_constraints_and_indexes,
 )
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
-from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, RouteStore, ShardingConfig, fq_ident, quote_ident
+from pg_bank_sharding.router import (
+    ROUTES_TABLE,
+    BankRoute,
+    RouteStore,
+    ShardingConfig,
+    fq_ident,
+    quote_ident,
+    run_ignoring_missing_table,
+)
 from pg_bank_sharding.shard_steps import (
     SHARD_STEPS,
     ShardRouteInactiveError,
     ShardStep,
     apply_pending_shard_steps,
     initial_shard_schema_version_for_revisions,
+    validate_route_conn_transaction,
     validate_shard_steps,
 )
 
@@ -54,13 +63,8 @@ logger = logging.getLogger(__name__)
 
 async def _get_core_alembic_revision(conn: asyncpg.Connection, schema: str) -> str | None:
     query = f"SELECT version_num FROM {fq_ident(schema, 'alembic_version')} ORDER BY version_num"
-    try:
-        if conn.is_in_transaction():
-            async with conn.transaction():
-                rows = await conn.fetch(query)
-        else:
-            rows = await conn.fetch(query)
-    except asyncpg.UndefinedTableError:
+    rows = await run_ignoring_missing_table(conn, lambda: conn.fetch(query), None)
+    if rows is None:
         return None
     revisions = [str(row["version_num"]) for row in rows if row["version_num"]]
     return ",".join(revisions) if revisions else None
@@ -120,6 +124,7 @@ async def sync_shard_table_from_template(
     prefix: str,
     *,
     concurrently: bool = True,
+    include_text_search_index: bool = True,
 ) -> None:
     """Apply additive column diffs, constraints, and non-vector indexes to one shard table."""
     shard_table = f"{prefix}_{logical_table}"
@@ -160,7 +165,7 @@ async def sync_shard_table_from_template(
         logical_table,
         prefix,
         concurrently=concurrently,
-        include_text_search_index=False,
+        include_text_search_index=include_text_search_index,
     )
 
 
@@ -219,12 +224,7 @@ async def sync_route_tables_and_revision(
 
     schema = route.tenant_schema
     r_conn = route_conn or conn
-    if r_conn is not conn and conn.is_in_transaction() and not r_conn.is_in_transaction():
-        raise RuntimeError(
-            "Cannot sync shard route while data conn is in an uncommitted transaction "
-            "and separate route_conn is autocommit; use an autocommit data connection or manage "
-            "an explicit transaction on route_conn as well."
-        )
+    validate_route_conn_transaction(conn, r_conn)
 
     async with bank_advisory_lock(conn, schema, route.bank_id):
         existing_shards = await list_shard_tables_for_prefix(conn, schema, route.table_prefix)
@@ -317,6 +317,7 @@ async def sync_route_tables_and_revision(
                 logical_table,
                 route.table_prefix,
                 concurrently=concurrently,
+                include_text_search_index=False,
             )
 
         if reconcile_text_search:
@@ -434,14 +435,7 @@ async def _restore_shared_memory_units_vector_indexes(
     from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
 
     banks_query = f"SELECT bank_id FROM {fq_ident(schema, 'banks')} ORDER BY bank_id"
-    try:
-        if conn.is_in_transaction():
-            async with conn.transaction():
-                bank_rows = await conn.fetch(banks_query)
-        else:
-            bank_rows = await conn.fetch(banks_query)
-    except asyncpg.UndefinedTableError:
-        return
+    bank_rows = await run_ignoring_missing_table(conn, lambda: conn.fetch(banks_query), None)
     if not bank_rows:
         return
 
@@ -564,31 +558,21 @@ async def reconcile_schema_templates_and_shards(
                     continue
                 if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(SHARD_TABLE_ORDER):
                     continue
-                try:
-                    if conn.is_in_transaction():
-                        async with conn.transaction():
-                            needs_fts = await ensure_shard_text_search_reconciled(
-                                conn,
-                                schema,
-                                route.table_prefix,
-                                bank_id=route.bank_id,
-                                text_search_extension=text_search_extension,
-                                pg_search_tokenizer=pg_search_tokenizer,
-                                check_only=True,
-                            )
-                    else:
-                        needs_fts = await ensure_shard_text_search_reconciled(
-                            conn,
-                            schema,
-                            route.table_prefix,
-                            bank_id=route.bank_id,
-                            text_search_extension=text_search_extension,
-                            pg_search_tokenizer=pg_search_tokenizer,
-                            check_only=True,
-                        )
-                except asyncpg.UndefinedTableError:
-                    # Shard was dropped concurrently between listing and FTS check.
-                    continue
+                prefix = route.table_prefix
+                bank_id = route.bank_id
+                needs_fts = await run_ignoring_missing_table(
+                    conn,
+                    lambda p=prefix, b=bank_id: ensure_shard_text_search_reconciled(
+                        conn,
+                        schema,
+                        p,
+                        bank_id=b,
+                        text_search_extension=text_search_extension,
+                        pg_search_tokenizer=pg_search_tokenizer,
+                        check_only=True,
+                    ),
+                    False,
+                )
                 if needs_fts:
                     routes_needing_fts.append(route)
 

@@ -137,10 +137,13 @@ def test_shard_steps_registry_invariants_and_validation() -> None:
     with pytest.raises(TypeError, match="must be callable"):
         validate_shard_steps((ShardStep(version=1, name="ok", upstream_revision="r1", apply="not_fn"),))  # type: ignore[arg-type]
 
-    # Rolling-upgrade safety: unknown newer DB revision satisfies steps targeting known graph revisions
+    # Rolling-upgrade safety: unknown newer DB revision satisfies steps targeting known graph revisions,
+    # while a lagging known core revision paired with a 3rd-party native branch does NOT.
     known_step = ShardStep(version=1, name="known_rev_step", upstream_revision="kbtok1a2b3c4", apply=_noop)
     assert initial_shard_schema_version_for_revisions(["future_release_rev"], (known_step,)) == 1
     assert initial_shard_schema_version_for_revisions(["300fe58170e9"], (known_step,)) == 0
+    assert initial_shard_schema_version_for_revisions(["300fe58170e9", "native_ext_001"], (known_step,)) == 0
+    assert initial_shard_schema_version_for_revisions(["kbtok1a2b3c4", "native_ext_001"], (known_step,)) == 1
 
     # Contiguous prefix invariant: an earlier unsatisfied step blocks later steps from being marked satisfied
     out_of_order_steps = (

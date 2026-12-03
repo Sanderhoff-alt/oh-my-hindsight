@@ -535,6 +535,7 @@ class ExtensionHygieneGateTests(unittest.TestCase):
                 "    conn = op.get_bind()\n"
                 "    op.execute('ALTER TABLE _omh_pkg.tbl DROP IF EXISTS old_col')\n"
                 "    op.execute('ALTER TABLE _omh_pkg.tbl DROP old_col_2')\n"
+                "    op.execute('ALTER TABLE _omh_pkg.tbl DROP type')\n"
                 "    op.execute('ALTER TABLE _omh_pkg.tbl RENAME old_col_3 TO new_col_3')\n"
                 "    op.execute('ALTER TABLE _omh_pkg.tbl RENAME TO tbl_v2')\n"
                 "    conn.execute(sa.text('ALTER TABLE ext_billing DROP COLUMN legacy_3'))\n"
@@ -547,9 +548,10 @@ class ExtensionHygieneGateTests(unittest.TestCase):
         )
         violation_list = check_migration_hygiene(self.root)
         joined = "\n".join(violation_list)
-        self.assertEqual(len(violation_list), 7, msg=joined)
+        self.assertEqual(len(violation_list), 8, msg=joined)
         self.assertIn("DROP IF EXISTS OLD_COL", joined)
         self.assertIn("DROP OLD_COL_2", joined)
+        self.assertIn("DROP TYPE", joined)
         self.assertIn("RENAME OLD_COL_3 TO", joined)
         self.assertIn("RENAME TO", joined)
         self.assertIn("SQL 'DROP COLUMN'", joined)

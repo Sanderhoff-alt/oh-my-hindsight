@@ -75,46 +75,6 @@ def _advisory_key(tenant_schema: str, bank_id: str) -> int:
     return val - 0x100000000 if val >= 0x80000000 else val
 
 
-async def acquire_session_advisory_lock(
-    conn: asyncpg.Connection,
-    lock_key: int,
-    *,
-    poll_interval_secs: float = _ADVISORY_LOCK_POLL_INTERVAL_SECS,
-) -> None:
-    """Acquire a session-level advisory lock via non-blocking polling.
-
-    Using ``pg_try_advisory_lock`` + ``asyncio.sleep`` avoids holding an active
-    PostgreSQL VirtualXid/snapshot while waiting, preventing deadlocks against
-    concurrent ``CREATE INDEX CONCURRENTLY`` on another session.
-    """
-    while True:
-        acquired = await conn.fetchval(
-            "SELECT pg_try_advisory_lock($1, $2)",
-            _ADVISORY_CLASS_ID,
-            lock_key,
-        )
-        if acquired:
-            return
-        await asyncio.sleep(poll_interval_secs)
-
-
-async def release_session_advisory_lock(
-    conn: asyncpg.Connection,
-    lock_key: int,
-    *,
-    context_label: str = "",
-) -> None:
-    """Best-effort release of a session-level advisory lock."""
-    try:
-        await conn.execute("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
-    except Exception:
-        logger.warning(
-            "Failed to release shard advisory lock%s",
-            f" for {context_label}" if context_label else "",
-            exc_info=True,
-        )
-
-
 @asynccontextmanager
 async def bank_advisory_lock(
     conn: asyncpg.Connection,
@@ -126,6 +86,10 @@ async def bank_advisory_lock(
     Uses ``pg_advisory_xact_lock`` when ``conn`` is already inside a transaction and
     non-blocking ``pg_try_advisory_lock`` polling otherwise so autocommit callers do
     not hold snapshots while waiting (preventing deadlocks with ``CREATE INDEX CONCURRENTLY``).
+
+    Because upstream ``PostgreSQLBackend`` disables ``pg_advisory_unlock_all()`` on pool
+    release, any cancellation during lock probing or failure to unlock terminates ``conn``
+    so a session-level advisory lock can never leak back into a connection pool.
     """
     lock_key = _advisory_key(tenant_schema, bank_id)
     if conn.is_in_transaction():
@@ -133,15 +97,40 @@ async def bank_advisory_lock(
         yield
         return
 
-    await acquire_session_advisory_lock(conn, lock_key)
+    acquired = False
     try:
+        while True:
+            try:
+                acquired = bool(
+                    await conn.fetchval(
+                        "SELECT pg_try_advisory_lock($1, $2)",
+                        _ADVISORY_CLASS_ID,
+                        lock_key,
+                    )
+                )
+            except asyncio.CancelledError:
+                # Server may have granted the lock right before cancellation; drop the socket
+                # so PostgreSQL releases it and pooled callers never reuse a locked connection.
+                conn.terminate()
+                raise
+            if acquired:
+                break
+            await asyncio.sleep(_ADVISORY_LOCK_POLL_INTERVAL_SECS)
         yield
     finally:
-        await release_session_advisory_lock(
-            conn,
-            lock_key,
-            context_label=f"({tenant_schema}, {bank_id})",
-        )
+        if acquired and not conn.is_closed():
+            try:
+                await conn.execute("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+            except BaseException as exc:
+                logger.warning(
+                    "Failed to release shard advisory lock for (%s, %s); terminating connection",
+                    tenant_schema,
+                    bank_id,
+                    exc_info=True,
+                )
+                conn.terminate()
+                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+                    raise
 
 
 async def detect_vector_extension_async(conn: asyncpg.Connection, configured: str) -> str:

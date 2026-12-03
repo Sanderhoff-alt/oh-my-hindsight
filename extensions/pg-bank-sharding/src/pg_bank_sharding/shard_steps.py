@@ -159,23 +159,43 @@ def initial_shard_schema_version_for_revisions(
         return 0
 
     reachable: set[str] = set()
-    has_unknown_newer_rev = False
+    has_known_core_rev = False
+    has_unknown_rev = False
     for rev in normalized:
         ancestors, is_unknown = _ancestors_for_revision(rev)
         reachable.update(ancestors)
         if is_unknown:
-            has_unknown_newer_rev = True
+            has_unknown_rev = True
+        else:
+            has_known_core_rev = True
 
-    known_revs = _known_upstream_revisions() if has_unknown_newer_rev else frozenset()
+    # Only treat unknown revisions as a newer rolling-upgrade core head when no known core
+    # revision is present (avoids misclassifying a lagging core + 3rd-party native branch).
+    treat_known_steps_as_past = has_unknown_rev and not has_known_core_rev
+    known_revs = _known_upstream_revisions() if treat_known_steps_as_past else frozenset()
     satisfied = 0
     for step in validated:
         if step.upstream_revision in reachable or (
-            has_unknown_newer_rev and step.upstream_revision in known_revs
+            treat_known_steps_as_past and step.upstream_revision in known_revs
         ):
             satisfied = step.version
         else:
             break
     return satisfied
+
+
+def validate_route_conn_transaction(
+    conn: asyncpg.Connection,
+    route_conn: asyncpg.Connection | None,
+) -> None:
+    """Reject uncommitted data-connection transactions paired with an autocommit separate route DB."""
+    r_conn = route_conn or conn
+    if r_conn is not conn and conn.is_in_transaction() and not r_conn.is_in_transaction():
+        raise RuntimeError(
+            "Cannot apply shard evolution while data conn is in an uncommitted transaction "
+            "and separate route_conn is autocommit; use an autocommit data connection or manage "
+            "an explicit transaction on route_conn as well."
+        )
 
 
 def _updated_row_count(command_tag: str | None) -> int:
@@ -197,7 +217,6 @@ async def apply_pending_shard_steps(
     *,
     route_conn: asyncpg.Connection | None = None,
     steps: Sequence[ShardStep] | None = None,
-    routes_table: str | None = None,
     max_version: int | None = None,
 ) -> tuple[int, int]:
     """Apply all pending :class:`ShardStep` entries for ``route`` in strict order.
@@ -216,20 +235,10 @@ async def apply_pending_shard_steps(
     if not pending:
         return current_version, 0
 
-    if routes_table is None:
-        from pg_bank_sharding.router import ROUTES_TABLE
-
-        target_routes_table = ROUTES_TABLE
-    else:
-        target_routes_table = routes_table
+    from pg_bank_sharding.router import ROUTES_TABLE
 
     r_conn = route_conn or conn
-    if r_conn is not conn and conn.is_in_transaction() and not r_conn.is_in_transaction():
-        raise RuntimeError(
-            "Cannot apply pending shard steps while data conn is in an uncommitted transaction "
-            "and separate route_conn is autocommit; use an autocommit data connection or manage "
-            "an explicit transaction on route_conn as well."
-        )
+    validate_route_conn_transaction(conn, r_conn)
 
     version = current_version
     applied = 0
@@ -245,7 +254,7 @@ async def apply_pending_shard_steps(
         )
         await step.apply(conn, route)
         status = await r_conn.execute(
-            f"UPDATE {target_routes_table} "
+            f"UPDATE {ROUTES_TABLE} "
             "SET shard_schema_version = GREATEST(shard_schema_version, $1), "
             "    synced_core_revision = NULL "
             "WHERE tenant_schema = $2 AND bank_id = $3 "
