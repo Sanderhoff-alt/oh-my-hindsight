@@ -474,8 +474,14 @@ def _validate_version_table_expr(
 
 _SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 _SQL_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+_SQL_IDENT_OR_VAR = r'(?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?|\{_VAR_\})'
 _SQL_DESTRUCTIVE_UPGRADE_RE = re.compile(
-    r"\b(?:DROP\s+TABLE|DROP\s+COLUMN|RENAME\s+COLUMN|RENAME\s+TO)\b",
+    rf"\b(?:DROP\s+TABLE|DROP\s+COLUMN|RENAME\s+COLUMN|RENAME\s+TO)\b"
+    rf"|\bALTER\s+TABLE\b[^;]*\bDROP\s+"
+    rf"(?!COLUMN\b|CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b"
+    rf"|INDEX\b|TRIGGER\b|RULE\b|POLICY\b|VIEW\b|EXTENSION\b|TYPE\b|FUNCTION\b|PROCEDURE\b|SEQUENCE\b|SCHEMA\b)"
+    rf"(?:IF\s+EXISTS\s+)?{_SQL_IDENT_OR_VAR}"
+    rf"|\bALTER\s+TABLE\b[^;]*\bRENAME\s+(?!COLUMN\b|CONSTRAINT\b|TO\b){_SQL_IDENT_OR_VAR}\s+TO\b",
     re.IGNORECASE,
 )
 _DESTRUCTIVE_OPT_OUT_MARKER = "omh-allow-destructive-upgrade"
@@ -516,12 +522,12 @@ def _is_op_call(node: ast.Call) -> bool:
 
 
 def _sql_args_for_call(
-    node: ast.Call, *, unwrap_op_text: bool = False
+    node: ast.Call, *, unwrap_execute_text: bool = False
 ) -> list[ast.expr]:
     args = [*node.args[:1]] + [
         kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
     ]
-    if not (unwrap_op_text and _is_op_call(node) and _call_name(node.func) == "execute"):
+    if not (unwrap_execute_text and _call_name(node.func) == "execute"):
         return args
     out: list[ast.expr] = []
     for arg in args:
@@ -540,7 +546,7 @@ def _is_concurrently_call(node: ast.Call, *, migration_context: bool) -> bool:
         return False
     fname = _call_name(node.func)
     if fname in {"execute", "text"}:
-        for sql_arg in _sql_args_for_call(node, unwrap_op_text=not migration_context):
+        for sql_arg in _sql_args_for_call(node, unwrap_execute_text=not migration_context):
             sql_text = _flatten_str_expr(sql_arg)
             if sql_text and re.search(r"\bCONCURRENTLY\b", _strip_sql_comments(sql_text), re.IGNORECASE):
                 return True
@@ -630,11 +636,11 @@ def _has_destructive_opt_out(source_lines: list[str], node: ast.AST) -> bool:
     return False
 
 
-def _unwrapped_op_text_call_ids(fn: ast.AST) -> set[int]:
-    """Collect ``id(arg)`` for ``text(...)`` nodes nested directly inside ``op.execute(...)``."""
+def _unwrapped_execute_text_call_ids(fn: ast.AST) -> set[int]:
+    """Collect ``id(arg)`` for ``text(...)`` nodes nested directly inside ``*.execute(...)``."""
     ids: set[int] = set()
     for node in ast.walk(fn):
-        if isinstance(node, ast.Call) and _is_op_call(node) and _call_name(node.func) == "execute":
+        if isinstance(node, ast.Call) and _call_name(node.func) == "execute":
             raw_args = [*node.args[:1]] + [
                 kw.value for kw in node.keywords if kw.arg in {"statement", "sql", "text"}
             ]
@@ -642,6 +648,31 @@ def _unwrapped_op_text_call_ids(fn: ast.AST) -> set[int]:
                 if isinstance(arg, ast.Call) and _call_name(arg.func) == "text":
                     ids.add(id(arg))
     return ids
+
+
+def _collect_batch_op_names(fn: ast.AST) -> set[str]:
+    """Collect variable names bound to ``op.batch_alter_table(...)`` inside ``fn``."""
+    names: set[str] = set()
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if (
+                    isinstance(item.context_expr, ast.Call)
+                    and _is_op_call(item.context_expr)
+                    and _call_name(item.context_expr.func) == "batch_alter_table"
+                    and isinstance(item.optional_vars, ast.Name)
+                ):
+                    names.add(item.optional_vars.id)
+        elif (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and _is_op_call(node.value)
+            and _call_name(node.value.func) == "batch_alter_table"
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
 def _check_rolling_upgrade_safety(
@@ -673,7 +704,8 @@ def _check_rolling_upgrade_safety(
 
     violations: list[str] = []
     for fn in reachable_fns:
-        unwrapped_text_ids = _unwrapped_op_text_call_ids(fn)
+        unwrapped_text_ids = _unwrapped_execute_text_call_ids(fn)
+        batch_op_names = _collect_batch_op_names(fn)
         for node in ast.walk(fn):
             if not isinstance(node, ast.Call):
                 continue
@@ -683,24 +715,32 @@ def _check_rolling_upgrade_safety(
                 continue
             fname = _call_name(node.func)
             is_op = _is_op_call(node)
+            is_batch_op = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in batch_op_names
+            )
             reason: str | None = None
-            if is_op and fname in {"drop_table", "drop_column", "rename_table"}:
-                reason = f"op.{fname}()"
-            elif is_op and fname == "alter_column":
+            if (is_op or is_batch_op) and fname in {"drop_table", "drop_column", "rename_table"}:
+                caller = "op" if is_op else node.func.value.id  # type: ignore[union-attr]
+                reason = f"{caller}.{fname}()"
+            elif (is_op or is_batch_op) and fname == "alter_column":
                 if any(
                     kw.arg == "new_column_name"
                     and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
                     for kw in node.keywords
                 ):
-                    reason = "op.alter_column(..., new_column_name=...)"
+                    caller = "op" if is_op else node.func.value.id  # type: ignore[union-attr]
+                    reason = f"{caller}.alter_column(..., new_column_name=...)"
             elif fname in {"execute", "text"}:
-                for sql_arg in _sql_args_for_call(node, unwrap_op_text=True):
+                for sql_arg in _sql_args_for_call(node, unwrap_execute_text=True):
                     sql_text = _flatten_str_expr(sql_arg)
                     if not sql_text:
                         continue
                     match = _SQL_DESTRUCTIVE_UPGRADE_RE.search(_strip_sql_comments(sql_text))
                     if match:
-                        reason = f"SQL '{match.group(0).upper()}'"
+                        matched_sql = " ".join(match.group(0).split()).upper()
+                        reason = f"SQL '{matched_sql}'"
                         break
             if reason:
                 violations.append(
@@ -778,27 +818,12 @@ def _find_revision_cycle(rev_to_downs: dict[str, list[str]]) -> str | None:
     return None
 
 
-def _check_extension_alembic_graphs(pkg_dir: Path, repo_root: Path) -> list[str]:
+def _validate_alembic_revision_graphs(
+    by_dir: dict[Path, list[tuple[Path, str, list[str]]]],
+    repo_root: Path,
+) -> list[str]:
     """Verify each extension versions/ directory forms an acyclic single-head Alembic graph."""
-    if pkg_dir.name == COMPOSITE_PKG_DIR:
-        return []
     violations: list[str] = []
-    by_dir: dict[Path, list[tuple[Path, str, list[str]]]] = {}
-
-    for py_file in _iter_files(pkg_dir, frozenset({".py"}), skip_tests=True):
-        try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        except SyntaxError:
-            continue
-        if not _is_alembic_revision_file(tree, py_file):
-            continue
-        rev, downs, err = _extract_revision_metadata(tree)
-        rel_file = py_file.relative_to(repo_root)
-        if err or rev is None or downs is None:
-            violations.append(f"{rel_file}:1: invalid Alembic revision metadata: {err}")
-            continue
-        by_dir.setdefault(py_file.parent, []).append((rel_file, rev, downs))
-
     for versions_dir, entries in sorted(by_dir.items()):
         rel_dir = versions_dir.relative_to(repo_root)
         rev_to_file: dict[str, Path] = {}
@@ -839,20 +864,17 @@ def _check_extension_alembic_graphs(pkg_dir: Path, repo_root: Path) -> list[str]
     return violations
 
 
-def _check_migration_ast(
+def _check_migration_ast_tree(
+    tree: ast.Module,
+    source_lines: list[str],
     py_file: Path,
     rel_file: Path,
     core_tables: set[str],
     pkg_name: str,
+    *,
+    revision_entries_by_dir: dict[Path, list[tuple[Path, str, list[str]]]] | None = None,
 ) -> list[str]:
     violations: list[str] = []
-    source_text = py_file.read_text(encoding="utf-8")
-    source_lines = source_text.splitlines()
-    try:
-        tree = ast.parse(source_text, filename=str(py_file))
-    except SyntaxError as exc:
-        return [f"{rel_file}:{exc.lineno or 1}: Python syntax error: {exc.msg}"]
-
     is_composite = pkg_name == COMPOSITE_PKG_DIR
     is_revision = _is_alembic_revision_file(tree, py_file)
     is_migration_context = not is_composite and (
@@ -860,6 +882,12 @@ def _check_migration_ast(
     )
 
     if not is_composite and is_revision:
+        if revision_entries_by_dir is not None:
+            rev, downs, err = _extract_revision_metadata(tree)
+            if err or rev is None or downs is None:
+                violations.append(f"{rel_file}:1: invalid Alembic revision metadata: {err}")
+            else:
+                revision_entries_by_dir.setdefault(py_file.parent, []).append((rel_file, rev, downs))
         top_fns = {
             stmt.name
             for stmt in tree.body
@@ -922,7 +950,7 @@ def _check_migration_ast(
                         )
             elif fname in {"execute", "text"}:
                 if is_migration_context or _is_op_call(node):
-                    for sql_arg in _sql_args_for_call(node, unwrap_op_text=not is_migration_context):
+                    for sql_arg in _sql_args_for_call(node, unwrap_execute_text=not is_migration_context):
                         sql_text = _flatten_str_expr(sql_arg)
                         if sql_text and _strip_sql_comments(sql_text).strip().rstrip(";").upper() == "COMMIT":
                             violations.append(
@@ -1010,49 +1038,39 @@ def _env_sets_version_table(tree: ast.AST, call_node: ast.Call) -> bool:
     return False
 
 
-def _check_custom_alembic_env(pkg_dir: Path, repo_root: Path) -> list[str]:
-    """If an extension ships a custom Alembic env.py or alembic.ini, verify isolated version_table."""
-    if pkg_dir.name == COMPOSITE_PKG_DIR:
-        return []
+def _check_alembic_ini(ini_file: Path, repo_root: Path) -> list[str]:
     violations: list[str] = []
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(ini_file, encoding="utf-8")
+    except configparser.Error:
+        return violations
+    for section in parser.sections():
+        if parser.has_option(section, "version_table"):
+            vt = parser.get(section, "version_table").strip()
+            if not vt.startswith("alembic_version_ext_"):
+                violations.append(
+                    f"{ini_file.relative_to(repo_root)}: alembic.ini version_table='{vt}' "
+                    "must start with 'alembic_version_ext_'"
+                )
+    return violations
 
-    for ini_file in _iter_files(pkg_dir, frozenset({".ini"}), skip_tests=True):
-        if ini_file.name != "alembic.ini":
-            continue
-        parser = configparser.ConfigParser()
-        try:
-            parser.read(ini_file, encoding="utf-8")
-        except configparser.Error:
-            continue
-        for section in parser.sections():
-            if parser.has_option(section, "version_table"):
-                vt = parser.get(section, "version_table").strip()
-                if not vt.startswith("alembic_version_ext_"):
-                    violations.append(
-                        f"{ini_file.relative_to(repo_root)}: alembic.ini version_table='{vt}' "
-                        "must start with 'alembic_version_ext_'"
-                    )
 
-    for py_file in _iter_files(pkg_dir, frozenset({".py"}), skip_tests=True):
-        if py_file.name != "env.py":
-            continue
-        try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        except SyntaxError:
-            continue
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "configure"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "context"
-            ):
-                if not _env_sets_version_table(tree, node):
-                    violations.append(
-                        f"{py_file.relative_to(repo_root)}:{node.lineno}: custom Alembic env.py "
-                        "context.configure() must explicitly set version_table='alembic_version_ext_<pkg>'"
-                    )
+def _check_custom_alembic_env_tree(tree: ast.Module, rel_file: Path) -> list[str]:
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "configure"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "context"
+        ):
+            if not _env_sets_version_table(tree, node):
+                violations.append(
+                    f"{rel_file}:{node.lineno}: custom Alembic env.py "
+                    "context.configure() must explicitly set version_table='alembic_version_ext_<pkg>'"
+                )
     return violations
 
 
@@ -1068,17 +1086,39 @@ def check_migration_hygiene(repo_root: Path) -> list[str]:
         if not pkg_dir.is_dir() or pkg_dir.name.startswith("."):
             continue
         violations.extend(_check_external_symlinks(pkg_dir, repo_root, pkg_dir.name))
-        for py_file in _iter_files(pkg_dir, frozenset({".py"}), skip_tests=True):
+        is_composite = pkg_dir.name == COMPOSITE_PKG_DIR
+        revision_entries_by_dir: dict[Path, list[tuple[Path, str, list[str]]]] = {}
+
+        for path in _iter_files(pkg_dir, frozenset({".py", ".ini"}), skip_tests=True):
+            if path.suffix == ".ini":
+                if not is_composite and path.name == "alembic.ini":
+                    violations.extend(_check_alembic_ini(path, repo_root))
+                continue
+
+            rel_file = path.relative_to(repo_root)
+            source_text = path.read_text(encoding="utf-8")
+            try:
+                tree = ast.parse(source_text, filename=str(path))
+            except SyntaxError as exc:
+                violations.append(f"{rel_file}:{exc.lineno or 1}: Python syntax error: {exc.msg}")
+                continue
+
             violations.extend(
-                _check_migration_ast(
-                    py_file,
-                    py_file.relative_to(repo_root),
+                _check_migration_ast_tree(
+                    tree,
+                    source_text.splitlines(),
+                    path,
+                    rel_file,
                     core_tables,
                     pkg_dir.name,
+                    revision_entries_by_dir=None if is_composite else revision_entries_by_dir,
                 )
             )
-        violations.extend(_check_custom_alembic_env(pkg_dir, repo_root))
-        violations.extend(_check_extension_alembic_graphs(pkg_dir, repo_root))
+            if not is_composite and path.name == "env.py":
+                violations.extend(_check_custom_alembic_env_tree(tree, rel_file))
+
+        if not is_composite and revision_entries_by_dir:
+            violations.extend(_validate_alembic_revision_graphs(revision_entries_by_dir, repo_root))
     return violations
 
 

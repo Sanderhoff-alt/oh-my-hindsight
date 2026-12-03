@@ -19,10 +19,12 @@ monotonic ``version`` integer (``1, 2, ..., N``):
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
@@ -30,6 +32,10 @@ if TYPE_CHECKING:
     from pg_bank_sharding.router import BankRoute
 
 logger = logging.getLogger(__name__)
+
+
+class ShardRouteInactiveError(RuntimeError):
+    """Raised when a sharded route is deleted or replaced mid-evolution."""
 
 # Audited upstream Hindsight core Alembic head revision(s).
 # CI fails when upstream/hindsight adds new revisions beyond this baseline,
@@ -87,6 +93,78 @@ def latest_shard_schema_version(steps: Sequence[ShardStep] | None = None) -> int
     return validated[-1].version if validated else 0
 
 
+@functools.lru_cache(maxsize=1)
+def _upstream_alembic_script_directory() -> Any | None:
+    """Return Alembic ``ScriptDirectory`` for upstream ``hindsight_api``, or None if unavailable."""
+    try:
+        import hindsight_api
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        alembic_dir = Path(hindsight_api.__file__).resolve().parent / "alembic"
+        if not alembic_dir.is_dir():
+            return None
+        cfg = Config()
+        cfg.set_main_option("script_location", str(alembic_dir).replace("%", "%%"))
+        return ScriptDirectory.from_config(cfg)
+    except Exception:
+        return None
+
+
+def _reachable_upstream_revisions(current_revisions: Sequence[str]) -> set[str]:
+    """Return all upstream revisions reachable from ``current_revisions`` (inclusive)."""
+    reachable: set[str] = {r.strip() for r in current_revisions if r and r.strip()}
+    if not reachable:
+        return reachable
+    script_dir = _upstream_alembic_script_directory()
+    if script_dir is None:
+        return reachable
+    for rev in list(reachable):
+        try:
+            for script in script_dir.iterate_revisions(rev, "base"):
+                reachable.add(script.revision)
+        except Exception:
+            # Unknown/synthetic revision (e.g., newer release or test revision); retain rev itself.
+            continue
+    return reachable
+
+
+def initial_shard_schema_version_for_revisions(
+    current_revisions: Sequence[str] | None,
+    steps: Sequence[ShardStep] | None = None,
+) -> int:
+    """Compute the highest linear ShardStep version already satisfied by ``current_revisions``.
+
+    When ``current_revisions`` is ``None`` (e.g. target schema has no ``alembic_version``
+    table), falls back to :func:`latest_shard_schema_version`. When ``current_revisions``
+    is known, only counts steps up to the highest step whose ``upstream_revision`` is
+    reachable from ``current_revisions`` so banks created in lagging tenant schemas do not
+    skip pending :class:`ShardStep` migrations once that tenant upgrades.
+    """
+    validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
+    if not validated:
+        return 0
+    if current_revisions is None:
+        return validated[-1].version
+    reachable = _reachable_upstream_revisions(current_revisions)
+    return max(
+        (step.version for step in validated if step.upstream_revision in reachable),
+        default=0,
+    )
+
+
+def _updated_row_count(command_tag: str | None) -> int:
+    if not command_tag:
+        return 0
+    parts = str(command_tag).split()
+    if len(parts) >= 2 and parts[0].upper() == "UPDATE":
+        try:
+            return int(parts[-1])
+        except ValueError:
+            return 0
+    return 0
+
+
 async def apply_pending_shard_steps(
     conn: asyncpg.Connection,
     route: BankRoute,
@@ -95,6 +173,7 @@ async def apply_pending_shard_steps(
     route_conn: asyncpg.Connection | None = None,
     steps: Sequence[ShardStep] | None = None,
     routes_table: str | None = None,
+    max_version: int | None = None,
 ) -> tuple[int, int]:
     """Apply all pending :class:`ShardStep` entries for ``route`` in strict order.
 
@@ -104,7 +183,11 @@ async def apply_pending_shard_steps(
     Returns ``(new_version, applied_count)``.
     """
     validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
-    pending = [step for step in validated if step.version > current_version]
+    pending = [
+        step
+        for step in validated
+        if step.version > current_version and (max_version is None or step.version <= max_version)
+    ]
     if not pending:
         return current_version, 0
 
@@ -116,6 +199,13 @@ async def apply_pending_shard_steps(
         target_routes_table = routes_table
 
     r_conn = route_conn or conn
+    if r_conn is not conn and conn.is_in_transaction() and not r_conn.is_in_transaction():
+        raise RuntimeError(
+            "Cannot apply pending shard steps while data conn is in an uncommitted transaction "
+            "and separate route_conn is autocommit; use an autocommit data connection or manage "
+            "an explicit transaction on route_conn as well."
+        )
+
     version = current_version
     applied = 0
     for step in pending:
@@ -129,7 +219,7 @@ async def apply_pending_shard_steps(
             route.table_prefix,
         )
         await step.apply(conn, route)
-        await r_conn.execute(
+        status = await r_conn.execute(
             f"UPDATE {target_routes_table} "
             "SET shard_schema_version = GREATEST(shard_schema_version, $1), "
             "    synced_core_revision = NULL "
@@ -140,6 +230,11 @@ async def apply_pending_shard_steps(
             route.bank_id,
             route.table_prefix,
         )
+        if _updated_row_count(status) == 0:
+            raise ShardRouteInactiveError(
+                f"Sharded route ({route.tenant_schema}, {route.bank_id}, prefix={route.table_prefix}) "
+                f"was deleted or replaced while applying shard step v{step.version} ({step.name})"
+            )
         version = step.version
         applied += 1
 

@@ -28,13 +28,16 @@ from pg_bank_sharding.ddl import (
     _ADVISORY_CLASS_ID,
     SHARD_TABLE_ORDER,
     _advisory_key,
+    acquire_session_advisory_lock,
     detect_vector_extension_async,
     ensure_empty_vector_dimension,
     ensure_mental_models_vector_index,
     ensure_shard_text_search_reconciled,
     ensure_shard_vector_index,
+    get_column_vector_dimension,
     is_shard_reembed_active,
     list_shard_tables_for_prefix,
+    release_session_advisory_lock,
     safe_prefixed_ident,
     sync_table_constraints_and_indexes,
 )
@@ -42,8 +45,10 @@ from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, RouteStore, ShardingConfig, fq_ident, quote_ident
 from pg_bank_sharding.shard_steps import (
     SHARD_STEPS,
+    ShardRouteInactiveError,
     ShardStep,
     apply_pending_shard_steps,
+    initial_shard_schema_version_for_revisions,
     validate_shard_steps,
 )
 
@@ -51,10 +56,13 @@ logger = logging.getLogger(__name__)
 
 
 async def _get_core_alembic_revision(conn: asyncpg.Connection, schema: str) -> str | None:
+    query = f"SELECT version_num FROM {fq_ident(schema, 'alembic_version')} ORDER BY version_num"
     try:
-        rows = await conn.fetch(
-            f"SELECT version_num FROM {fq_ident(schema, 'alembic_version')} ORDER BY version_num"
-        )
+        if conn.is_in_transaction():
+            async with conn.transaction():
+                rows = await conn.fetch(query)
+        else:
+            rows = await conn.fetch(query)
     except asyncpg.UndefinedTableError:
         return None
     revisions = [str(row["version_num"]) for row in rows if row["version_num"]]
@@ -196,6 +204,7 @@ async def sync_route_tables_and_revision(
     pg_search_tokenizer: str | None = None,
     concurrently: bool = True,
     steps: Sequence[ShardStep] | None = None,
+    reconcile_text_search: bool = True,
 ) -> bool:
     """Sync all 8 ``<prefix>_*`` tables for ``route`` to match current core templates.
 
@@ -212,12 +221,19 @@ async def sync_route_tables_and_revision(
 
     schema = route.tenant_schema
     r_conn = route_conn or conn
+    if r_conn is not conn and conn.is_in_transaction() and not r_conn.is_in_transaction():
+        raise RuntimeError(
+            "Cannot sync shard route while data conn is in an uncommitted transaction "
+            "and separate route_conn is autocommit; use an autocommit data connection or manage "
+            "an explicit transaction on route_conn as well."
+        )
+
     lock_key = _advisory_key(schema, route.bank_id)
     session_locked = False
     if conn.is_in_transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
     else:
-        await conn.execute("SELECT pg_advisory_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+        await acquire_session_advisory_lock(conn, lock_key)
         session_locked = True
 
     try:
@@ -251,40 +267,51 @@ async def sync_route_tables_and_revision(
 
         recorded_core_rev: str | None = state_row["synced_core_revision"]
         recorded_shard_ver: int = int(state_row["shard_schema_version"] or 0)
+        max_step_version: int | None = None
+        if core_revision is not None:
+            core_revs = [rev.strip() for rev in core_revision.split(",") if rev.strip()]
+            max_step_version = initial_shard_schema_version_for_revisions(core_revs, validated_steps)
 
-        _, steps_applied = await apply_pending_shard_steps(
-            conn,
-            route,
-            recorded_shard_ver,
-            route_conn=r_conn,
-            steps=validated_steps,
-        )
+        try:
+            _, steps_applied = await apply_pending_shard_steps(
+                conn,
+                route,
+                recorded_shard_ver,
+                route_conn=r_conn,
+                steps=validated_steps,
+                max_version=max_step_version,
+            )
+        except ShardRouteInactiveError:
+            logger.info(
+                "Aborting shard sync for (%s, %s, prefix=%s): route was deleted or replaced mid-sync",
+                schema,
+                route.bank_id,
+                route.table_prefix,
+            )
+            return False
 
-        if steps_applied == 0 and core_revision is not None:
+        if steps_applied == 0 and core_revision is not None and recorded_core_rev == core_revision:
             dim_matches = True
             if embedding_dimension is not None:
-                current_dim = await conn.fetchval(
-                    """
-                    SELECT a.atttypmod
-                    FROM pg_attribute a
-                    JOIN pg_class c ON c.oid = a.attrelid
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = 'embedding' AND NOT a.attisdropped
-                    """,
-                    schema,
-                    f"{route.table_prefix}_memory_units",
-                )
-                dim_matches = current_dim == embedding_dimension
-            if recorded_core_rev == core_revision and dim_matches:
-                fts_reconciled = await ensure_shard_text_search_reconciled(
+                current_dim = await get_column_vector_dimension(
                     conn,
                     schema,
-                    route.table_prefix,
-                    bank_id=route.bank_id,
-                    text_search_extension=text_search_extension,
-                    pg_search_tokenizer=pg_search_tokenizer,
-                    concurrently=concurrently,
+                    f"{route.table_prefix}_memory_units",
+                    "embedding",
                 )
+                dim_matches = current_dim == embedding_dimension
+            if dim_matches:
+                fts_reconciled = False
+                if reconcile_text_search:
+                    fts_reconciled = await ensure_shard_text_search_reconciled(
+                        conn,
+                        schema,
+                        route.table_prefix,
+                        bank_id=route.bank_id,
+                        text_search_extension=text_search_extension,
+                        pg_search_tokenizer=pg_search_tokenizer,
+                        concurrently=concurrently,
+                    )
                 vec_built = await maybe_build_deferred_shard_vector_index(
                     conn,
                     route,
@@ -302,15 +329,16 @@ async def sync_route_tables_and_revision(
                 concurrently=concurrently,
             )
 
-        await ensure_shard_text_search_reconciled(
-            conn,
-            schema,
-            route.table_prefix,
-            bank_id=route.bank_id,
-            text_search_extension=text_search_extension,
-            pg_search_tokenizer=pg_search_tokenizer,
-            concurrently=concurrently,
-        )
+        if reconcile_text_search:
+            await ensure_shard_text_search_reconciled(
+                conn,
+                schema,
+                route.table_prefix,
+                bank_id=route.bank_id,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+                concurrently=concurrently,
+            )
 
         dim_aligned = True
         if embedding_dimension is not None:
@@ -352,15 +380,11 @@ async def sync_route_tables_and_revision(
         return True
     finally:
         if session_locked:
-            try:
-                await conn.execute("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
-            except Exception:
-                logger.warning(
-                    "Failed to release shard evolution advisory lock for (%s, %s)",
-                    schema,
-                    route.bank_id,
-                    exc_info=True,
-                )
+            await release_session_advisory_lock(
+                conn,
+                lock_key,
+                context_label=f"({schema}, {route.bank_id})",
+            )
 
 
 async def _discover_candidate_schemas(
@@ -426,8 +450,13 @@ async def _restore_shared_memory_units_vector_indexes(
 
     from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
 
+    banks_query = f"SELECT bank_id FROM {fq_ident(schema, 'banks')} ORDER BY bank_id"
     try:
-        bank_rows = await conn.fetch(f"SELECT bank_id FROM {fq_ident(schema, 'banks')} ORDER BY bank_id")
+        if conn.is_in_transaction():
+            async with conn.transaction():
+                bank_rows = await conn.fetch(banks_query)
+        else:
+            bank_rows = await conn.fetch(banks_query)
     except asyncpg.UndefinedTableError:
         return
     if not bank_rows:
@@ -522,21 +551,11 @@ async def reconcile_schema_templates_and_shards(
 
             core_rev = await _get_core_alembic_revision(conn, schema)
             routes = await route_store.list_sharded_routes(r_conn, tenant_schema=schema)
-            # Validate all provisioned shards before mutating any empty shard (mirrors upstream two-pass check).
-            for route in routes:
-                if not route.table_prefix:
-                    continue
-                if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(SHARD_TABLE_ORDER):
-                    continue
-                await ensure_shard_text_search_reconciled(
-                    conn,
-                    schema,
-                    route.table_prefix,
-                    bank_id=route.bank_id,
-                    text_search_extension=text_search_extension,
-                    pg_search_tokenizer=pg_search_tokenizer,
-                    check_only=True,
-                )
+            synced_bank_ids: set[str] = set()
+            conc = not conn.is_in_transaction()
+
+            # Pass 1: Run ShardSteps, template-diff, and vector reconciliation first so any
+            # missing or step-migrated search_vector column is in place before FTS validation.
             for route in routes:
                 did_sync = await sync_route_tables_and_revision(
                     conn,
@@ -547,11 +566,79 @@ async def reconcile_schema_templates_and_shards(
                     vector_extension=vec_ext,
                     text_search_extension=text_search_extension,
                     pg_search_tokenizer=pg_search_tokenizer,
-                    concurrently=not conn.is_in_transaction(),
+                    concurrently=conc,
                     steps=validated_steps,
+                    reconcile_text_search=False,
                 )
                 if did_sync:
-                    synced_count += 1
+                    synced_bank_ids.add(route.bank_id)
+
+            # Pass 2: Validate FTS across all provisioned shards before mutating any empty shard
+            # (mirrors upstream two-pass check without blocking ShardSteps or template-diff).
+            routes_needing_fts: list[BankRoute] = []
+            for route in routes:
+                if not route.table_prefix:
+                    continue
+                if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(SHARD_TABLE_ORDER):
+                    continue
+                needs_fts = await ensure_shard_text_search_reconciled(
+                    conn,
+                    schema,
+                    route.table_prefix,
+                    bank_id=route.bank_id,
+                    text_search_extension=text_search_extension,
+                    pg_search_tokenizer=pg_search_tokenizer,
+                    check_only=True,
+                )
+                if needs_fts:
+                    routes_needing_fts.append(route)
+
+            # Pass 3: Reconcile FTS only for shards that need index or empty-table column updates.
+            for route in routes_needing_fts:
+                if not route.table_prefix:
+                    continue
+                lock_key = _advisory_key(schema, route.bank_id)
+                session_locked = False
+                if conn.is_in_transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+                else:
+                    await acquire_session_advisory_lock(conn, lock_key)
+                    session_locked = True
+                try:
+                    if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(
+                        SHARD_TABLE_ORDER
+                    ):
+                        continue
+                    still_active = await r_conn.fetchval(
+                        f"SELECT EXISTS (SELECT 1 FROM {ROUTES_TABLE} "
+                        "WHERE tenant_schema = $1 AND bank_id = $2 "
+                        "  AND backend = 'sharded' AND table_prefix = $3)",
+                        schema,
+                        route.bank_id,
+                        route.table_prefix,
+                    )
+                    if not still_active:
+                        continue
+                    fts_reconciled = await ensure_shard_text_search_reconciled(
+                        conn,
+                        schema,
+                        route.table_prefix,
+                        bank_id=route.bank_id,
+                        text_search_extension=text_search_extension,
+                        pg_search_tokenizer=pg_search_tokenizer,
+                        concurrently=conc,
+                    )
+                    if fts_reconciled:
+                        synced_bank_ids.add(route.bank_id)
+                finally:
+                    if session_locked:
+                        await release_session_advisory_lock(
+                            conn,
+                            lock_key,
+                            context_label=f"({schema}, {route.bank_id})",
+                        )
+
+            synced_count += len(synced_bank_ids)
         return synced_count
     finally:
         route_store.close()

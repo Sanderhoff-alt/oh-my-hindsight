@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import os
 import re
@@ -15,6 +14,7 @@ import hindsight_api
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from hindsight_api.engine.schema import STORE_TABLES
 from hindsight_api.migrations import run_migrations_for_schemas
 from hindsight_ext_composite.migrations import run_extension_migrations, version_table_name
@@ -33,7 +33,10 @@ from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, RouteStore, Shardin
 from pg_bank_sharding.shard_steps import (
     SHARD_STEPS,
     VERIFIED_UPSTREAM_ALEMBIC_HEADS,
+    ShardRouteInactiveError,
     ShardStep,
+    apply_pending_shard_steps,
+    initial_shard_schema_version_for_revisions,
     latest_shard_schema_version,
     validate_shard_steps,
 )
@@ -51,57 +54,12 @@ _VECTOR_AM_NAMES = frozenset({"hnsw", "diskann", "vchordrq", "scann", "ivfflat"}
 # ---------------------------------------------------------------------------
 
 
-def _parse_alembic_versions_graph(versions_dir: Path) -> tuple[dict[str, str], dict[str, list[str]], tuple[str, ...]]:
-    """Parse ``(rev -> filename, rev -> down_revisions, sorted_heads)`` from an Alembic versions dir."""
-    rev_to_file: dict[str, str] = {}
-    rev_to_downs: dict[str, list[str]] = {}
-    referenced_downs: set[str] = set()
-
-    for py_file in sorted(versions_dir.glob("*.py")):
-        if py_file.name == "__init__.py":
-            continue
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        rev: str | None = None
-        downs: list[str] = []
-        for stmt in tree.body:
-            target_name: str | None = None
-            val_node: ast.expr | None = None
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                target_name = stmt.targets[0].id
-                val_node = stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                target_name = stmt.target.id
-                val_node = stmt.value
-            if target_name == "revision" and isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
-                rev = val_node.value
-            elif target_name == "down_revision":
-                if isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
-                    downs = [val_node.value]
-                elif isinstance(val_node, (ast.Tuple, ast.List)):
-                    downs = [
-                        elt.value
-                        for elt in val_node.elts
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                    ]
-        if rev:
-            rev_to_file[rev] = py_file.name
-            rev_to_downs[rev] = downs
-            referenced_downs.update(downs)
-
-    heads = tuple(sorted(rev for rev in rev_to_file if rev not in referenced_downs))
-    return rev_to_file, rev_to_downs, heads
-
-
-def _revisions_reachable_from(roots: tuple[str, ...], rev_to_downs: dict[str, list[str]]) -> set[str]:
-    visited: set[str] = set()
-    stack = list(roots)
-    while stack:
-        cur = stack.pop()
-        if cur in visited or cur not in rev_to_downs:
-            continue
-        visited.add(cur)
-        stack.extend(rev_to_downs[cur])
-    return visited
+def _load_upstream_script_directory() -> ScriptDirectory:
+    alembic_dir = Path(hindsight_api.__file__).resolve().parent / "alembic"
+    assert alembic_dir.is_dir(), f"Upstream Alembic directory not found: {alembic_dir}"
+    cfg = Config()
+    cfg.set_main_option("script_location", str(alembic_dir).replace("%", "%%"))
+    return ScriptDirectory.from_config(cfg)
 
 
 def test_upstream_store_tables_match_shard_table_order() -> None:
@@ -116,14 +74,20 @@ def test_upstream_store_tables_match_shard_table_order() -> None:
 
 def test_upstream_alembic_heads_match_verified_baseline() -> None:
     """Fail CI when upstream/hindsight adds un-audited Alembic revisions beyond the verified baseline."""
-    versions_dir = Path(hindsight_api.__file__).resolve().parent / "alembic" / "versions"
-    assert versions_dir.is_dir(), f"Upstream Alembic versions directory not found: {versions_dir}"
-
-    rev_to_file, rev_to_downs, actual_heads = _parse_alembic_versions_graph(versions_dir)
+    script_dir = _load_upstream_script_directory()
+    actual_heads = tuple(sorted(script_dir.get_heads()))
     expected_heads = tuple(sorted(VERIFIED_UPSTREAM_ALEMBIC_HEADS))
     if actual_heads != expected_heads:
-        baseline_ancestors = _revisions_reachable_from(expected_heads, rev_to_downs)
-        actual_ancestors = _revisions_reachable_from(actual_heads, rev_to_downs)
+        rev_to_file = {rev.revision: Path(rev.path).name for rev in script_dir.walk_revisions()}
+        baseline_ancestors: set[str] = set()
+        for rev_id in expected_heads:
+            try:
+                baseline_ancestors.update(r.revision for r in script_dir.iterate_revisions(rev_id, "base"))
+            except Exception:
+                continue
+        actual_ancestors: set[str] = set()
+        for rev_id in actual_heads:
+            actual_ancestors.update(r.revision for r in script_dir.iterate_revisions(rev_id, "base"))
         new_revs = sorted(actual_ancestors - baseline_ancestors)
         new_files = [f"{r} ({rev_to_file.get(r, '?')})" for r in new_revs]
         pytest.fail(
@@ -567,7 +531,9 @@ async def test_interleaved_extension_upgrade_shard_steps_resume_and_separate_db(
 
             # New bank created under the new release is born at latest shard_schema_version == 2
             monkeypatch.setattr("pg_bank_sharding.shard_steps.SHARD_STEPS", simulated_steps)
-            r_new = await store.ensure_route(route_conn, "public", "bank-new-born", in_core_banks=False)
+            r_new = await store.ensure_route(
+                route_conn, "public", "bank-new-born", in_core_banks=False, core_conn=data_conn
+            )
             assert r_new.is_sharded and r_new.table_prefix is not None
             await provision_bank_tables(data_conn, r_new)
             new_bank_ver = await route_conn.fetchval(
@@ -680,7 +646,9 @@ async def test_interleaved_extension_upgrade_shard_steps_resume_and_separate_db(
                 )
                 is False
             )
-            revived_route = await store.ensure_route(route_conn, "public", "bank-new-born", in_core_banks=False)
+            revived_route = await store.ensure_route(
+                route_conn, "public", "bank-new-born", in_core_banks=False, core_conn=data_conn
+            )
             assert revived_route.is_sharded and revived_route.table_prefix != stale_old_route.table_prefix
             revived_ver = await route_conn.fetchval(
                 f"SELECT shard_schema_version FROM {ROUTES_TABLE} "
@@ -742,3 +710,282 @@ async def test_interleaved_extension_upgrade_shard_steps_resume_and_separate_db(
             store.close()
     finally:
         _drop_temp_database(pg_server_url, route_db_name)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_sync_with_create_index_concurrently_does_not_deadlock(
+    pg_db_url: str,
+) -> None:
+    """Two concurrent replicas syncing a bank while CREATE INDEX CONCURRENTLY runs must not deadlock."""
+    run_migrations_for_schemas(pg_db_url, ["public"], ensure_extensions=True)
+    await run_extension_migrations(
+        MANIFEST.id,
+        version_locations=MIGRATIONS_VERSIONS_DIR,
+        schema=MANIFEST.migration_schema,
+        database_url=pg_db_url,
+    )
+
+    store = RouteStore(ShardingConfig(mode="all_new"))
+    conn_a = await asyncpg.connect(pg_db_url)
+    conn_b = await asyncpg.connect(pg_db_url)
+    try:
+        route = await store.ensure_route(conn_a, "public", "conc-idx-bank", in_core_banks=False)
+        assert route.is_sharded and route.table_prefix is not None
+        await provision_bank_tables(conn_a, route)
+
+        # Add a new column + index to template so template-diff runs CREATE INDEX CONCURRENTLY
+        await conn_a.execute("ALTER TABLE public.documents ADD COLUMN conc_col TEXT")
+        await conn_a.execute("CREATE INDEX idx_documents_conc_col ON public.documents (conc_col)")
+
+        entered_step = asyncio.Event()
+
+        async def _slow_step(conn: asyncpg.Connection, _r: BankRoute) -> None:
+            entered_step.set()
+            await asyncio.sleep(0.15)
+
+        steps = (ShardStep(version=1, name="slow_step_before_cic", upstream_revision="rev_cic", apply=_slow_step),)
+
+        async def _replica_a() -> bool:
+            return await sync_route_tables_and_revision(
+                conn_a, route, "rev_cic", steps=steps, concurrently=True
+            )
+
+        async def _replica_b() -> bool:
+            await entered_step.wait()
+            return await sync_route_tables_and_revision(
+                conn_b, route, "rev_cic", steps=steps, concurrently=True
+            )
+
+        res_a, res_b = await asyncio.gather(_replica_a(), _replica_b())
+        assert sorted([res_a, res_b]) == [False, True]
+
+        # Confirm the concurrently created index is present and VALID
+        idx_name = safe_prefixed_ident(route.table_prefix, "idx_documents_conc_col")
+        idx_valid = await conn_a.fetchval(
+            """
+            SELECT ix.indisvalid
+            FROM pg_index ix
+            JOIN pg_class ci ON ci.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = ci.relnamespace
+            WHERE n.nspname = 'public' AND ci.relname = $1
+            """,
+            idx_name,
+        )
+        assert idx_valid is True
+    finally:
+        await conn_b.close()
+        await conn_a.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_populated_shard_missing_search_vector_and_step_migration_not_blocked_by_fts_prepass(
+    pg_db_url: str,
+) -> None:
+    """reconcile_schema_templates_and_shards must run ShardSteps & template-diff before FTS check_only."""
+    run_migrations_for_schemas(pg_db_url, ["public"], ensure_extensions=True)
+    await run_extension_migrations(
+        MANIFEST.id,
+        version_locations=MIGRATIONS_VERSIONS_DIR,
+        schema=MANIFEST.migration_schema,
+        database_url=pg_db_url,
+    )
+
+    store = RouteStore(ShardingConfig(mode="all_new"))
+    conn = await asyncpg.connect(pg_db_url)
+    try:
+        route = await store.ensure_route(conn, "public", "fts-populated-bank", in_core_banks=False)
+        assert route.is_sharded and route.table_prefix is not None
+        await provision_bank_tables(conn, route)
+
+        shard_mu = fq_ident("public", f"{route.table_prefix}_memory_units")
+        await conn.execute(
+            f"INSERT INTO {shard_mu} (id, bank_id, text, fact_type) VALUES ($1, $2, 'hello world', 'world')",
+            uuid.uuid4(),
+            route.bank_id,
+        )
+        # Simulate populated shard missing search_vector (to be restored by template-diff)
+        await conn.execute(f"ALTER TABLE {shard_mu} DROP COLUMN search_vector")
+
+        synced = await reconcile_schema_templates_and_shards(
+            conn,
+            schemas=["public"],
+            text_search_extension="native",
+        )
+        assert synced == 1
+
+        col_type = await conn.fetchval(
+            "SELECT udt_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'search_vector'",
+            f"{route.table_prefix}_memory_units",
+        )
+        assert col_type == "tsvector"
+    finally:
+        await conn.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_pending_shard_steps_split_tx_guard_route_deleted_and_missing_alembic_savepoint(
+    pg_server_url: str,
+    pg_db_url: str,
+) -> None:
+    """Verify split-DB transaction guard, UPDATE 0 abort on deleted route, and savepoint on missing alembic_version."""
+    route_db_name = f"omh_sharding_guard_{uuid.uuid4().hex[:12]}"
+    route_db_url = _create_temp_database(pg_server_url, route_db_name)
+    try:
+        run_migrations_for_schemas(pg_db_url, ["public"], ensure_extensions=True)
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            database_url=route_db_url,
+        )
+
+        data_conn = await asyncpg.connect(pg_db_url)
+        route_conn = await asyncpg.connect(route_db_url)
+        store = RouteStore(ShardingConfig(mode="all_new", database_url=route_db_url))
+        try:
+            route = await store.ensure_route(
+                route_conn, "public", "guard-bank", in_core_banks=False, core_conn=data_conn
+            )
+            assert route.is_sharded and route.table_prefix is not None
+            await provision_bank_tables(data_conn, route)
+
+            step_runs: list[int] = []
+
+            async def _s1(_conn: asyncpg.Connection, _r: BankRoute) -> None:
+                step_runs.append(1)
+
+            async def _s2(_conn: asyncpg.Connection, _r: BankRoute) -> None:
+                step_runs.append(2)
+
+            steps = (
+                ShardStep(version=1, name="s1", upstream_revision="rev_guard", apply=_s1),
+                ShardStep(version=2, name="s2", upstream_revision="rev_guard", apply=_s2),
+            )
+
+            # 1. Uncommitted data_conn transaction + separate autocommit route_conn must fail fast
+            async with data_conn.transaction():
+                with pytest.raises(RuntimeError, match="uncommitted transaction"):
+                    await apply_pending_shard_steps(
+                        data_conn, route, 0, route_conn=route_conn, steps=steps
+                    )
+            assert step_runs == []
+            ver_after_guard = await route_conn.fetchval(
+                f"SELECT shard_schema_version FROM {ROUTES_TABLE} "
+                "WHERE tenant_schema = 'public' AND bank_id = 'guard-bank'"
+            )
+            assert ver_after_guard == 0
+
+            # 2. Route deleted mid-loop (UPDATE 0) raises ShardRouteInactiveError and stops step 2
+            async def _s1_deletes_route(_conn: asyncpg.Connection, _r: BankRoute) -> None:
+                step_runs.append(1)
+                await store.delete_route(route_conn, "public", "guard-bank")
+
+            delete_steps = (
+                ShardStep(version=1, name="s1_del", upstream_revision="rev_guard", apply=_s1_deletes_route),
+                ShardStep(version=2, name="s2_after_del", upstream_revision="rev_guard", apply=_s2),
+            )
+            with pytest.raises(ShardRouteInactiveError):
+                await apply_pending_shard_steps(
+                    data_conn, route, 0, route_conn=route_conn, steps=delete_steps
+                )
+            assert step_runs == [1]
+
+            # 3. _get_core_alembic_revision inside an open transaction when alembic_version is absent
+            #    must use a savepoint and leave the transaction healthy.
+            await data_conn.execute("CREATE SCHEMA no_alembic_schema")
+            async with data_conn.transaction():
+                assert await _get_core_alembic_revision(data_conn, "no_alembic_schema") is None
+                # Transaction must NOT be in aborted state:
+                assert await data_conn.fetchval("SELECT 42") == 42
+        finally:
+            await route_conn.close()
+            await data_conn.close()
+            store.close()
+    finally:
+        _drop_temp_database(pg_server_url, route_db_name)
+
+
+@pytest.mark.asyncio
+async def test_multi_tenant_lagging_schema_stamps_tenant_shard_version_not_global_latest(
+    pg_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New banks created in a lagging tenant schema must not skip future ShardSteps."""
+    run_migrations_for_schemas(pg_db_url, ["tenant_a", "tenant_b"], ensure_extensions=True)
+    await run_extension_migrations(
+        MANIFEST.id,
+        version_locations=MIGRATIONS_VERSIONS_DIR,
+        schema=MANIFEST.migration_schema,
+        database_url=pg_db_url,
+    )
+
+    store = RouteStore(ShardingConfig(mode="all_new"))
+    conn = await asyncpg.connect(pg_db_url)
+    try:
+        # tenant_a upgraded to synthetic rev_c2 while tenant_b remains at baseline kbtok1a2b3c4
+        await conn.execute("ALTER TABLE tenant_a.documents ADD COLUMN migrated_note TEXT")
+        await conn.execute("UPDATE tenant_a.alembic_version SET version_num = 'rev_c2'")
+
+        applied_on: list[tuple[str, str]] = []
+
+        async def _step_c2(c: asyncpg.Connection, r: BankRoute) -> None:
+            applied_on.append((r.tenant_schema, r.bank_id))
+            docs_tbl = fq_ident(r.tenant_schema, f"{r.table_prefix}_documents")
+            await c.execute(f"ALTER TABLE {docs_tbl} ADD COLUMN IF NOT EXISTS migrated_note TEXT")
+            await c.execute(f"UPDATE {docs_tbl} SET migrated_note = 'backfilled' WHERE migrated_note IS NULL")
+
+        c2_steps = (ShardStep(version=1, name="c2_backfill", upstream_revision="rev_c2", apply=_step_c2),)
+        monkeypatch.setattr("pg_bank_sharding.shard_steps.SHARD_STEPS", c2_steps)
+
+        assert initial_shard_schema_version_for_revisions(["rev_c2"], c2_steps) == 1
+        assert initial_shard_schema_version_for_revisions(["kbtok1a2b3c4"], c2_steps) == 0
+
+        # New bank in upgraded tenant_a is stamped with version 1
+        ra = await store.ensure_route(conn, "tenant_a", "bank-a", in_core_banks=False)
+        await provision_bank_tables(conn, ra)
+        ver_a = await conn.fetchval(
+            f"SELECT shard_schema_version FROM {ROUTES_TABLE} "
+            "WHERE tenant_schema = 'tenant_a' AND bank_id = 'bank-a'"
+        )
+        assert ver_a == 1
+
+        # New bank in lagging tenant_b is stamped with version 0 (NOT global latest 1)
+        rb = await store.ensure_route(conn, "tenant_b", "bank-b", in_core_banks=False)
+        await provision_bank_tables(conn, rb)
+        ver_b = await conn.fetchval(
+            f"SELECT shard_schema_version FROM {ROUTES_TABLE} "
+            "WHERE tenant_schema = 'tenant_b' AND bank_id = 'bank-b'"
+        )
+        assert ver_b == 0
+
+        # Seed a row in tenant_b's bank while tenant_b is still at C1
+        docs_b = fq_ident("tenant_b", f"{rb.table_prefix}_documents")
+        await conn.execute(
+            f"INSERT INTO {docs_b} (id, bank_id, original_text, content_hash) "
+            "VALUES ('doc-b', 'bank-b', 'hi', 'h-b')"
+        )
+
+        # Reconciling tenant_b BEFORE its core upgrade must NOT prematurely run rev_c2 step
+        await reconcile_schema_templates_and_shards(conn, schemas=["tenant_b"], steps=c2_steps)
+        assert applied_on == []
+
+        # Now upgrade tenant_b to rev_c2 and reconcile: step MUST execute on tenant_b's bank-b!
+        await conn.execute("ALTER TABLE tenant_b.documents ADD COLUMN migrated_note TEXT")
+        await conn.execute("UPDATE tenant_b.alembic_version SET version_num = 'rev_c2'")
+        synced_b = await reconcile_schema_templates_and_shards(conn, schemas=["tenant_b"], steps=c2_steps)
+        assert synced_b == 1
+        assert applied_on == [("tenant_b", "bank-b")]
+
+        note_val = await conn.fetchval(f"SELECT migrated_note FROM {docs_b} WHERE id = 'doc-b'")
+        assert note_val == "backfilled"
+        ver_b_after = await conn.fetchval(
+            f"SELECT shard_schema_version FROM {ROUTES_TABLE} "
+            "WHERE tenant_schema = 'tenant_b' AND bank_id = 'bank-b'"
+        )
+        assert ver_b_after == 1
+    finally:
+        await conn.close()
+        store.close()

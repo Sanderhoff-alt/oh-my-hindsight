@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import Sequence
@@ -36,6 +37,7 @@ SHARD_TABLE_ORDER: tuple[str, ...] = (
 SHARD_STORE_TABLE_SET = frozenset(SHARD_TABLE_ORDER)
 
 _ADVISORY_CLASS_ID = 0x4F4D4853  # 'OMHS'
+_ADVISORY_LOCK_POLL_INTERVAL_SECS = 0.05
 _VECTOR_AM_NAMES = frozenset({"hnsw", "diskann", "vchordrq", "scann", "ivfflat"})
 _TEXT_SEARCH_SPECS: dict[str, tuple[str, str, str, bool]] = {
     "native": ("tsvector", "tsvector", "gin", False),
@@ -70,6 +72,46 @@ def _advisory_key(tenant_schema: str, bank_id: str) -> int:
     val = int.from_bytes(digest[:4], "big", signed=False)
     # PostgreSQL pg_advisory_xact_lock(int4, int4) takes signed 32-bit integers.
     return val - 0x100000000 if val >= 0x80000000 else val
+
+
+async def acquire_session_advisory_lock(
+    conn: asyncpg.Connection,
+    lock_key: int,
+    *,
+    poll_interval_secs: float = _ADVISORY_LOCK_POLL_INTERVAL_SECS,
+) -> None:
+    """Acquire a session-level advisory lock via non-blocking polling.
+
+    Using ``pg_try_advisory_lock`` + ``asyncio.sleep`` avoids holding an active
+    PostgreSQL VirtualXid/snapshot while waiting, preventing deadlocks against
+    concurrent ``CREATE INDEX CONCURRENTLY`` on another session.
+    """
+    while True:
+        acquired = await conn.fetchval(
+            "SELECT pg_try_advisory_lock($1, $2)",
+            _ADVISORY_CLASS_ID,
+            lock_key,
+        )
+        if acquired:
+            return
+        await asyncio.sleep(poll_interval_secs)
+
+
+async def release_session_advisory_lock(
+    conn: asyncpg.Connection,
+    lock_key: int,
+    *,
+    context_label: str = "",
+) -> None:
+    """Best-effort release of a session-level advisory lock."""
+    try:
+        await conn.execute("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+    except Exception:
+        logger.warning(
+            "Failed to release shard advisory lock%s",
+            f" for {context_label}" if context_label else "",
+            exc_info=True,
+        )
 
 
 async def detect_vector_extension_async(conn: asyncpg.Connection, configured: str) -> str:
@@ -842,13 +884,15 @@ async def provision_bank_tables(
         return
     schema = route.tenant_schema
     prefix = route.table_prefix
+    lock_key = _advisory_key(schema, route.bank_id)
 
-    async def _provision() -> None:
-        await conn.execute(
-            "SELECT pg_advisory_xact_lock($1, $2)",
-            _ADVISORY_CLASS_ID,
-            _advisory_key(schema, route.bank_id),
-        )
+    async def _provision(*, acquire_xact_lock: bool) -> None:
+        if acquire_xact_lock:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1, $2)",
+                _ADVISORY_CLASS_ID,
+                lock_key,
+            )
         for logical_table in SHARD_TABLE_ORDER:
             template_fq = fq_ident(schema, logical_table)
             shard_name = f"{prefix}_{logical_table}"
@@ -902,10 +946,18 @@ async def provision_bank_tables(
             )
 
     if conn.is_in_transaction():
-        await _provision()
+        await _provision(acquire_xact_lock=True)
     else:
-        async with conn.transaction():
-            await _provision()
+        await acquire_session_advisory_lock(conn, lock_key)
+        try:
+            async with conn.transaction():
+                await _provision(acquire_xact_lock=False)
+        finally:
+            await release_session_advisory_lock(
+                conn,
+                lock_key,
+                context_label=f"({schema}, {route.bank_id})",
+            )
 
 
 async def drop_bank_tables(

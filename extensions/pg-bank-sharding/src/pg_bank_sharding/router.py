@@ -19,7 +19,10 @@ from hindsight_api.db_url import to_libpq_url
 from hindsight_api.engine.memories.base import StoreWriteUnavailable
 from hindsight_api.engine.schema import STORE_TABLES
 
-from pg_bank_sharding.shard_steps import latest_shard_schema_version
+from pg_bank_sharding.shard_steps import (
+    initial_shard_schema_version_for_revisions,
+    latest_shard_schema_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -390,6 +393,7 @@ class RouteStore:
         bank_id: str,
         *,
         in_core_banks: bool | None = None,
+        core_conn: asyncpg.Connection | None = None,
     ) -> BankRoute:
         """Resolve or atomically persist the immutable route for ``(tenant_schema, bank_id)``.
 
@@ -408,11 +412,12 @@ class RouteStore:
                 core_exists = bool(in_core_banks)
             else:
                 # Legacy safety net: if the bank already exists in core banks, lock it to 'shared'.
+                data_conn = core_conn or conn
                 banks_table = fq_ident(tenant_schema, "banks")
                 core_exists = bool(
                     await self._run_ignoring_missing_table(
-                        conn,
-                        lambda: conn.fetchval(
+                        data_conn,
+                        lambda: data_conn.fetchval(
                             f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
                             bank_id,
                         ),
@@ -423,7 +428,7 @@ class RouteStore:
         if core_exists or not self.config.should_shard_new_bank(tenant_schema):
             return await self._insert_shared_route(conn, tenant_schema, bank_id)
 
-        return await self._allocate_sharded_route(conn, tenant_schema, bank_id)
+        return await self._allocate_sharded_route(conn, tenant_schema, bank_id, core_conn=core_conn)
 
     async def _insert_shared_route(
         self,
@@ -456,13 +461,38 @@ class RouteStore:
         self._cache_if_committed(conn, route)
         return route
 
+    async def _resolve_initial_shard_version(
+        self,
+        data_conn: asyncpg.Connection,
+        tenant_schema: str,
+    ) -> int:
+        if latest_shard_schema_version() == 0:
+            return 0
+        alembic_table = fq_ident(tenant_schema, "alembic_version")
+        rows = await self._run_ignoring_missing_table(
+            data_conn,
+            lambda: data_conn.fetch(
+                f"SELECT version_num FROM {alembic_table} ORDER BY version_num"
+            ),
+            None,
+        )
+        if rows is None:
+            return initial_shard_schema_version_for_revisions(None)
+        revisions = [str(row["version_num"]) for row in rows if row["version_num"]]
+        return initial_shard_schema_version_for_revisions(revisions)
+
     async def _allocate_sharded_route(
         self,
         conn: asyncpg.Connection,
         tenant_schema: str,
         bank_id: str,
+        *,
+        core_conn: asyncpg.Connection | None = None,
     ) -> BankRoute:
-        initial_shard_version = latest_shard_schema_version()
+        initial_shard_version = await self._resolve_initial_shard_version(
+            core_conn or conn,
+            tenant_schema,
+        )
         for _ in range(_MAX_PREFIX_ATTEMPTS):
             candidate = f"bank_{secrets.token_hex(4)}"
             row = await conn.fetchrow(

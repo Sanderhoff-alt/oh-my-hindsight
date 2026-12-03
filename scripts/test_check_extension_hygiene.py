@@ -494,6 +494,64 @@ class ExtensionHygieneGateTests(unittest.TestCase):
         self.assertNotIn("op.drop_table()", violations)  # downgrade() is allowed
         self.assertIn("down_revision 'missing_parent' does not exist", violations)
 
+    def test_shorthand_drop_rename_batch_alter_and_multiline_conn_execute_opt_out(self) -> None:
+        # 1. Safe DDL + opted-out multiline conn.execute(sa.text(...)) + opted-out batch_alter_table must pass
+        self._write(
+            "extensions/billing/migrations/versions/001_safe.py",
+            (
+                "import sqlalchemy as sa\n"
+                "from alembic import op\n"
+                "revision = '001_safe'\n"
+                "down_revision = None\n"
+                "def upgrade():\n"
+                "    conn = op.get_bind()\n"
+                "    op.execute('ALTER TABLE ext_billing DROP CONSTRAINT IF EXISTS ck_old')\n"
+                "    op.execute('ALTER TABLE ext_billing ALTER COLUMN status DROP DEFAULT')\n"
+                "    op.execute('ALTER TABLE ext_billing ALTER COLUMN status DROP NOT NULL')\n"
+                "    op.execute('ALTER TABLE ext_billing RENAME CONSTRAINT ck_a TO ck_b')\n"
+                "    op.execute('ALTER TABLE ext_billing ADD COLUMN x TEXT; DROP INDEX IF EXISTS idx_old')\n"
+                "    conn.execute(  # omh-allow-destructive-upgrade: retired in v2\n"
+                "        sa.text('ALTER TABLE ext_billing DROP COLUMN legacy')\n"
+                "    )\n"
+                "    with op.batch_alter_table('ext_billing') as batch_op:\n"
+                "        batch_op.drop_column('legacy_2')  # omh-allow-destructive-upgrade: retired in v2\n"
+                "def downgrade():\n"
+                "    pass\n"
+            ),
+        )
+        self.assertEqual(check_migration_hygiene(self.root), [])
+
+        # 2. Shorthand PG DROP/RENAME without COLUMN, batch_alter_table ops, and un-opted conn.execute(sa.text)
+        self._write(
+            "extensions/billing/migrations/versions/002_shorthand_and_batch.py",
+            (
+                "import sqlalchemy as sa\n"
+                "from alembic import op\n"
+                "revision = '002_shorthand_and_batch'\n"
+                "down_revision = '001_safe'\n"
+                "def upgrade():\n"
+                "    conn = op.get_bind()\n"
+                "    op.execute('ALTER TABLE _omh_pkg.tbl DROP IF EXISTS old_col')\n"
+                "    op.execute('ALTER TABLE _omh_pkg.tbl DROP old_col_2')\n"
+                "    op.execute('ALTER TABLE _omh_pkg.tbl RENAME old_col_3 TO new_col_3')\n"
+                "    conn.execute(sa.text('ALTER TABLE ext_billing DROP COLUMN legacy_3'))\n"
+                "    with op.batch_alter_table('ext_billing') as batch_op:\n"
+                "        batch_op.drop_column('batch_dropped')\n"
+                "        batch_op.alter_column('a', new_column_name='a_renamed')\n"
+                "def downgrade():\n"
+                "    pass\n"
+            ),
+        )
+        violation_list = check_migration_hygiene(self.root)
+        joined = "\n".join(violation_list)
+        self.assertEqual(len(violation_list), 6, msg=joined)
+        self.assertIn("DROP IF EXISTS OLD_COL", joined)
+        self.assertIn("DROP OLD_COL_2", joined)
+        self.assertIn("RENAME OLD_COL_3 TO", joined)
+        self.assertIn("SQL 'DROP COLUMN'", joined)
+        self.assertIn("batch_op.drop_column()", joined)
+        self.assertIn("batch_op.alter_column(..., new_column_name=...)", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
