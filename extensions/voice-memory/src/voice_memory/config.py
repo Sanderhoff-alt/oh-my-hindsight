@@ -23,15 +23,8 @@ DEFAULT_POOL_TIMEOUT_SECONDS = 10.0
 DEFAULT_DEADLINE_GRACE_SECONDS = 30.0
 
 
-def _parse_int_env(
-    environ: Mapping[str, str],
-    name: str,
-    default: int,
-    *,
-    minimum: int,
-) -> int:
-    raw = environ.get(name, "").strip()
-    if not raw:
+def _parse_int_env(environ: Mapping[str, str], name: str, default: int, *, minimum: int) -> int:
+    if not (raw := environ.get(name, "").strip()):
         return default
     try:
         value = int(raw)
@@ -42,15 +35,8 @@ def _parse_int_env(
     return value
 
 
-def _parse_float_env(
-    environ: Mapping[str, str],
-    name: str,
-    default: float,
-    *,
-    minimum_exclusive: float,
-) -> float:
-    raw = environ.get(name, "").strip()
-    if not raw:
+def _parse_float_env(environ: Mapping[str, str], name: str, default: float, *, minimum_exclusive: float) -> float:
+    if not (raw := environ.get(name, "").strip()):
         return default
     try:
         value = float(raw)
@@ -76,44 +62,18 @@ class VoiceMemoryConfig:
 def load_voice_memory_config(environ: Mapping[str, str] | None = None) -> VoiceMemoryConfig:
     """Load configuration from ``EXT_VOICE_MEMORY_*`` environment variables."""
     env = os.environ if environ is None else environ
-    api_key = env.get("EXT_VOICE_MEMORY_QIANFAN_API_KEY", "").strip() or None
-    base_url = (env.get("EXT_VOICE_MEMORY_QIANFAN_BASE_URL", "").strip() or DEFAULT_QIANFAN_BASE_URL).rstrip("/")
-    max_audio_seconds = _parse_int_env(
-        env,
-        "EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS",
-        DEFAULT_MAX_AUDIO_SECONDS,
-        minimum=1,
-    )
-    asr_timeout_seconds = _parse_float_env(
-        env,
-        "EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS",
-        DEFAULT_ASR_TIMEOUT_SECONDS,
-        minimum_exclusive=0.0,
-    )
-    usage_retention_days = _parse_int_env(
-        env,
-        "EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS",
-        DEFAULT_USAGE_RETENTION_DAYS,
-        minimum=0,
-    )
-    database_url = env.get("EXT_VOICE_MEMORY_DATABASE_URL", "").strip() or None
     return VoiceMemoryConfig(
-        qianfan_api_key=api_key,
-        qianfan_base_url=base_url,
-        max_audio_seconds=max_audio_seconds,
-        asr_timeout_seconds=asr_timeout_seconds,
-        usage_retention_days=usage_retention_days,
-        database_url=database_url,
+        qianfan_api_key=env.get("EXT_VOICE_MEMORY_QIANFAN_API_KEY", "").strip() or None,
+        qianfan_base_url=(env.get("EXT_VOICE_MEMORY_QIANFAN_BASE_URL", "").strip() or DEFAULT_QIANFAN_BASE_URL).rstrip("/"),
+        max_audio_seconds=_parse_int_env(env, "EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS", DEFAULT_MAX_AUDIO_SECONDS, minimum=1),
+        asr_timeout_seconds=_parse_float_env(env, "EXT_VOICE_MEMORY_ASR_TIMEOUT_SECONDS", DEFAULT_ASR_TIMEOUT_SECONDS, minimum_exclusive=0.0),
+        usage_retention_days=_parse_int_env(env, "EXT_VOICE_MEMORY_USAGE_RETENTION_DAYS", DEFAULT_USAGE_RETENTION_DAYS, minimum=0),
+        database_url=env.get("EXT_VOICE_MEMORY_DATABASE_URL", "").strip() or None,
     )
 
 
 def compute_deadline_at(started_at: datetime, asr_timeout_seconds: float) -> datetime:
     """Return deadline timestamp beyond which an ``in_progress`` attempt surfaces as ``unknown``."""
     ts = started_at if started_at.tzinfo is not None else started_at.replace(tzinfo=timezone.utc)
-    budget_seconds = (
-        DEFAULT_CONNECT_TIMEOUT_SECONDS
-        + DEFAULT_WRITE_TIMEOUT_SECONDS
-        + asr_timeout_seconds
-        + DEFAULT_DEADLINE_GRACE_SECONDS
-    )
-    return ts + timedelta(seconds=budget_seconds)
+    budget = DEFAULT_CONNECT_TIMEOUT_SECONDS + DEFAULT_WRITE_TIMEOUT_SECONDS + asr_timeout_seconds + DEFAULT_DEADLINE_GRACE_SECONDS
+    return ts + timedelta(seconds=budget)

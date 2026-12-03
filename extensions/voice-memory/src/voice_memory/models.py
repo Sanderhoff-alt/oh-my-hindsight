@@ -6,8 +6,6 @@ from pydantic import BaseModel
 
 
 class AsrUsageEntry(BaseModel):
-    """Single ASR usage record returned by the per-bank list endpoint."""
-
     id: str
     tenant_schema: str
     bank_id: str
@@ -27,8 +25,6 @@ class AsrUsageEntry(BaseModel):
 
 
 class AsrUsageListResponse(BaseModel):
-    """Paginated list of ASR usage records aligned with ``LLMRequestListResponse``."""
-
     bank_id: str
     total: int
     limit: int
@@ -38,8 +34,6 @@ class AsrUsageListResponse(BaseModel):
 
 
 class AsrUsageSeriesSums(BaseModel):
-    """Per-model or per-provider aggregate counters within a bucket or total."""
-
     attempts: int
     input_audio_ms: int
     provider_audio_ms: int
@@ -47,8 +41,6 @@ class AsrUsageSeriesSums(BaseModel):
 
 
 class AsrUsageStatsBucket(BaseModel):
-    """Single time bucket in ASR usage stats."""
-
     time: str
     statuses: dict[str, int]
     total: int
@@ -59,8 +51,6 @@ class AsrUsageStatsBucket(BaseModel):
 
 
 class AsrUsageStatsTotals(BaseModel):
-    """Aggregate totals across the queried ASR usage window."""
-
     statuses: dict[str, int]
     total: int
     input_audio_ms: int
@@ -70,8 +60,6 @@ class AsrUsageStatsTotals(BaseModel):
 
 
 class AsrUsageStatsResponse(BaseModel):
-    """ASR usage counts and audio duration sums grouped by time bucket."""
-
     bank_id: str
     period: str
     trunc: str

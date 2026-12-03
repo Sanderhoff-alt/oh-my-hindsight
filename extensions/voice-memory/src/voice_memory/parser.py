@@ -29,11 +29,7 @@ from voice_memory.config import (
     load_voice_memory_config,
 )
 from voice_memory.metrics import VoiceMemoryMetrics
-from voice_memory.repository import (
-    AsrUsageRepository,
-    resolve_current_schema_name,
-    resolve_current_tenant_and_bank,
-)
+from voice_memory.repository import AsrUsageRepository, resolve_current_schema_name, resolve_current_tenant_and_bank
 
 logger = logging.getLogger(__name__)
 
@@ -52,58 +48,43 @@ def build_asr_timeout(asr_timeout_seconds: float) -> httpx.Timeout:
 
 def _extract_provider_audio_ms(data: dict[str, Any]) -> int | None:
     raw = data.get("audio_duration")
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    if raw < 0:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
         return None
     return int(round(raw))
 
 
 def _extract_provider_request_id(data: dict[str, Any]) -> str | None:
     detailed = data.get("detailed_result")
-    if not isinstance(detailed, list) or not detailed:
+    if not isinstance(detailed, list) or not detailed or not isinstance(detailed[0], dict):
         return None
-    first = detailed[0]
-    if not isinstance(first, dict):
-        return None
-    corpus_no = first.get("corpus_no")
-    if corpus_no is None:
-        return None
-    text = str(corpus_no).strip()
-    return text or None
+    corpus_no = detailed[0].get("corpus_no")
+    return (str(corpus_no).strip() or None) if corpus_no is not None else None
 
 
 def _extract_transcript(data: dict[str, Any]) -> str:
     result = data.get("result")
-    if isinstance(result, list) and result and isinstance(result[0], str):
-        candidate = result[0].strip()
-        if candidate:
-            return candidate
+    if isinstance(result, list) and result and isinstance(result[0], str) and (candidate := result[0].strip()):
+        return candidate
 
     detailed = data.get("detailed_result")
-    if isinstance(detailed, list):
-        # Preserve original element order when begin_time ties or is absent.
-        def _sort_key(pair: tuple[int, Any]) -> tuple[float, int]:
-            idx, item = pair
-            if isinstance(item, dict):
-                raw_begin = item.get("begin_time")
-                if not isinstance(raw_begin, bool) and isinstance(raw_begin, (int, float)):
-                    return (float(raw_begin), idx)
-            return (0.0, idx)
+    if not isinstance(detailed, list):
+        return ""
 
-        parts: list[str] = []
-        for _, item in sorted(enumerate(detailed), key=_sort_key):
-            if not isinstance(item, dict):
-                continue
-            res = item.get("res")
-            if isinstance(res, list) and res and isinstance(res[0], str):
-                text = res[0].strip()
-                if text:
-                    parts.append(text)
-        if parts:
-            return "\n".join(parts)
+    def _sort_key(pair: tuple[int, Any]) -> tuple[float, int]:
+        idx, item = pair
+        raw = item.get("begin_time") if isinstance(item, dict) else None
+        return (float(raw), idx) if not isinstance(raw, bool) and isinstance(raw, (int, float)) else (0.0, idx)
 
-    return ""
+    parts = [
+        text
+        for _, item in sorted(enumerate(detailed), key=_sort_key)
+        if isinstance(item, dict)
+        and isinstance(res := item.get("res"), list)
+        and res
+        and isinstance(res[0], str)
+        and (text := res[0].strip())
+    ]
+    return "\n".join(parts)
 
 
 class _QianfanCallFailure(RuntimeError):
@@ -186,88 +167,25 @@ class QianfanASRParser(FileParser):
         """Close owned HTTP client and dedicated extension DB pool (if any)."""
         first_error: BaseException | None = None
         if self._bg_settle_tasks:
-            pending = tuple(self._bg_settle_tasks)
             try:
-                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5.0)
+                await asyncio.wait_for(asyncio.gather(*tuple(self._bg_settle_tasks), return_exceptions=True), timeout=5.0)
             except BaseException:
                 pass
         if self._owns_http_client and self._http_client is not None:
-            client = self._http_client
-            self._http_client = None
+            client, self._http_client = self._http_client, None
             try:
                 await client.aclose()
             except BaseException as exc:
                 first_error = exc
         if self._owns_repo:
             try:
-                res = self._repo.close()
-                if inspect.isawaitable(res):
+                if inspect.isawaitable(res := self._repo.close()):
                     await res
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
         if first_error is not None:
             raise first_error
-
-    async def _safe_settle(
-        self,
-        usage_id: UUID | None,
-        *,
-        status: str,
-        ended_at: datetime,
-        duration_ms: int,
-        provider_audio_ms: int | None = None,
-        provider_request_id: str | None = None,
-        error_code: str | None = None,
-        error: str | None = None,
-    ) -> None:
-        if usage_id is None:
-            return
-        try:
-            await self._repo.settle_attempt(
-                usage_id,
-                status=status,
-                ended_at=ended_at,
-                duration_ms=duration_ms,
-                provider_audio_ms=provider_audio_ms,
-                provider_request_id=provider_request_id,
-                error_code=error_code,
-                error=error,
-            )
-        except Exception:
-            logger.warning("Failed to settle asr_usage row %s", usage_id, exc_info=True)
-
-    async def _safe_settle_shielded(
-        self,
-        usage_id: UUID | None,
-        *,
-        suppress_cancel: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        if usage_id is None:
-            return
-        task = asyncio.create_task(self._safe_settle(usage_id, **kwargs))
-        self._bg_settle_tasks.add(task)
-
-        def _on_done(done_task: asyncio.Task[None]) -> None:
-            self._bg_settle_tasks.discard(done_task)
-            if not done_task.cancelled():
-                done_task.exception()
-
-        task.add_done_callback(_on_done)
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
-        except TimeoutError:
-            logger.warning(
-                "Timed out waiting for shielded asr_usage settlement %s; continuing in background",
-                usage_id,
-            )
-        except asyncio.CancelledError:
-            if not suppress_cancel:
-                raise
-        except BaseException:
-            if not suppress_cancel:
-                raise
 
     async def _finish_attempt(
         self,
@@ -282,36 +200,40 @@ class QianfanASRParser(FileParser):
         provider_request_id: str | None = None,
         error_code: str | None = None,
         error: str | None = None,
-        shielded: bool = False,
         suppress_cancel: bool = False,
     ) -> None:
         ended_at = datetime.now(timezone.utc)
         elapsed_seconds = max(0.0, time.monotonic() - started_mono)
         duration_ms = round(elapsed_seconds * 1000.0)
         try:
-            if shielded:
-                await self._safe_settle_shielded(
-                    usage_id,
-                    suppress_cancel=suppress_cancel,
-                    status=status,
-                    ended_at=ended_at,
-                    duration_ms=duration_ms,
-                    provider_audio_ms=provider_audio_ms,
-                    provider_request_id=provider_request_id,
-                    error_code=error_code,
-                    error=error,
+            if usage_id is not None:
+                async def _do_settle() -> None:
+                    try:
+                        await self._repo.settle_attempt(
+                            usage_id,
+                            status=status,
+                            ended_at=ended_at,
+                            duration_ms=duration_ms,
+                            provider_audio_ms=provider_audio_ms,
+                            provider_request_id=provider_request_id,
+                            error_code=error_code,
+                            error=error,
+                        )
+                    except Exception:
+                        logger.warning("Failed to settle asr_usage row %s", usage_id, exc_info=True)
+
+                task = asyncio.create_task(_do_settle())
+                self._bg_settle_tasks.add(task)
+                task.add_done_callback(
+                    lambda t: (self._bg_settle_tasks.discard(t), None if t.cancelled() else t.exception())
                 )
-            else:
-                await self._safe_settle(
-                    usage_id,
-                    status=status,
-                    ended_at=ended_at,
-                    duration_ms=duration_ms,
-                    provider_audio_ms=provider_audio_ms,
-                    provider_request_id=provider_request_id,
-                    error_code=error_code,
-                    error=error,
-                )
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                except TimeoutError:
+                    logger.warning("Timed out waiting for shielded asr_usage settlement %s; continuing in background", usage_id)
+                except BaseException:
+                    if not suppress_cancel:
+                        raise
         finally:
             self._metrics.record_asr_attempt(
                 provider=QIANFAN_PROVIDER_NAME,
@@ -324,18 +246,12 @@ class QianfanASRParser(FileParser):
             )
 
     async def _call_topspeed(
-        self,
-        file_data: bytes,
-        meta: AudioMetadata,
-        api_key: str,
+        self, file_data: bytes, meta: AudioMetadata, api_key: str
     ) -> tuple[str, int | None, str | None]:
         client = await self._get_http_client()
         endpoint = f"{self._config.qianfan_base_url}{QIANFAN_TOPSPEED_PATH}"
         body = await asyncio.to_thread(_encode_topspeed_payload, file_data, meta.audio_format)
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         try:
             response = await client.post(endpoint, content=body, headers=headers)
         except httpx.TimeoutException as exc:
@@ -388,8 +304,7 @@ class QianfanASRParser(FileParser):
                 provider_request_id=provider_request_id,
             )
 
-        transcript = _extract_transcript(data)
-        if not transcript:
+        if not (transcript := _extract_transcript(data)):
             raise _QianfanCallFailure(
                 "Qianfan ASR returned no usable transcript",
                 error_code="no_usable_transcript",
@@ -397,28 +312,17 @@ class QianfanASRParser(FileParser):
                 provider_audio_ms=provider_audio_ms,
                 provider_request_id=provider_request_id,
             )
-
         return transcript, provider_audio_ms, provider_request_id
 
     async def convert(self, file_data: bytes, filename: str) -> str:
         """Validate audio bytes, call Qianfan ``topspeed``, record usage/metrics, and return text."""
-        meta = await asyncio.to_thread(
-            inspect_audio,
-            file_data,
-            filename,
-            max_audio_seconds=self._config.max_audio_seconds,
-        )
-
-        api_key = self._config.qianfan_api_key
-        if not api_key:
+        meta = await asyncio.to_thread(inspect_audio, file_data, filename, max_audio_seconds=self._config.max_audio_seconds)
+        if not (api_key := self._config.qianfan_api_key):
             raise RuntimeError("EXT_VOICE_MEMORY_QIANFAN_API_KEY is required to run qianfan_asr")
 
         tenant_bank = resolve_current_tenant_and_bank()
         tenant_label = tenant_bank[0] if tenant_bank is not None else resolve_current_schema_name()
-
-        started_at = datetime.now(timezone.utc)
-        started_mono = time.monotonic()
-        deadline_at = compute_deadline_at(started_at, self._config.asr_timeout_seconds)
+        started_at, started_mono = datetime.now(timezone.utc), time.monotonic()
 
         usage_id: UUID | None = None
         if tenant_bank is not None:
@@ -430,69 +334,36 @@ class QianfanASRParser(FileParser):
                 provider=QIANFAN_PROVIDER_NAME,
                 model=QIANFAN_MODEL_NAME,
                 started_at=started_at,
-                deadline_at=deadline_at,
+                deadline_at=compute_deadline_at(started_at, self._config.asr_timeout_seconds),
                 input_audio_ms=meta.duration_ms,
             )
 
+        common = {"meta": meta, "tenant_label": tenant_label, "started_mono": started_mono}
         try:
-            transcript, provider_audio_ms, provider_request_id = await self._call_topspeed(
-                file_data,
-                meta,
-                api_key,
-            )
+            transcript, provider_audio_ms, provider_request_id = await self._call_topspeed(file_data, meta, api_key)
         except _QianfanCallFailure as exc:
             await self._finish_attempt(
-                usage_id,
-                meta=meta,
-                tenant_label=tenant_label,
-                started_mono=started_mono,
-                status="failed",
-                outcome=exc.outcome,
-                provider_audio_ms=exc.provider_audio_ms,
-                provider_request_id=exc.provider_request_id,
-                error_code=exc.error_code,
-                error=str(exc),
-                shielded=True,
+                usage_id, **common, status="failed", outcome=exc.outcome,
+                provider_audio_ms=exc.provider_audio_ms, provider_request_id=exc.provider_request_id,
+                error_code=exc.error_code, error=str(exc),
             )
             raise RuntimeError(str(exc)) from exc
         except Exception as exc:
             await self._finish_attempt(
-                usage_id,
-                meta=meta,
-                tenant_label=tenant_label,
-                started_mono=started_mono,
-                status="failed",
-                outcome="transcription_failed",
-                error_code="transcription_failed",
-                error=f"{type(exc).__name__}: {exc}",
-                shielded=True,
+                usage_id, **common, status="failed", outcome="transcription_failed",
+                error_code="transcription_failed", error=f"{type(exc).__name__}: {exc}",
             )
             raise
         except BaseException as exc:
             await self._finish_attempt(
-                usage_id,
-                meta=meta,
-                tenant_label=tenant_label,
-                started_mono=started_mono,
-                status="failed",
-                outcome="cancelled",
-                error_code="cancelled",
-                error=f"{type(exc).__name__}",
-                shielded=True,
-                suppress_cancel=True,
+                usage_id, **common, status="failed", outcome="cancelled",
+                error_code="cancelled", error=type(exc).__name__, suppress_cancel=True,
             )
             raise
 
         await self._finish_attempt(
-            usage_id,
-            meta=meta,
-            tenant_label=tenant_label,
-            started_mono=started_mono,
-            status="succeeded",
-            outcome="succeeded",
-            provider_audio_ms=provider_audio_ms,
-            provider_request_id=provider_request_id,
-            shielded=True,
+            usage_id, **common, status="succeeded", outcome="succeeded",
+            provider_audio_ms=provider_audio_ms, provider_request_id=provider_request_id,
         )
         return transcript
 

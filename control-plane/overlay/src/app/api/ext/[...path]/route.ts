@@ -12,60 +12,47 @@ const PASSTHROUGH_RESPONSE_HEADERS = [
 ];
 
 function validateAndEncodeSubpath(rawSegments: string[] | undefined): string[] | null {
-  if (!rawSegments || rawSegments.length === 0) return null;
-
+  if (!rawSegments?.length) return null;
   const decodedSegments: string[] = [];
   for (const segment of rawSegments) {
     if (!segment) return null;
-    let decoded: string;
     try {
-      decoded = decodeURIComponent(segment);
+      const decoded = decodeURIComponent(segment);
+      if (
+        !decoded ||
+        decoded === "." ||
+        decoded === ".." ||
+        /[/\\\0:]/.test(decoded)
+      ) {
+        return null;
+      }
+      decodedSegments.push(decoded);
     } catch {
       return null;
     }
-    if (
-      !decoded ||
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\") ||
-      decoded.includes("\0") ||
-      decoded.includes(":")
-    ) {
-      return null;
-    }
-    decodedSegments.push(decoded);
   }
   return decodedSegments;
-}
-
-function isPrefixAllowed(subpath: string, allowlist: readonly string[]): boolean {
-  return allowlist.some((prefix) => subpath === prefix || subpath.startsWith(`${prefix}/`));
 }
 
 async function handleExtProxy(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> }
 ): Promise<Response> {
-  const { path: rawSegments } = await context.params;
-  const safeSegments = validateAndEncodeSubpath(rawSegments);
+  const safeSegments = validateAndEncodeSubpath((await context.params).path);
   if (!safeSegments) {
     return NextResponse.json({ error: "Invalid extension proxy path" }, { status: 400 });
   }
 
   const normalizedSubpath = safeSegments.join("/");
   const allowlist = getAllowedExtProxyPrefixes();
-  if (allowlist.length === 0 || !isPrefixAllowed(normalizedSubpath, allowlist)) {
+  if (!allowlist.some((prefix) => normalizedSubpath === prefix || normalizedSubpath.startsWith(`${prefix}/`))) {
     return NextResponse.json({ error: "Extension proxy path not allowed" }, { status: 403 });
   }
 
   const baseDataplane = new URL(DATAPLANE_URL);
-  const encodedPath = safeSegments.map((seg) => encodeURIComponent(seg)).join("/");
-  const basePathPrefix = baseDataplane.pathname.replace(/\/+$/, "");
-  const targetUrl = new URL(`${baseDataplane.origin}${basePathPrefix}/ext/${encodedPath}`);
+  const encodedPath = safeSegments.map(encodeURIComponent).join("/");
+  const targetUrl = new URL(`${baseDataplane.origin}${baseDataplane.pathname.replace(/\/+$/, "")}/ext/${encodedPath}`);
   targetUrl.search = request.nextUrl.search;
-
-  // Defense-in-depth: guarantee target never leaves the configured dataplane origin.
   if (targetUrl.origin !== baseDataplane.origin) {
     return NextResponse.json({ error: "Invalid upstream target origin" }, { status: 403 });
   }
@@ -94,19 +81,12 @@ async function handleExtProxy(
       const value = upstream.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }
-
-    const contentType = responseHeaders.get("content-type") || "";
-    if (contentType.includes("text/event-stream")) {
+    if ((responseHeaders.get("content-type") || "").includes("text/event-stream")) {
       responseHeaders.set("Cache-Control", "no-cache, no-transform");
     }
 
-    const isNullBodyStatus =
-      upstream.status === 204 ||
-      upstream.status === 205 ||
-      upstream.status === 304 ||
-      request.method === "HEAD";
-
-    return new NextResponse(isNullBodyStatus ? null : upstream.body, {
+    const isNullBody = [204, 205, 304].includes(upstream.status) || request.method === "HEAD";
+    return new NextResponse(isNullBody ? null : upstream.body, {
       status: upstream.status,
       headers: responseHeaders,
     });
@@ -121,10 +101,12 @@ async function handleExtProxy(
   }
 }
 
-export const GET = handleExtProxy;
-export const HEAD = handleExtProxy;
-export const POST = handleExtProxy;
-export const PUT = handleExtProxy;
-export const PATCH = handleExtProxy;
-export const DELETE = handleExtProxy;
-export const OPTIONS = handleExtProxy;
+export {
+  handleExtProxy as DELETE,
+  handleExtProxy as GET,
+  handleExtProxy as HEAD,
+  handleExtProxy as OPTIONS,
+  handleExtProxy as PATCH,
+  handleExtProxy as POST,
+  handleExtProxy as PUT,
+};

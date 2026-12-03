@@ -8,37 +8,29 @@ from sqlalchemy import engine_from_config, pool, text
 config = context.config
 
 
-def run_migrations_offline() -> None:
-    url = config.get_main_option("sqlalchemy.url")
+def _base_opts(*, include_schemas: bool = False) -> tuple[str | None, dict[str, object]]:
     version_table = config.get_main_option("omh.version_table")
     target_schema = config.get_main_option("omh.target_schema") or None
-
-    context_opts: dict[str, object] = {
-        "url": url,
-        "target_metadata": None,
-        "literal_binds": True,
-        "dialect_opts": {"paramstyle": "named"},
-    }
+    opts: dict[str, object] = {"target_metadata": None}
     if version_table:
-        context_opts["version_table"] = version_table
+        opts["version_table"] = version_table
     if target_schema:
-        context_opts["version_table_schema"] = target_schema
+        opts["version_table_schema"] = target_schema
+        if include_schemas:
+            opts["include_schemas"] = True
+    return target_schema, opts
 
-    context.configure(**context_opts)
+
+def run_migrations_offline() -> None:
+    _, opts = _base_opts()
+    context.configure(url=config.get_main_option("sqlalchemy.url"), literal_binds=True, dialect_opts={"paramstyle": "named"}, **opts)
     with context.begin_transaction():
         context.run_migrations()
 
 
 def run_migrations_online() -> None:
-    version_table = config.get_main_option("omh.version_table")
-    target_schema = config.get_main_option("omh.target_schema") or None
-
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
-
+    target_schema, opts = _base_opts(include_schemas=True)
+    connectable = engine_from_config(config.get_section(config.config_ini_section, {}), prefix="sqlalchemy.", poolclass=pool.NullPool)
     with connectable.connect() as connection:
         connection.execute(text("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE"))
         connection.commit()
@@ -47,18 +39,7 @@ def run_migrations_online() -> None:
             connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{safe_schema}"'))
             connection.execute(text(f'SET search_path TO "{safe_schema}", public'))
             connection.commit()
-
-        context_opts: dict[str, object] = {
-            "connection": connection,
-            "target_metadata": None,
-        }
-        if version_table:
-            context_opts["version_table"] = version_table
-        if target_schema:
-            context_opts["version_table_schema"] = target_schema
-            context_opts["include_schemas"] = True
-
-        context.configure(**context_opts)
+        context.configure(connection=connection, **opts)
         with context.begin_transaction():
             context.run_migrations()
         connection.commit()
