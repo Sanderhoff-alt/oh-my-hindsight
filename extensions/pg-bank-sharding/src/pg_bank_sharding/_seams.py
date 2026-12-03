@@ -1,4 +1,4 @@
-"""Isolated pre-#7072 runtime seams and fail-fast contract verification for pg-bank-sharding."""
+"""Isolated runtime seams and fail-fast contract verification for pg-bank-sharding."""
 
 from __future__ import annotations
 
@@ -16,31 +16,22 @@ from typing import Any
 
 from hindsight_api.config import DEFAULT_DATABASE_SCHEMA
 from hindsight_api.engine import schema as _schema_mod
+from hindsight_api.engine import vector_index_health as _vih_mod
 from hindsight_api.engine.memories import get_memories
 from hindsight_api.engine.memories import pg as _pg_pkg
 from hindsight_api.engine.memories import postgres as _postgres_mod
 from hindsight_api.engine.schema import STORE_TABLES, _is_oracle, get_current_schema
 from hindsight_api.engine.search import bm25_term_selection as _bm25_mod
-from hindsight_api.engine import vector_index_health as _vih_mod
 
 from pg_bank_sharding.router import fq_ident, quote_ident
 
-_active_shard_prefix: ContextVar[str | None] = ContextVar(
-    "omh_pg_bank_sharding_active_prefix",
-    default=None,
-)
+_active_shard_prefix: ContextVar[str | None] = ContextVar("omh_pg_bank_sharding_active_prefix", default=None)
 _active_route_ctx: ContextVar[tuple[str, str, str | None] | None] = ContextVar(
     "omh_pg_bank_sharding_active_route_ctx",
     default=None,
 )
 
-_REQUIRED_PG_HOLDOUT_MODULES: tuple[str, ...] = (
-    "entity_resolver",
-    "links",
-    "recall",
-    "link_expansion",
-)
-
+_REQUIRED_PG_HOLDOUT_MODULES = ("entity_resolver", "links", "recall", "link_expansion")
 _install_lock = threading.Lock()
 
 _orig_fq_store_table = _schema_mod.fq_store_table
@@ -63,11 +54,9 @@ def get_active_route_ctx() -> tuple[str, str, str | None] | None:
 
 
 @contextmanager
-def shard_prefix_scope(prefix: str | None) -> Iterator[None]:
-    """Scope ``STORE_TABLES`` SQL resolution in the current task to ``prefix``."""
-    normalized = prefix if prefix else None
-    p_tok = _active_shard_prefix.set(normalized)
-    r_tok = _active_route_ctx.set(None)
+def _scope_vars(prefix: str | None, route_ctx: tuple[str, str, str | None] | None) -> Iterator[None]:
+    p_tok = _active_shard_prefix.set(prefix or None)
+    r_tok = _active_route_ctx.set(route_ctx)
     try:
         yield
     finally:
@@ -76,24 +65,25 @@ def shard_prefix_scope(prefix: str | None) -> Iterator[None]:
 
 
 @contextmanager
+def shard_prefix_scope(prefix: str | None) -> Iterator[None]:
+    """Scope ``STORE_TABLES`` SQL resolution in the current task to ``prefix``."""
+    with _scope_vars(prefix, None):
+        yield
+
+
+@contextmanager
 def shard_route_scope(schema: str, bank_id: str, prefix: str | None) -> Iterator[None]:
     """Scope ``STORE_TABLES`` SQL resolution to ``(schema, bank_id, prefix)``."""
-    normalized = prefix if prefix else None
-    p_tok = _active_shard_prefix.set(normalized)
-    r_tok = _active_route_ctx.set((schema, bank_id, normalized))
-    try:
+    normalized = prefix or None
+    with _scope_vars(normalized, (schema, bank_id, normalized)):
         yield
-    finally:
-        _active_route_ctx.reset(r_tok)
-        _active_shard_prefix.reset(p_tok)
 
 
 @functools.wraps(_orig_fq_store_table)
 def _sharded_fq_store_table(table_name: str) -> str:
     prefix = _active_shard_prefix.get()
     if prefix and table_name in STORE_TABLES and not _is_oracle():
-        schema_name = get_current_schema() or DEFAULT_DATABASE_SCHEMA
-        return fq_ident(schema_name, f"{prefix}_{table_name}")
+        return fq_ident(get_current_schema() or DEFAULT_DATABASE_SCHEMA, f"{prefix}_{table_name}")
     return _orig_fq_store_table(table_name)
 
 
@@ -101,58 +91,22 @@ def _sharded_fq_store_table(table_name: str) -> str:
 def _sharded_fq_store_table_explicit(table: str, schema: str | None = None) -> str:
     prefix = _active_shard_prefix.get()
     if prefix and table in STORE_TABLES and not _is_oracle():
-        if schema:
-            return fq_ident(schema, f"{prefix}_{table}")
-        return quote_ident(f"{prefix}_{table}")
+        return fq_ident(schema, f"{prefix}_{table}") if schema else quote_ident(f"{prefix}_{table}")
     return _orig_fq_store_table_explicit(table, schema)
 
 
-@functools.wraps(_orig_select_selective_bm25_tokens)
-async def _sharded_select_selective_bm25_tokens(
-    conn: Any,
-    tokens: list[str],
-    *,
-    schema: str,
-    table: str,
-    language: str,
-    max_terms: int,
-) -> list[str]:
-    prefix = _active_shard_prefix.get()
-    if prefix and table == "memory_units":
-        table = f"{prefix}_memory_units"
-    return await _orig_select_selective_bm25_tokens(
-        conn,
-        tokens,
-        schema=schema,
-        table=table,
-        language=language,
-        max_terms=max_terms,
-    )
+def _wrap_bm25_table_arg(fn: Any) -> Any:
+    @functools.wraps(fn)
+    async def _wrapped(*args: Any, table: str, **kwargs: Any) -> Any:
+        if (prefix := _active_shard_prefix.get()) and table == "memory_units":
+            table = f"{prefix}_memory_units"
+        return await fn(*args, table=table, **kwargs)
+
+    return _wrapped
 
 
-@functools.wraps(_orig_build_bm25_query_text)
-async def _sharded_build_bm25_query_text(
-    conn: Any,
-    dialect: Any,
-    *,
-    tokens: list[str],
-    query_text: str,
-    table: str,
-    language: str,
-    config: Any,
-) -> str:
-    prefix = _active_shard_prefix.get()
-    if prefix and table == "memory_units":
-        table = f"{prefix}_memory_units"
-    return await _orig_build_bm25_query_text(
-        conn,
-        dialect,
-        tokens=tokens,
-        query_text=query_text,
-        table=table,
-        language=language,
-        config=config,
-    )
+_sharded_select_selective_bm25_tokens = _wrap_bm25_table_arg(_orig_select_selective_bm25_tokens)
+_sharded_build_bm25_query_text = _wrap_bm25_table_arg(_orig_build_bm25_query_text)
 
 
 @functools.wraps(_orig_plan_bank_vector_indexes)
@@ -170,30 +124,29 @@ async def _sharded_plan_bank_vector_indexes(
     return await _orig_plan_bank_vector_indexes(conn, schema, bank_id, trigger=trigger)
 
 
+_SEAM_PAIRS: tuple[tuple[Any, Any], ...] = (
+    (_orig_fq_store_table, _sharded_fq_store_table),
+    (_orig_fq_store_table_explicit, _sharded_fq_store_table_explicit),
+    (_orig_build_bm25_query_text, _sharded_build_bm25_query_text),
+    (_orig_select_selective_bm25_tokens, _sharded_select_selective_bm25_tokens),
+    (_orig_plan_bank_vector_indexes, _sharded_plan_bank_vector_indexes),
+)
+
+
 def _iter_pg_submodules() -> dict[str, ModuleType]:
-    discovered: dict[str, ModuleType] = {}
-    for mod_info in pkgutil.iter_modules(_pg_pkg.__path__):
-        full_name = f"{_pg_pkg.__name__}.{mod_info.name}"
-        discovered[mod_info.name] = importlib.import_module(full_name)
-    return discovered
+    return {
+        info.name: importlib.import_module(f"{_pg_pkg.__name__}.{info.name}")
+        for info in pkgutil.iter_modules(_pg_pkg.__path__)
+    }
 
 
 def _rebind_module_attrs(modules: list[ModuleType]) -> None:
     for mod in modules:
         for attr_name, val in list(vars(mod).items()):
-            if val is _orig_fq_store_table or val is _sharded_fq_store_table:
-                setattr(mod, attr_name, _sharded_fq_store_table)
-            elif val is _orig_fq_store_table_explicit or val is _sharded_fq_store_table_explicit:
-                setattr(mod, attr_name, _sharded_fq_store_table_explicit)
-            elif val is _orig_build_bm25_query_text or val is _sharded_build_bm25_query_text:
-                setattr(mod, attr_name, _sharded_build_bm25_query_text)
-            elif (
-                val is _orig_select_selective_bm25_tokens
-                or val is _sharded_select_selective_bm25_tokens
-            ):
-                setattr(mod, attr_name, _sharded_select_selective_bm25_tokens)
-            elif val is _orig_plan_bank_vector_indexes or val is _sharded_plan_bank_vector_indexes:
-                setattr(mod, attr_name, _sharded_plan_bank_vector_indexes)
+            for orig_fn, sharded_fn in _SEAM_PAIRS:
+                if val is orig_fn or val is sharded_fn:
+                    setattr(mod, attr_name, sharded_fn)
+                    break
 
 
 def _install_engine_seams() -> None:
@@ -222,7 +175,7 @@ def _install_engine_seams() -> None:
                 await store.drop_bank_storage(bound.arguments["bank_id"])
         return result
 
-    if getattr(engine_cls.delete_bank, "_omh_sharding_seam", False) is False:
+    if not getattr(engine_cls.delete_bank, "_omh_sharding_seam", False):
         _sharded_delete_bank._omh_sharding_seam = True  # type: ignore[attr-defined]
         engine_cls.delete_bank = _sharded_delete_bank  # type: ignore[method-assign]
 
@@ -234,13 +187,12 @@ def _install_engine_seams() -> None:
     async def _sharded_run_reconcile(self: Any, *args: Any, **kwargs: Any) -> Any:
         result = await _orig_run_consolidation_reconcile(self, *args, **kwargs)
         if self._engine is not None:
-            store = get_memories()
-            reconcile_fn = getattr(store, "reconcile_sharded_consolidation", None)
+            reconcile_fn = getattr(get_memories(), "reconcile_sharded_consolidation", None)
             if callable(reconcile_fn):
                 await reconcile_fn(self._engine, stop_event=getattr(self, "_stop", None))
         return result
 
-    if getattr(loop_cls._run_reconcile, "_omh_sharding_seam", False) is False:
+    if not getattr(loop_cls._run_reconcile, "_omh_sharding_seam", False):
         _sharded_run_reconcile._omh_sharding_seam = True  # type: ignore[attr-defined]
         loop_cls._run_reconcile = _sharded_run_reconcile  # type: ignore[method-assign]
 
@@ -249,15 +201,6 @@ def verify_seam_contracts() -> None:
     """Fail fast with an actionable ``RuntimeError`` if any upstream seam contract drifted."""
     from hindsight_api.engine import maintenance as maint_mod
     from hindsight_api.engine import memory_engine as me_mod
-
-    if _schema_mod.fq_store_table is not _sharded_fq_store_table:
-        raise RuntimeError("Seam contract violation: schema.fq_store_table is not bound")
-    if _schema_mod.fq_store_table_explicit is not _sharded_fq_store_table_explicit:
-        raise RuntimeError("Seam contract violation: schema.fq_store_table_explicit is not bound")
-    if _postgres_mod.fq_store_table is not _sharded_fq_store_table:
-        raise RuntimeError("Seam contract violation: postgres.fq_store_table is not bound")
-    if _postgres_mod.fq_store_table_explicit is not _sharded_fq_store_table_explicit:
-        raise RuntimeError("Seam contract violation: postgres.fq_store_table_explicit is not bound")
 
     pg_mods = _iter_pg_submodules()
     for mod_name in _REQUIRED_PG_HOLDOUT_MODULES:
@@ -271,14 +214,23 @@ def verify_seam_contracts() -> None:
                 f"Seam contract violation: pg.{mod_name}.fq_table was not rebound to sharded resolver"
             )
 
-    if _bm25_mod.build_bm25_query_text is not _sharded_build_bm25_query_text:
-        raise RuntimeError("Seam contract violation: bm25_term_selection.build_bm25_query_text not bound")
-    if _bm25_mod.select_selective_bm25_tokens is not _sharded_select_selective_bm25_tokens:
-        raise RuntimeError(
-            "Seam contract violation: bm25_term_selection.select_selective_bm25_tokens not bound"
-        )
-    if getattr(pg_mods["recall"], "build_bm25_query_text", None) is not _sharded_build_bm25_query_text:
-        raise RuntimeError("Seam contract violation: pg.recall.build_bm25_query_text not bound")
+    for mod, attr, expected, label in (
+        (_schema_mod, "fq_store_table", _sharded_fq_store_table, "schema.fq_store_table"),
+        (_schema_mod, "fq_store_table_explicit", _sharded_fq_store_table_explicit, "schema.fq_store_table_explicit"),
+        (_postgres_mod, "fq_store_table", _sharded_fq_store_table, "postgres.fq_store_table"),
+        (_postgres_mod, "fq_store_table_explicit", _sharded_fq_store_table_explicit, "postgres.fq_store_table_explicit"),
+        (_bm25_mod, "build_bm25_query_text", _sharded_build_bm25_query_text, "bm25_term_selection.build_bm25_query_text"),
+        (
+            _bm25_mod,
+            "select_selective_bm25_tokens",
+            _sharded_select_selective_bm25_tokens,
+            "bm25_term_selection.select_selective_bm25_tokens",
+        ),
+        (pg_mods["recall"], "build_bm25_query_text", _sharded_build_bm25_query_text, "pg.recall.build_bm25_query_text"),
+        (_vih_mod, "plan_bank_vector_indexes", _sharded_plan_bank_vector_indexes, "vector_index_health.plan_bank_vector_indexes"),
+    ):
+        if getattr(mod, attr, None) is not expected:
+            raise RuntimeError(f"Seam contract violation: {label} is not bound")
 
     for label, fn, expected_params in (
         ("select_selective_bm25_tokens", _orig_select_selective_bm25_tokens, {"schema", "table", "language", "max_terms"}),
@@ -288,15 +240,12 @@ def verify_seam_contracts() -> None:
     ):
         if fn is None:
             raise RuntimeError(f"Seam contract violation: original callable for {label} was not captured")
-        actual_params = set(inspect.signature(fn).parameters)
-        missing = expected_params - actual_params
+        missing = expected_params - set(inspect.signature(fn).parameters)
         if missing:
             raise RuntimeError(
                 f"Seam contract violation: {label} signature missing expected parameter(s) {sorted(missing)}"
             )
 
-    if _vih_mod.plan_bank_vector_indexes is not _sharded_plan_bank_vector_indexes:
-        raise RuntimeError("Seam contract violation: vector_index_health.plan_bank_vector_indexes not bound")
     if not getattr(me_mod.MemoryEngine.delete_bank, "_omh_sharding_seam", False):
         raise RuntimeError("Seam contract violation: MemoryEngine.delete_bank seam not installed")
     if not getattr(maint_mod.MaintenanceLoop._run_reconcile, "_omh_sharding_seam", False):
@@ -323,9 +272,7 @@ def install_sharding_seams() -> None:
     with _install_lock:
         pg_submodules = _iter_pg_submodules()
         loaded_api_mods = [
-            m
-            for name, m in list(sys.modules.items())
-            if isinstance(m, ModuleType) and name.startswith("hindsight_api.")
+            m for name, m in list(sys.modules.items()) if isinstance(m, ModuleType) and name.startswith("hindsight_api.")
         ]
         _rebind_module_attrs(
             [_schema_mod, _postgres_mod, _bm25_mod, _vih_mod, *pg_submodules.values(), *loaded_api_mods]
