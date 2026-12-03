@@ -55,7 +55,7 @@ Layered non-invasive wiring from Control Plane and clients through `omh-bootstra
 > [!NOTE]
 > **Upstream Baseline**: Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0).
 >
-> The project is under active evolution without backward-compatibility guarantees.
+> **Upgrade Compatibility**: Guaranteed across stable releases (e.g., `v0.1.0 → v0.2.0` or directly `v0.1.0 → v1.0.0`, where each release pins both the core Hindsight submodule and all extensions); unreleased `main`, nightly, and pre-release / RC tags (`alpha`/`beta`/`rc`) do not carry upgrade-compatibility guarantees.
 
 | Component | Status | Capabilities | Docs |
 | :--- | :---: | :--- | :--- |

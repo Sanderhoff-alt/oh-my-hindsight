@@ -76,8 +76,9 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 与 `voice-memory` 不同，**`pg-bank-sharding` 直接掌管了分表 Bank 记忆数据的物理存放表名（`<prefix>_*`）**，因此**不能**直接把 `pg_bank_sharding` 从 `OMH_ENABLED_EXTENSIONS` 删掉了事：
 
-- 若直接停用扩展，原生 `PostgresMemories` 只会去读核心共享表（`memory_units` 等），已分表 Bank 里的数据仍留在 `<prefix>_*` 表里无法被查到。
-- **无损停用/回退步骤**：
+- 若直接停用扩展，原生 `PostgresMemories` 只会去读写核心共享表（`memory_units` 等）：已分表 Bank 的历史数据会留在 `<prefix>_*` 表里查不到；而且停用期间若继续对这些 Bank 写入，日后重新启用 `pg_bank_sharding` 切回分表路由时还会引发**数据脑裂**。
+- **临时暂停分表（日后可能重新恢复）**：请**保持 `pg_bank_sharding` 处于启用状态**，仅将 `EXT_PG_BANK_SHARDING_MODE` 设为 `none`（存量分表继续正常路由，新建 Bank 落共享表），之后随时改回 `all_new` 或 `allowlist` 即可零脑裂恢复。
+- **彻底无损停用/回退步骤**：
   1. 在 `SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded';` 列出所有已分表 Bank；
   2. 在扩展仍开启状态下，逐个执行 `hindsight-admin export-bank --bank <bank_id> --output <path>` 导出归档，随后删除这些分表 Bank（自动 `DROP TABLE` 清理 `<prefix>_*`）；
   3. 从 `OMH_ENABLED_EXTENSIONS` 移除 `pg_bank_sharding` 并重启服务；

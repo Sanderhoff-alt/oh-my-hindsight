@@ -59,6 +59,25 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
 3. 在目标 PostgreSQL 库上获取双参数 Advisory Lock `pg_try_advisory_lock(0x4F4D48, objid)`（以 `classid=0x4F4D48` 与内核的 `0` 物理隔离）。
 4. 严禁跨库建立指向内核表（如 `banks`、`documents`）的物理 SQL `FOREIGN KEY`，统一改用逻辑关联字段（如 `tenant_schema` + `bank_id` 加索引）。
 5. 每个迁移文件顶层都必须同时定义 `def upgrade()` 与 `def downgrade()`（即便运行时只触发升级，也需保留以便人工/灰度回滚）；禁止写 `op.execute("COMMIT")`，凡含 `CONCURRENTLY` 的 DDL 必须放在 `with op.get_context().autocommit_block():` 块内。
+6. 每个扩展包的 `versions/` 目录必须无环且收拢为**单 head**（并行 PR 产生分叉时需在线性化或补 Alembic merge revision 后再合入 `main`），并遵守滚动发布 **Expand-and-Contract** 规范：`upgrade()` 中禁止出现会破坏存活旧副本的破坏性 DDL（`DROP TABLE`、`DROP COLUMN`、`RENAME COLUMN`、`RENAME TO` 或 `op.alter_column(..., new_column_name=...)`），仅在旧副本全部下线后的收缩阶段允许通过 `# omh-allow-destructive-upgrade: <reason>` 显式豁免。以上规则均由 `scripts/check_extension_hygiene.py --migration-hygiene` 在 CI 中静态强校验。
+
+### 4.3 三轨表结构演进模型与双线交叉升级
+
+整个仓库的 PostgreSQL Schema 演进拆分为彼此隔离、按固定顺序执行（**内核 → 扩展 → 动态数据面**）的三条轨道：
+
+| 演进轨道 | 管理对象 | 版本追踪位置 | 并发锁与滚动发布容错 |
+| :--- | :--- | :--- | :--- |
+| **1. 内核 Alembic** | 上游 Hindsight 核心表（单租户位于 `public`，多租户按租户隔离于 `"<tenant_schema>"`） | `"<tenant_schema>".alembic_version`（多租户下每租户一张） | 单参数 PG Advisory Lock（`classid=0, objsubid=1`）；旧副本遇到更新版本时捕获 `ResolutionError` 跳过 |
+| **2. 扩展自管 Alembic** | 各扩展包自有的静态控制面/元数据表（如 `_omh_pg_bank_sharding.bank_storage_routes`、`_omh_voice_memory.asr_usage`），支持通过 `EXT_<PKG>_DATABASE_URL` 独立分库 | `_omh_<pkg>.alembic_version_ext_<pkg>` | 双参数 PG Advisory Lock `(0x4F4D48, objid)`（`objsubid=2`）；同样捕获 `ResolutionError` 兼容滚动发布 |
+| **3. 动态数据面演进** | 运行期按 Bank 动态生成表名的存储表（如 `pg-bank-sharding` 的 `<prefix>_*` 8 张分表，不能为每个 Bank 建一张 `alembic_version`） | 扩展路由表行级状态（`synced_core_revision` + 单调递增 `shard_schema_version`） | 在 `data_conn` 上通过双参数 PG Advisory Lock `(0x4F4D4853, bank_key)` 按 Bank 串行化，并在 `route_conn` 单调落盘进度（支持独立路由库） |
+
+**为何支持双线交叉升级与跨版本跳升**：
+- **仅升插件**（内核 `C1` 不变，插件连续推进 `E1 → E2 → E3`）：轨道 1 直接 $O(1)$ 跳过；轨道 2 推进 `alembic_version_ext_<pkg>`；轨道 3 在无新增 `ShardStep` 时直接 $O(1)$ 跳过，对业务分表零扰动。
+- **仅升内核**（内核 `C1 → C2`，插件不变）：轨道 1 先升级租户模板表并推进 `"<schema>".alembic_version`；轨道 2 跳过；轨道 3 检测到 `synced_core_revision != core_rev` 后自动对齐全部存量分表。
+- **双线同时升或跨多版本跳升**（如 `(C1, E1) → (C3, E4)`）：轨道 1 先将内核模板表升至 `C3`，轨道 2 将扩展路由表升至 `E4`（保证新状态列已就绪），轨道 3 再按单调版本号线性补跑缺失的 `ShardStep` 并由模板 Diff 统一收口。
+- **停用裁剪后过段时间再重新启用**：控制面/旁路型扩展（如 `voice_memory`）随时可从 `OMH_ENABLED_EXTENSIONS` 裁掉，隔多个版本后再重新启用，其独立的 `alembic_version_ext_<pkg>` 会自动追平迁移；但对于已建过 `<prefix>_*` 分表的数据面存储扩展 `pg_bank_sharding`，**不可**通过从 `OMH_ENABLED_EXTENSIONS` 临时摘除来暂停分表（停用期间对既有分表 Bank 的写入会落进共享表，重新启用后引发脑裂），若需临时暂停并保留日后恢复能力，应保持扩展启用并把 `EXT_PG_BANK_SHARDING_MODE` 设为 `none`。
+- **正式发版兼容性边界**：上述跨版本平滑升级（如 `v0.1.0 → v0.2.0` 或直接跳升 `v0.1.0 → v1.0.0`）仅针对**正式稳定版（Stable Release）**做出承诺——每次发版通过 Submodule 同时锁定内核与全部扩展版本；不保证未发版（`main` / nightly）及预发布/候选版（`alpha`/`beta`/`rc`）的升级兼容性，以便在正式稳定版切出前保留修正未发布迁移的余地。
+- **CI 门禁保障**：`scripts/check_extension_hygiene.py --migration-hygiene` 守住轨道 2（独立版本表、零核心表外键、单 head、滚动发布安全 `upgrade()`）；`pg-bank-sharding` 测试守住轨道 1↔3 对齐（钉死已审计基线 `VERIFIED_UPSTREAM_ALEMBIC_HEADS`、`STORE_TABLES` 一致性校验与真实 PG 全量 `pg_catalog` 对账）。
 
 ## 5. 前端组合与运行时按需启用
 

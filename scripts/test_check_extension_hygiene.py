@@ -390,6 +390,110 @@ class ExtensionHygieneGateTests(unittest.TestCase):
         self.assertIn("bad_op.py:4: manual execute('COMMIT') is forbidden", violations)
         self.assertIn("bad_op.py:5: CONCURRENTLY DDL at line(s) 5", violations)
 
+    def test_alembic_single_head_graph_and_rolling_upgrade_safety(self) -> None:
+        # 1. Valid linear chain + valid merge revision ending in a single head + opt-out contract step
+        self._write(
+            "extensions/billing/migrations/versions/001_init.py",
+            (
+                "from alembic import op\n"
+                "revision = '001_init'\n"
+                "down_revision = None\n"
+                "def upgrade():\n"
+                "    op.execute('CREATE TABLE ext_billing (id TEXT PRIMARY KEY)')\n"
+                "def downgrade():\n"
+                "    op.execute('DROP TABLE IF EXISTS ext_billing')\n"
+            ),
+        )
+        self._write(
+            "extensions/billing/migrations/versions/002_a.py",
+            (
+                "from alembic import op\n"
+                "revision = '002_a'\n"
+                "down_revision = '001_init'\n"
+                "def upgrade():\n"
+                "    op.execute('ALTER TABLE ext_billing ADD COLUMN IF NOT EXISTS a TEXT')\n"
+                "def downgrade():\n"
+                "    op.execute('ALTER TABLE ext_billing DROP COLUMN IF EXISTS a')\n"
+            ),
+        )
+        self._write(
+            "extensions/billing/migrations/versions/002_b.py",
+            (
+                "from alembic import op\n"
+                "revision = '002_b'\n"
+                "down_revision = '001_init'\n"
+                "def upgrade():\n"
+                "    op.execute('ALTER TABLE ext_billing ADD COLUMN IF NOT EXISTS b TEXT')\n"
+                "def downgrade():\n"
+                "    op.execute('ALTER TABLE ext_billing DROP COLUMN IF EXISTS b')\n"
+            ),
+        )
+        # Before merging 002_a and 002_b -> multiple heads must be flagged
+        forked = "\n".join(check_migration_hygiene(self.root))
+        self.assertIn("multiple Alembic heads detected", forked)
+        self.assertIn("002_a", forked)
+        self.assertIn("002_b", forked)
+
+        # Adding a merge revision with explicit opt-out contract steps (inline, multiline sa.text, preceding comment)
+        self._write(
+            "extensions/billing/migrations/versions/003_merge.py",
+            (
+                "import sqlalchemy as sa\n"
+                "from alembic import op\n"
+                "revision = '003_merge'\n"
+                "down_revision = ('002_a', '002_b')\n"
+                "def upgrade():\n"
+                "    op.execute('ALTER TABLE ext_billing DROP COLUMN IF EXISTS legacy_col')  # omh-allow-destructive-upgrade: retired in v2\n"
+                "    op.execute(  # omh-allow-destructive-upgrade: multiline wrapped sa.text\n"
+                "        sa.text('ALTER TABLE ext_billing DROP COLUMN IF EXISTS legacy_col_2')\n"
+                "    )\n"
+                "    # omh-allow-destructive-upgrade: preceding comment line\n"
+                "    op.drop_column('ext_billing', 'legacy_col_3')\n"
+                "def downgrade():\n"
+                "    pass\n"
+            ),
+        )
+        self.assertEqual(check_migration_hygiene(self.root), [])
+
+        # 2. Destructive upgrade DDL (direct, wrapped sa.text once-only, via helper), dangling down_revision
+        self._write(
+            "extensions/billing/migrations/versions/004_destructive.py",
+            (
+                "import sqlalchemy as sa\n"
+                "from alembic import op\n"
+                "revision = '004_destructive'\n"
+                "down_revision = '003_merge'\n"
+                "def _helper():\n"
+                "    op.execute(sa.text('ALTER TABLE ext_billing RENAME COLUMN a TO a2'))\n"
+                "def upgrade():\n"
+                "    op.drop_column('ext_billing', 'b')\n"
+                "    op.alter_column('ext_billing', 'a', new_column_name='a3')\n"
+                "    _helper()\n"
+                "def downgrade():\n"
+                "    op.drop_table('ext_billing')\n"
+            ),
+        )
+        self._write(
+            "extensions/audit/migrations/versions/001_dangling.py",
+            (
+                "revision = '001_dangling'\n"
+                "down_revision = 'missing_parent'\n"
+                "def upgrade():\n"
+                "    pass\n"
+                "def downgrade():\n"
+                "    pass\n"
+            ),
+        )
+        violation_list = check_migration_hygiene(self.root)
+        violations = "\n".join(violation_list)
+        self.assertIn("op.drop_column()", violations)
+        self.assertIn("op.alter_column(..., new_column_name=...)", violations)
+        self.assertIn("SQL 'RENAME COLUMN'", violations)
+        # Wrapped op.execute(sa.text(...)) must report exactly once, not twice
+        self.assertEqual(sum(1 for v in violation_list if "SQL 'RENAME COLUMN'" in v), 1)
+        self.assertNotIn("op.drop_table()", violations)  # downgrade() is allowed
+        self.assertIn("down_revision 'missing_parent' does not exist", violations)
+
 
 if __name__ == "__main__":
     unittest.main()

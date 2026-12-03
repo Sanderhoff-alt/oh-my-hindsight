@@ -19,6 +19,8 @@ from hindsight_api.db_url import to_libpq_url
 from hindsight_api.engine.memories.base import StoreWriteUnavailable
 from hindsight_api.engine.schema import STORE_TABLES
 
+from pg_bank_sharding.shard_steps import latest_shard_schema_version
+
 logger = logging.getLogger(__name__)
 
 ROUTES_SCHEMA = "_omh_pg_bank_sharding"
@@ -431,10 +433,10 @@ class RouteStore:
     ) -> BankRoute:
         row = await conn.fetchrow(
             f"""
-            INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix)
-            VALUES ($1, $2, 'shared', NULL)
+            INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version)
+            VALUES ($1, $2, 'shared', NULL, 0)
             ON CONFLICT (tenant_schema, bank_id) DO UPDATE
-            SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL
+            SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL, shard_schema_version = 0
             WHERE {ROUTES_TABLE}.backend = 'deleted'
             RETURNING backend, table_prefix
             """,
@@ -460,18 +462,22 @@ class RouteStore:
         tenant_schema: str,
         bank_id: str,
     ) -> BankRoute:
+        initial_shard_version = latest_shard_schema_version()
         for _ in range(_MAX_PREFIX_ATTEMPTS):
             candidate = f"bank_{secrets.token_hex(4)}"
             row = await conn.fetchrow(
                 f"""
-                INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix)
-                VALUES ($1, $2, 'sharded', $3)
+                INSERT INTO {ROUTES_TABLE} (
+                    tenant_schema, bank_id, backend, table_prefix, shard_schema_version
+                )
+                VALUES ($1, $2, 'sharded', $3, $4)
                 ON CONFLICT DO NOTHING
                 RETURNING backend, table_prefix
                 """,
                 tenant_schema,
                 bank_id,
                 candidate,
+                initial_shard_version,
             )
             if row is not None:
                 route = self._row_to_route(tenant_schema, bank_id, row)
@@ -495,13 +501,17 @@ class RouteStore:
                         revived = await conn.fetchrow(
                             f"""
                             UPDATE {ROUTES_TABLE}
-                            SET backend = 'sharded', table_prefix = $3, synced_core_revision = NULL
+                            SET backend = 'sharded',
+                                table_prefix = $3,
+                                synced_core_revision = NULL,
+                                shard_schema_version = $4
                             WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'
                             RETURNING backend, table_prefix
                             """,
                             tenant_schema,
                             bank_id,
                             candidate,
+                            initial_shard_version,
                         )
                 except asyncpg.UniqueViolationError:
                     continue
@@ -527,10 +537,15 @@ class RouteStore:
                 conn,
                 lambda: conn.execute(
                     f"""
-                    INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, synced_core_revision)
-                    VALUES ($1, $2, 'deleted', NULL, NULL)
+                    INSERT INTO {ROUTES_TABLE} (
+                        tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version
+                    )
+                    VALUES ($1, $2, 'deleted', NULL, NULL, 0)
                     ON CONFLICT (tenant_schema, bank_id) DO UPDATE
-                    SET backend = 'deleted', table_prefix = NULL, synced_core_revision = NULL
+                    SET backend = 'deleted',
+                        table_prefix = NULL,
+                        synced_core_revision = NULL,
+                        shard_schema_version = 0
                     """,
                     tenant_schema,
                     bank_id,

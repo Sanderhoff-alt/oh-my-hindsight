@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
     backend               TEXT NOT NULL CHECK (backend IN ('shared', 'sharded', 'deleted')),
     table_prefix          TEXT,
     synced_core_revision  TEXT,
+    shard_schema_version  INTEGER NOT NULL DEFAULT 0,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_schema, bank_id),
     UNIQUE (tenant_schema, table_prefix)
@@ -205,19 +206,28 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
     2. 取消阶段一的跨进程 LRU/TTL 路由缓存（默认 `TTL = 0`），改为复用当前 `conn` 直接查路由并在连接/请求周期内去重（见 [第 4.3 节](#43-跨进程路由查询与上游-7072-演进路线)）。
     3. 随着共享表检查从 `store_owned_for` 解耦，一并移除 `RetainSession`、`index_pages` / `search_pages*`、`delete_where` 与自持连接池适配代码。
 
-## 7. 分表 Schema 滚动升级方案（模板自动 Diff）
+## 7. 表结构滚动升级方案（三段式演进与模板自动 Diff）
 
-为了避免每次 Hindsight 升级都手写所有动态分表的迁移脚本：
+扩展自身的元数据表（`_omh_pg_bank_sharding.bank_storage_routes`）与按 Bank 动态生成的 `<prefix>_*` 分表遵循严格的三段式升级顺序（**内核 Alembic → 扩展 Alembic → 分表演进**），并在服务启动钩子（`run_migrations_and_sync`）和运维 CLI（`pg-bank-sharding-admin migrate` / `hindsight-admin run-db-migration`）中保持完全一致：
 
-1. **以内核 `alembic_version` 为触发锚点**：在路由表中记录 `synced_core_revision`（对应 `"<schema>".alembic_version.version_num`）。启动检查时若版本号一致，直接 $O(1)$ 跳过。
-2. **复用 `hindsight-ext-composite` 生命周期钩子**：在 `ExtensionPackageManifest` 上配置 `migration_hook = "pg_bank_sharding.upgrade:run_migrations_and_sync"` 与 `migration_schema = "_omh_pg_bank_sharding"`（**不要**同时配置 `migration_versions`，`ExtensionPackageManifest` 校验禁止 `migration_hook` 与 `migration_versions` 混用）。由于存在 `migration_hook` 时 `OmhLifecycleBridgeHttpExtension` 会跳过默认迁移调用，该 hook 内应依次执行：
-   - 先显式传入 `version_locations` 调用 `await run_extension_migrations(manifest.id, version_locations=..., schema=manifest.migration_schema, ...)` 升级 `_omh_pg_bank_sharding.bank_storage_routes`（直接复用共享的 `_alembic_env`、`alembic_version_ext_pg_bank_sharding` 与 `(0x4F4D48, objid)` Advisory Lock）；
-   - 按需对齐空模板表 `memory_units` 的非默认向量维度并保留 `mental_models` 向量索引（确保新集群下空模板表 `memory_units` 与配置维度一致，且不误删 `mental_models` 向量索引）；
-   - 再触发对存量 `'sharded'` 分表的模板自动 Diff 同步。
-3. **基于同 Schema 模板表的元数据自动 Diff 同步**：内核 Alembic 升级后会先把同 Schema 下的 8 张模板表升到最新。当检测到 `alembic_version` 变化时，扩展对比 `pg_attribute`、`pg_attrdef`、`pg_constraint` 与 `pg_index`：
-   - 自动补齐模板表新增的列（含默认值与 `GENERATED` 列，如 `search_vector`）：`ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...`；
-   - 自动对齐安全的列类型拓宽、新增检查约束和常规索引（过滤 `idx_mu_emb_*` 局部向量索引），在独立的 autocommit 连接上用 `CREATE INDEX CONCURRENTLY IF NOT EXISTS` 同步到所有 `<prefix>_*` 分表。
-4. **大版本回填复核**：升级 `oh-my-hindsight` 锁定的 `upstream/hindsight` 基线版本时，检查新增的 `alembic/versions/` 是否包含针对 `STORE_TABLES` 的存量数据回填或列重命名；如有，则在扩展中按 `revision` 补充对应的幂等回填逻辑。
+1. **阶段 1 — 内核 Alembic（`"<tenant_schema>".alembic_version`）**：先将各租户 Schema 下的 8 张共享模板表升级到最新上游 head。`_get_core_alembic_revision()` 按 `ORDER BY version_num` 读取并拼接全部行（单行时值不变，多行时保持确定性），避免混入外部原生分支时锚点抖动。
+2. **阶段 2 — 扩展自管 Alembic（`_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding`）**：在 `MANIFEST.migration_hook`（`pg_bank_sharding.upgrade:run_migrations_and_sync`，与 `migration_versions` 互斥）中首先调用 `await run_extension_migrations(...)`，复用共享 `_alembic_env` 与 `(0x4F4D48, objid)` Advisory Lock，对路由库（与内核合库或通过 `EXT_PG_BANK_SHARDING_DATABASE_URL` 独立分库）执行迁移，确保路由表新增追踪列（如 `0002_add_shard_schema_version`）在阶段 3 之前就绪。
+3. **阶段 3 — 按 Bank 分表演进（线性 `ShardStep` + 模板 Diff）**：
+   - 按需对齐空模板表 `memory_units` 的非默认向量维度并保留 `mental_models` 向量索引；
+   - 分别持有业务库连接 `data_conn` 与路由库连接 `route_conn`（同库自动复用），对每个已建表的 `'sharded'` 路由按固定顺序执行：
+     1. **线性定向步骤（`shard_steps.py`）**：严格按 `1..N` 顺序执行 `step.version > route.shard_schema_version` 的 `ShardStep`，每完一步立刻在 `route_conn` 落盘 `shard_schema_version`，支持按 Bank + 按 Step 精确断点续跑；新建（及墓碑复活重建）的 Bank 在分配路由时直接打上 `latest_shard_schema_version()`，永不误跑历史步骤；
+     2. **模板元数据 Diff 收口**：若 `steps_applied == 0`、`synced_core_revision == core_revision` 且向量维度一致，直接 $O(1)$ 跳过；否则对比模板表与分表的 `pg_attribute`、`pg_attrdef`、`pg_constraint`、`pg_index`，幂等补齐新增列（含默认值与 `GENERATED` 列）、安全的 `varchar(N) -> text` 拓宽、缺失约束与非向量索引（在 autocommit 连接上执行 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`，跳过 `idx_mu_emb_*`），完成后更新 `synced_core_revision`。
+4. **模板 Diff 的明确能力边界（何时必须补 `ShardStep` 或 CLI 迁移）**：
+   模板 Diff 本质上是**只增不减的 DDL 结构补齐器**，不覆盖以下 5 类场景：
+   - **存量数据回填与列重命名**（`UPDATE` 历史行、`RENAME COLUMN`）；
+   - **删列、非 `varchar -> text` 的列类型变更、已有列属性调整**（`DROP COLUMN`、`int -> bigint`、修改已有列 `DEFAULT` / `NOT NULL` / `GENERATED` 表达式；新增「`NOT NULL` 且无 `DEFAULT`」的列会省略 `NOT NULL` 以保护存量分表）；
+   - **约束/索引删除或同名修改，以及非内部 Trigger**（或存量数据违背新增 `UNIQUE`/`CHECK` 约束）；
+   - **超出固定 8 张 `STORE_TABLES` 的表级变更**（上游新增/重命名第 9 张核心存储表需同步更新 `SHARD_TABLE_ORDER` 与 SQL 适配层）；
+   - **带数据分表的 Embedding 维度或全文检索后端切换**（须走在线 `pg-bank-sharding-admin reembed` 或重建流程）。
+5. **三道 CI 演进门禁**：
+   - **上游审计基线门禁（`test_shard_evolution_and_parity.py`）**：钉死 `VERIFIED_UPSTREAM_ALEMBIC_HEADS` 并校验 `set(SHARD_TABLE_ORDER) == set(STORE_TABLES)`；上游一旦新增迁移文件或漂移 `STORE_TABLES`，CI 立即红灯并列出新增迁移文件倒逼审查。
+   - **真实 PG 全量 `pg_catalog` 对账与混合演进测试（`test_shard_evolution_and_parity.py`）**：在真实 PG 上跑完上游全部迁移后，对 8 张分表与模板表做双向全量目录对账（列、约束、普通索引、向量索引、非内部 Trigger），并覆盖仅升插件（`0001 → 0002` 与仅插件 `ShardStep`）、双线叠加跳升、新建 Bank 跳过历史步骤、中途失败按 Step 断点续跑、墓碑删后重建及路由表独立分库场景。
+   - **扩展 Alembic 静态合规门禁（`scripts/check_extension_hygiene.py --migration-hygiene`）**：强校验独立 `alembic_version_ext_*`、零核心表外键、无环单 head 图结构，以及滚动发布安全的 Expand-and-Contract `upgrade()`。
 
 ## 8. 配套钩子与运维注意事项
 
@@ -258,7 +268,8 @@ extensions/pg-bank-sharding/
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
 │   ├── router.py            # RouteStore、阶段一 LRU/TTL 缓存 -> 阶段二异步同连接直查、存量 Bank 兜底识别
 │   ├── ddl.py               # LIKE 模板建表、组内外键补建、整表向量索引、删表
-│   ├── upgrade.py           # synced_core_revision 检查、维度对齐与 pg_catalog 模板 Diff
+│   ├── upgrade.py           # synced_core_revision 检查、分表定向步骤、维度对齐与 pg_catalog 模板 Diff
+│   ├── shard_steps.py       # 线性版本化 ShardStep 注册表与 VERIFIED_UPSTREAM_ALEMBIC_HEADS 审计基线
 │   ├── cli.py               # 扩展运维 CLI（migrate、rename-bank、分表 reembed、repair-vector-indexes）
 │   ├── retain_session.py    # 分表 RetainSession 适配层
 │   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) 混合分发器
