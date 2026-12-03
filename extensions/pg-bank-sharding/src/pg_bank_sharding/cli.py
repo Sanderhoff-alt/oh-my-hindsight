@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -57,9 +58,11 @@ from hindsight_api.pg0 import resolve_database_url
 from hindsight_api.schema_context import _current_schema
 from hindsight_ext_composite.migrations import run_extension_migrations
 
+from pg_bank_sharding.ddl import is_shard_reembed_active
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.memories import ShardedPostgresMemories
 from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, RouteStore, ShardingConfig
+from pg_bank_sharding.shard_steps import updated_row_count
 from pg_bank_sharding.upgrade import reconcile_schema_templates_and_shards, reconcile_shard_vector_indexes
 
 logger = logging.getLogger(__name__)
@@ -71,11 +74,23 @@ app = typer.Typer(
 )
 
 
+def _require_db_config(*, pg_only_cmd: str | None = None) -> HindsightConfig:
+    config = HindsightConfig.from_env()
+    if not config.database_url:
+        typer.echo("Error: Database URL not configured.", err=True)
+        raise typer.Exit(1)
+    if pg_only_cmd and is_oracle_url(config.database_url):
+        typer.echo(f"Error: {pg_only_cmd} is PostgreSQL-only.", err=True)
+        raise typer.Exit(1)
+    return config
+
+
 @asynccontextmanager
-async def _open_route_conn(core_conn: asyncpg.Connection, core_db_url: str):
-    """Yield `(route_conn, same_db)` reusing `core_conn` when routing shares the core DB."""
-    cfg = ShardingConfig.from_env()
-    route_raw = cfg.database_url
+async def _open_route_conn(
+    core_conn: asyncpg.Connection, core_db_url: str
+) -> AsyncIterator[tuple[asyncpg.Connection, bool]]:
+    """Yield ``(route_conn, same_db)`` reusing ``core_conn`` when routing shares the core DB."""
+    route_raw = ShardingConfig.from_env().database_url
     if not route_raw:
         yield core_conn, True
         return
@@ -91,9 +106,36 @@ async def _open_route_conn(core_conn: asyncpg.Connection, core_db_url: str):
         await rconn.close()
 
 
-async def _get_route_safe(
-    route_conn: asyncpg.Connection, schema: str, bank_id: str
-) -> BankRoute | None:
+@asynccontextmanager
+async def _open_reconcile_conns(
+    config: HindsightConfig,
+    *,
+    run_ext_migrations: bool = False,
+) -> AsyncIterator[tuple[asyncpg.Connection, asyncpg.Connection, DefaultExtensionContext, TenantExtension | None]]:
+    core_raw = config.migration_database_url or config.database_url
+    assert core_raw is not None
+    resolved_core = to_libpq_url(await resolve_database_url(core_raw))
+    ctx = DefaultExtensionContext(database_url=resolved_core)
+    if run_ext_migrations:
+        await run_extension_migrations(
+            MANIFEST.id,
+            version_locations=MIGRATIONS_VERSIONS_DIR,
+            schema=MANIFEST.migration_schema,
+            context=ctx,
+        )
+    try:
+        tenant_ext: TenantExtension | None = load_extension("TENANT", TenantExtension, context=ctx)
+    except Exception:
+        tenant_ext = None
+    data_conn = await asyncpg.connect(resolved_core)
+    try:
+        async with _open_route_conn(data_conn, resolved_core) as (route_conn, _):
+            yield data_conn, route_conn, ctx, tenant_ext
+    finally:
+        await data_conn.close()
+
+
+async def _get_route_safe(route_conn: asyncpg.Connection, schema: str, bank_id: str) -> BankRoute | None:
     store = RouteStore(ShardingConfig.from_env())
     try:
         return await store.get_route(route_conn, schema, bank_id, use_cache=False)
@@ -114,12 +156,9 @@ async def _list_sharded_routes_safe(
         store.close()
 
 
-# ---------------------------------------------------------------------- migrate
-
-
 @asynccontextmanager
-async def _with_sharded_store(resolved_db_url: str):
-    """Ensure `get_memories()` uses a clean scoped store against `resolved_db_url` and closes pools on exit."""
+async def _with_sharded_store(resolved_db_url: str) -> AsyncIterator[ShardedPostgresMemories]:
+    """Scope ``get_memories()`` to a clean store against ``resolved_db_url`` and shut down on exit."""
     prev = get_memories()
     temp_store = ShardedPostgresMemories(context=DefaultExtensionContext(database_url=resolved_db_url))
     temp_store._core_dsn = resolved_db_url
@@ -134,7 +173,7 @@ async def _with_sharded_store(resolved_db_url: str):
 
 
 @asynccontextmanager
-async def _with_schema_ctx(schema: str | None):
+async def _with_schema_ctx(schema: str | None) -> AsyncIterator[None]:
     if not schema:
         yield
         return
@@ -143,6 +182,9 @@ async def _with_schema_ctx(schema: str | None):
         yield
     finally:
         _current_schema.reset(token)
+
+
+# ---------------------------------------------------------------------- migrate & repair-vector-indexes
 
 
 async def _run_cli_migrate(
@@ -159,38 +201,19 @@ async def _run_cli_migrate(
         embedding_dimension=embedding_dimension,
         ensure_extensions=not skip_extension_reconcile,
     )
-    core_raw = config.migration_database_url or config.database_url
-    resolved_core = to_libpq_url(await resolve_database_url(core_raw))
-    ctx = DefaultExtensionContext(database_url=resolved_core)
-    await run_extension_migrations(
-        MANIFEST.id,
-        version_locations=MIGRATIONS_VERSIONS_DIR,
-        schema=MANIFEST.migration_schema,
-        context=ctx,
-    )
-
-    data_conn = await asyncpg.connect(resolved_core)
-    try:
-        async with _open_route_conn(data_conn, resolved_core) as (route_conn, _):
-            tenant_ext: TenantExtension | None = None
-            try:
-                tenant_ext = load_extension("TENANT", TenantExtension, context=ctx)
-            except Exception:
-                tenant_ext = None
-            synced = await reconcile_schema_templates_and_shards(
-                data_conn,
-                route_conn=route_conn,
-                schemas=[schema] if schema else None,
-                embedding_dimension=embedding_dimension,
-                vector_extension=config.vector_extension,
-                text_search_extension=config.text_search_extension,
-                pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
-                tenant_extension=tenant_ext,
-                context=ctx,
-            )
-            logger.info("Synced %d sharded bank route(s)", synced)
-    finally:
-        await data_conn.close()
+    async with _open_reconcile_conns(config, run_ext_migrations=True) as (data_conn, route_conn, ctx, tenant_ext):
+        synced = await reconcile_schema_templates_and_shards(
+            data_conn,
+            route_conn=route_conn,
+            schemas=[schema] if schema else None,
+            embedding_dimension=embedding_dimension,
+            vector_extension=config.vector_extension,
+            text_search_extension=config.text_search_extension,
+            pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
+            tenant_extension=tenant_ext,
+            context=ctx,
+        )
+        logger.info("Synced %d sharded bank route(s)", synced)
     return schemas
 
 
@@ -203,22 +226,14 @@ def migrate(
         help="Database schema to migrate. If omitted, migrates the base schema and all discovered tenant schemas.",
     ),
     embedding_dimension: int | None = typer.Option(
-        None,
-        "--embedding-dimension",
-        help="Expected embedding dimension to enforce after migrations.",
+        None, "--embedding-dimension", help="Expected embedding dimension to enforce after migrations."
     ),
     skip_extension_reconcile: bool = typer.Option(
-        False,
-        "--skip-extension-reconcile",
-        help="Skip core post-migration vector/text-search reconcile.",
+        False, "--skip-extension-reconcile", help="Skip core post-migration vector/text-search reconcile."
     ),
 ) -> None:
     """Run core Alembic migrations plus pg_bank_sharding route & shard template-diff sync."""
-    config = HindsightConfig.from_env()
-    if not config.database_url:
-        typer.echo("Error: Database URL not configured.", err=True)
-        raise typer.Exit(1)
-
+    config = _require_db_config()
     schemas = asyncio.run(
         _run_cli_migrate(
             config,
@@ -230,32 +245,16 @@ def migrate(
     typer.echo(f"Migrated and synced pg_bank_sharding across {len(schemas)} schema(s).")
 
 
-async def _run_cli_repair_vector_indexes(
-    config: HindsightConfig,
-    *,
-    schema: str | None,
-) -> int:
-    core_raw = config.migration_database_url or config.database_url
-    resolved_core = to_libpq_url(await resolve_database_url(core_raw))
-    ctx = DefaultExtensionContext(database_url=resolved_core)
-    data_conn = await asyncpg.connect(resolved_core)
-    try:
-        async with _open_route_conn(data_conn, resolved_core) as (route_conn, _):
-            tenant_ext: TenantExtension | None = None
-            try:
-                tenant_ext = load_extension("TENANT", TenantExtension, context=ctx)
-            except Exception:
-                tenant_ext = None
-            return await reconcile_shard_vector_indexes(
-                data_conn,
-                route_conn=route_conn,
-                schemas=[schema] if schema else None,
-                vector_extension=config.vector_extension,
-                tenant_extension=tenant_ext,
-                context=ctx,
-            )
-    finally:
-        await data_conn.close()
+async def _run_cli_repair_vector_indexes(config: HindsightConfig, *, schema: str | None) -> int:
+    async with _open_reconcile_conns(config) as (data_conn, route_conn, ctx, tenant_ext):
+        return await reconcile_shard_vector_indexes(
+            data_conn,
+            route_conn=route_conn,
+            schemas=[schema] if schema else None,
+            vector_extension=config.vector_extension,
+            tenant_extension=tenant_ext,
+            context=ctx,
+        )
 
 
 @app.command(name="repair-vector-indexes")
@@ -268,14 +267,7 @@ def repair_vector_indexes(
     ),
 ) -> None:
     """Build missing or newly eligible shard vector indexes (e.g. AlloyDB ScaNN >= 10k rows) CONCURRENTLY."""
-    config = HindsightConfig.from_env()
-    if not config.database_url:
-        typer.echo("Error: Database URL not configured.", err=True)
-        raise typer.Exit(1)
-    if is_oracle_url(config.database_url):
-        typer.echo("Error: repair-vector-indexes is PostgreSQL-only.", err=True)
-        raise typer.Exit(1)
-
+    config = _require_db_config(pg_only_cmd="repair-vector-indexes")
     built = asyncio.run(_run_cli_repair_vector_indexes(config, schema=schema))
     typer.echo(f"Built {built} missing/deferred shard vector index(es).")
 
@@ -283,9 +275,7 @@ def repair_vector_indexes(
 # ---------------------------------------------------------------------- rename-bank
 
 
-async def _clear_deleted_tombstone(
-    route_conn: asyncpg.Connection, schema: str, bank_id: str
-) -> None:
+async def _clear_deleted_tombstone(route_conn: asyncpg.Connection, schema: str, bank_id: str) -> None:
     await route_conn.execute(
         f"DELETE FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'",
         schema,
@@ -303,7 +293,7 @@ async def _rename_route_row(
         schema,
         old_bank_id,
     )
-    return int(status.split()[-1])
+    return updated_row_count(status)
 
 
 async def _move_same_db_rows_with_route(
@@ -314,22 +304,17 @@ async def _move_same_db_rows_with_route(
     *,
     dry_run: bool,
 ) -> dict[str, int]:
-    """Move all rows in `schema` AND `_omh_pg_bank_sharding.bank_storage_routes` inside one PG transaction."""
+    """Move all rows in ``schema`` and ``bank_storage_routes`` inside one PostgreSQL transaction."""
     tx = conn.transaction()
     await tx.start()
     try:
-        # `_move_bank_rows` opens a nested savepoint inside `tx` so both rewrites commit or roll back together.
         moved = await _move_bank_rows(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
-        route_rows = await _rename_route_row(conn, schema, old_bank_id, new_bank_id)
-        if route_rows:
+        if route_rows := await _rename_route_row(conn, schema, old_bank_id, new_bank_id):
             moved[ROUTES_TABLE] = route_rows
     except BaseException:
         await tx.rollback()
         raise
-    if dry_run:
-        await tx.rollback()
-    else:
-        await tx.commit()
+    await (tx.rollback() if dry_run else tx.commit())
     return moved
 
 
@@ -350,7 +335,7 @@ async def run_sharded_rename_bank(
     *,
     dry_run: bool,
 ) -> dict[str, int]:
-    """Rename a shared or sharded bank, keeping `_omh_pg_bank_sharding.bank_storage_routes` in sync."""
+    """Rename a shared or sharded bank, keeping ``_omh_pg_bank_sharding.bank_storage_routes`` in sync."""
     resolved_url = to_libpq_url(await resolve_database_url(db_url))
     prev_store = get_memories()
     conn = await _admin_connect(resolved_url)
@@ -367,55 +352,13 @@ async def run_sharded_rename_bank(
                     f"route for bank '{new_bank_id}' already exists in schema '{schema}' ({target_route.backend})"
                 )
 
-            if route is None or not route.is_sharded:
-                if same_db and route is not None:
-                    # Single DB with 'shared' route: move rows + route atomically, then move files & indexes.
-                    rigid = await conn.fetch(_RIGID_BANK_ID_FKS_SQL, schema)
-                    try:
-                        await _set_fks_deferrable(conn, rigid, "DEFERRABLE INITIALLY IMMEDIATE")
-                    except asyncpg.exceptions.LockNotAvailableError as exc:
-                        raise RenameBankError(
-                            "could not lock the bank tables within 5s to prepare the rename; retry when fewer long transactions run"
-                        ) from exc
-                    try:
-                        moved = await _move_same_db_rows_with_route(
-                            conn, schema, old_bank_id, new_bank_id, dry_run=dry_run
-                        )
-                    finally:
-                        try:
-                            await _set_fks_deferrable(conn, rigid, "NOT DEFERRABLE")
-                        except Exception:
-                            pass
-                    if not dry_run:
-                        from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
-
-                        _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
-                        files = await _move_bank_files(conn, resolved_url, schema, old_bank_id, new_bank_id)
-                        typer.echo(f"Stored files: {files} re-keyed under the new bank id")
-                        idx_clause = _vector_index_clause()
-                        if idx_clause is not None:
-                            try:
-                                await reconcile_bank_vector_indexes(conn, schema, new_bank_id, idx_clause)
-                            except Exception as exc:  # noqa: BLE001 — rename already committed
-                                typer.echo(
-                                    f"Vector indexes: could not be rebuilt ({exc}). The rename itself succeeded. "
-                                    f"Re-run `hindsight-admin repair-bank --bank {new_bank_id}` once the cause is "
-                                    "cleared; until then recall on this bank runs without its index.",
-                                    err=True,
-                                )
-                    return moved
+            if route is None:
                 moved = await _run_rename_bank(resolved_url, schema, old_bank_id, new_bank_id, dry_run=dry_run)
                 if not dry_run:
-                    if route is not None:
-                        route_rows = await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id)
-                        if route_rows:
-                            moved[ROUTES_TABLE] = route_rows
-                    else:
-                        await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
+                    await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
                     _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
                 return moved
 
-            # Sharded bank rename: rewrite only bank_id FKs deferrable, move rows + route atomically when same_db.
             rigid = await conn.fetch(_RIGID_BANK_ID_FKS_SQL, schema)
             try:
                 await _set_fks_deferrable(conn, rigid, "DEFERRABLE INITIALLY IMMEDIATE")
@@ -425,14 +368,11 @@ async def run_sharded_rename_bank(
                 ) from exc
             try:
                 if same_db:
-                    moved = await _move_same_db_rows_with_route(
-                        conn, schema, old_bank_id, new_bank_id, dry_run=dry_run
-                    )
+                    moved = await _move_same_db_rows_with_route(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
                 else:
                     moved = await _move_bank_rows(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
                     if not dry_run:
-                        route_rows = await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id)
-                        if route_rows:
+                        if route_rows := await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id):
                             moved[ROUTES_TABLE] = route_rows
                     else:
                         moved[ROUTES_TABLE] = 1
@@ -444,9 +384,20 @@ async def run_sharded_rename_bank(
 
             if not dry_run:
                 _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
-                # Sharded banks carry a whole-table vector index keyed by table_prefix (not per-bank_id partial indexes).
                 files = await _move_bank_files(conn, resolved_url, schema, old_bank_id, new_bank_id)
                 typer.echo(f"Stored files: {files} re-keyed under the new bank id")
+                if not route.is_sharded and (idx_clause := _vector_index_clause()) is not None:
+                    from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
+
+                    try:
+                        await reconcile_bank_vector_indexes(conn, schema, new_bank_id, idx_clause)
+                    except Exception as exc:  # noqa: BLE001 — rename already committed
+                        typer.echo(
+                            f"Vector indexes: could not be rebuilt ({exc}). The rename itself succeeded. "
+                            f"Re-run `hindsight-admin repair-bank --bank {new_bank_id}` once the cause is "
+                            "cleared; until then recall on this bank runs without its index.",
+                            err=True,
+                        )
             return moved
     finally:
         await conn.close()
@@ -457,33 +408,22 @@ def rename_bank(
     old_bank_id: str = typer.Option(..., "--from", help="Current bank id."),
     new_bank_id: str = typer.Option(..., "--to", help="New bank id. Must not exist yet."),
     schema: str | None = typer.Option(
-        None,
-        "--schema",
-        "-s",
-        help="Database schema the bank lives in. Defaults to the configured base schema.",
+        None, "--schema", "-s", help="Database schema the bank lives in. Defaults to the configured base schema."
     ),
     dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Run the whole rename, report what would move, then roll back.",
+        False, "--dry-run", help="Run the whole rename, report what would move, then roll back."
     ),
 ) -> None:
-    """Sharding-aware `rename-bank`: moves core + `<prefix>_*` rows and updates `bank_storage_routes`."""
+    """Sharding-aware ``rename-bank``: moves core + ``<prefix>_*`` rows and updates ``bank_storage_routes``."""
     if not new_bank_id.strip() or new_bank_id == old_bank_id:
         typer.echo("Error: --to must be a non-empty id different from --from.", err=True)
         raise typer.Exit(2)
 
-    config = HindsightConfig.from_env()
-    if not config.database_url:
-        typer.echo("Error: Database URL not configured.", err=True)
-        raise typer.Exit(1)
-    if is_oracle_url(config.database_url):
-        typer.echo("Error: rename-bank is PostgreSQL-only; Oracle backends are not supported.", err=True)
-        raise typer.Exit(1)
-
+    config = _require_db_config(pg_only_cmd="rename-bank")
     target_schema = schema or config.database_schema or DEFAULT_DATABASE_SCHEMA
     typer.echo(f"Renaming bank '{old_bank_id}' -> '{new_bank_id}' in schema '{target_schema}'...")
     try:
+        assert config.database_url is not None
         moved = asyncio.run(
             run_sharded_rename_bank(config.database_url, target_schema, old_bank_id, new_bank_id, dry_run=dry_run)
         )
@@ -500,44 +440,23 @@ def rename_bank(
 # ---------------------------------------------------------------------- reembed
 
 
-async def _shard_guard_installed(conn: asyncpg.Connection, schema: str, mu_table: str) -> bool:
-    return bool(
-        await conn.fetchval(
-            """
-            SELECT 1 FROM pg_trigger tg
-            JOIN pg_class c ON c.oid = tg.tgrelid
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = $1 AND c.relname = $2 AND tg.tgname = 'hindsight_reembed' AND NOT tg.tgisinternal
-            """,
-            schema,
-            mu_table,
-        )
-    )
-
-
 async def _shard_texts(
     conn: asyncpg.Connection,
     schema: str,
-    mu_table: str,
-    ue_table: str,
-    ent_table: str,
+    prefix: str,
     after: Any | None,
     limit: int,
 ) -> list[tuple[Any, str, str]]:
     cursor = "AND x.id > $2" if after is not None else ""
     args: list[Any] = [limit, after] if after is not None else [limit]
     rows = await conn.fetch(
-        f"""
-        SELECT x.id, x.xmin::text AS version, x.fact_type, x.text,
-               x.occurred_start, x.occurred_end, x.mentioned_at,
-               ARRAY(SELECT e.canonical_name FROM {_table(schema, ue_table)} ue
-                     JOIN {_table(schema, ent_table)} e ON e.id = ue.entity_id
-                     WHERE ue.unit_id = x.id) AS entities
-        FROM {_table(schema, mu_table)} x
-        WHERE {_todo_predicate()} {cursor}
-        ORDER BY x.id
-        LIMIT $1
-        """,
+        f"SELECT x.id, x.xmin::text AS version, x.fact_type, x.text, "
+        f"       x.occurred_start, x.occurred_end, x.mentioned_at, "
+        f"       ARRAY(SELECT e.canonical_name FROM {_table(schema, f'{prefix}_unit_entities')} ue "
+        f"             JOIN {_table(schema, f'{prefix}_entities')} e ON e.id = ue.entity_id "
+        f"             WHERE ue.unit_id = x.id) AS entities "
+        f"FROM {_table(schema, f'{prefix}_memory_units')} x "
+        f"WHERE {_todo_predicate()} {cursor} ORDER BY x.id LIMIT $1",
         *args,
     )
     return [
@@ -560,9 +479,7 @@ async def _shard_texts(
 async def _fill_shard_pass(
     conn: asyncpg.Connection,
     schema: str,
-    mu_table: str,
-    ue_table: str,
-    ent_table: str,
+    prefix: str,
     embeddings: Embeddings,
     *,
     batch_size: int,
@@ -570,7 +487,7 @@ async def _fill_shard_pass(
     sleep_s: float,
 ) -> int:
     update_sql = (
-        f"UPDATE {_table(schema, mu_table)} x SET {NEXT} = v.e::vector "
+        f"UPDATE {_table(schema, f'{prefix}_memory_units')} x SET {NEXT} = v.e::vector "
         "FROM unnest($1::uuid[], $2::text[], $3::text[]) AS v(k0, version, e) "
         "WHERE x.id = v.k0 AND x.xmin::text = v.version"
     )
@@ -598,7 +515,7 @@ async def _fill_shard_pass(
         while True:
             await slots.acquire()
             async with db:
-                rows = await _shard_texts(conn, schema, mu_table, ue_table, ent_table, after, batch_size)
+                rows = await _shard_texts(conn, schema, prefix, after, batch_size)
             if not rows:
                 slots.release()
                 break
@@ -610,21 +527,10 @@ async def _fill_shard_pass(
 
 async def _finish_shard_table(conn: asyncpg.Connection, schema: str, mu_table: str) -> None:
     if await _column_dimension(conn, schema, mu_table, NEXT) is not None:
-        has_trigger = await conn.fetchval(
-            """
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_trigger t
-                JOIN pg_class c ON c.oid = t.tgrelid
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = $1 AND c.relname = $2 AND t.tgname = 'hindsight_reembed' AND NOT t.tgisinternal
+        if await is_shard_reembed_active(conn, schema, mu_table):
+            raise RuntimeError(
+                f"{schema}.{mu_table}: the re-embed has not swapped yet; run reembed without --finish first"
             )
-            """,
-            schema,
-            mu_table,
-        )
-        if has_trigger:
-            raise RuntimeError(f"{schema}.{mu_table}: the re-embed has not swapped yet; run reembed without --finish first")
         await conn.execute(f"ALTER TABLE {_table(schema, mu_table)} DROP COLUMN IF EXISTS {NEXT}")
     await conn.execute(f"DROP TRIGGER IF EXISTS hindsight_reembed ON {_table(schema, mu_table)}")
     await conn.execute(f"DROP FUNCTION IF EXISTS {_function(schema, mu_table)}()")
@@ -644,12 +550,11 @@ async def _reembed_shard_table(
     assert route.table_prefix is not None
     prefix = route.table_prefix
     mu_table = f"{prefix}_memory_units"
-    ue_table = f"{prefix}_unit_entities"
-    ent_table = f"{prefix}_entities"
+    mu_fq = _table(schema, mu_table)
 
     dim = embeddings.dimension
     model_id = embedding_model_id(embeddings)
-    if await _column_dimension(conn, schema, mu_table, NEXT) is None and await _shard_guard_installed(
+    if await _column_dimension(conn, schema, mu_table, NEXT) is None and await is_shard_reembed_active(
         conn, schema, mu_table
     ):
         swapped_to = await _column_model(conn, schema, mu_table, "embedding")
@@ -663,69 +568,46 @@ async def _reembed_shard_table(
 
     next_dim = await _column_dimension(conn, schema, mu_table, NEXT)
     if next_dim is not None and (next_dim != dim or await _column_model(conn, schema, mu_table, NEXT) != model_id):
-        await conn.execute(f"ALTER TABLE {_table(schema, mu_table)} DROP COLUMN {NEXT}")
-    await conn.execute(f"ALTER TABLE {_table(schema, mu_table)} ADD COLUMN IF NOT EXISTS {NEXT} vector({dim})")
+        await conn.execute(f"ALTER TABLE {mu_fq} DROP COLUMN {NEXT}")
+    await conn.execute(f"ALTER TABLE {mu_fq} ADD COLUMN IF NOT EXISTS {NEXT} vector({dim})")
     if await _column_model(conn, schema, mu_table, NEXT) != model_id:
         await _set_column_model(conn, schema, mu_table, NEXT, model_id)
     await _install_function(conn, schema, mu_table, _fill_body("memory_units"))
-    await conn.execute(f"DROP TRIGGER IF EXISTS hindsight_reembed ON {_table(schema, mu_table)}")
+    await conn.execute(f"DROP TRIGGER IF EXISTS hindsight_reembed ON {mu_fq}")
     await conn.execute(
-        f"CREATE TRIGGER hindsight_reembed BEFORE INSERT OR UPDATE ON {_table(schema, mu_table)} "
+        f"CREATE TRIGGER hindsight_reembed BEFORE INSERT OR UPDATE ON {mu_fq} "
         f"FOR EACH ROW EXECUTE FUNCTION {_function(schema, mu_table)}()"
     )
     for name in await _vector_index_names(conn, schema, mu_table, "embedding"):
         await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_q(schema)}.{_q(name)}")
     await _create_index(
-        conn,
-        schema,
-        f"hindsight_reembed_todo_{mu_table}",
-        f"{_table(schema, mu_table)} (id) WHERE {_todo_predicate()}",
+        conn, schema, f"hindsight_reembed_todo_{mu_table}", f"{mu_fq} (id) WHERE {_todo_predicate()}"
     )
 
     done = 0
     while True:
         n = await _fill_shard_pass(
-            conn,
-            schema,
-            mu_table,
-            ue_table,
-            ent_table,
-            embeddings,
-            batch_size=batch_size,
-            concurrency=concurrency,
-            sleep_s=sleep_s,
+            conn, schema, prefix, embeddings, batch_size=batch_size, concurrency=concurrency, sleep_s=sleep_s
         )
         done += n
         if n < batch_size:
             break
 
-    # Build full-table vector index over embedding_next before swapping columns.
-    rows_cnt = int(
-        await conn.fetchval(f"SELECT count(*) FROM {_table(schema, mu_table)} WHERE {NEXT} IS NOT NULL") or 0
-    )
+    rows_cnt = int(await conn.fetchval(f"SELECT count(*) FROM {mu_fq} WHERE {NEXT} IS NOT NULL") or 0)
     if not should_defer_index_creation(ext, rows_cnt):
         next_clause = index_using_clause(ext).replace("(embedding ", f"({NEXT} ")
-        idx_name = f"idx_{prefix}_mu_emb_{index_type_keyword(ext)}"
-        await _create_index(conn, schema, idx_name, f"{_table(schema, mu_table)} {next_clause}")
+        await _create_index(conn, schema, f"idx_{prefix}_mu_emb_{index_type_keyword(ext)}", f"{mu_fq} {next_clause}")
 
     for attempt in range(1, 21):
         try:
             async with conn.transaction():
                 await conn.execute("SET LOCAL lock_timeout = '5s'")
-                await conn.execute(f"LOCK TABLE {_table(schema, mu_table)} IN SHARE ROW EXCLUSIVE MODE")
+                await conn.execute(f"LOCK TABLE {mu_fq} IN SHARE ROW EXCLUSIVE MODE")
                 done += await _fill_shard_pass(
-                    conn,
-                    schema,
-                    mu_table,
-                    ue_table,
-                    ent_table,
-                    embeddings,
-                    batch_size=batch_size,
-                    concurrency=concurrency,
-                    sleep_s=0,
+                    conn, schema, prefix, embeddings, batch_size=batch_size, concurrency=concurrency, sleep_s=0
                 )
-                await conn.execute(f"ALTER TABLE {_table(schema, mu_table)} DROP COLUMN embedding")
-                await conn.execute(f"ALTER TABLE {_table(schema, mu_table)} RENAME COLUMN {NEXT} TO embedding")
+                await conn.execute(f"ALTER TABLE {mu_fq} DROP COLUMN embedding")
+                await conn.execute(f"ALTER TABLE {mu_fq} RENAME COLUMN {NEXT} TO embedding")
                 await _install_function(conn, schema, mu_table, _guard_body(model_id))
                 break
         except (asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError):
@@ -733,7 +615,7 @@ async def _reembed_shard_table(
     else:
         raise RuntimeError(f"{schema}.{mu_table}: could not acquire swap lock")
 
-    await conn.execute(f"ANALYZE {_table(schema, mu_table)}")
+    await conn.execute(f"ANALYZE {mu_fq}")
     return done
 
 
@@ -746,7 +628,7 @@ async def run_sharded_reembed(
     concurrency: int = 4,
     sleep_s: float = 0.0,
 ) -> list[SchemaReembed]:
-    """Re-embed core shared tables AND all `<prefix>_memory_units` shards across `schemas`."""
+    """Re-embed core shared tables and all ``<prefix>_memory_units`` shards across ``schemas``."""
     resolved_url = to_libpq_url(await resolve_database_url(db_url))
     embeddings: Embeddings | None = None
     ext = "pgvector"
@@ -761,52 +643,45 @@ async def run_sharded_reembed(
         async with _with_sharded_store(resolved_url), _open_route_conn(conn, resolved_url) as (route_conn, _):
             for target_schema in schemas:
                 async with _with_schema_ctx(target_schema):
+                    routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
                     if finish:
                         res = await finish_schema(conn, target_schema)
-                        routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
                         for route in routes:
                             if route.table_prefix:
                                 await _finish_shard_table(conn, target_schema, f"{route.table_prefix}_memory_units")
                         results.append(res)
-                    else:
-                        assert embeddings is not None
-                        core_exists = bool(
-                            await conn.fetchval(
-                                "SELECT to_regclass($1)", f'"{target_schema}".{CORE_REEMBED_TABLES[0]}'
-                            )
+                        continue
+
+                    assert embeddings is not None
+                    core_exists = bool(
+                        await conn.fetchval("SELECT to_regclass($1)", f'"{target_schema}".{CORE_REEMBED_TABLES[0]}')
+                    )
+                    res = (
+                        await reembed_schema(
+                            conn,
+                            resolved_url,
+                            target_schema,
+                            embeddings,
+                            batch_size=batch_size,
+                            concurrency=concurrency,
+                            sleep_s=sleep_s,
                         )
-                        if core_exists:
-                            res = await reembed_schema(
-                                conn,
-                                resolved_url,
-                                target_schema,
-                                embeddings,
-                                batch_size=batch_size,
-                                concurrency=concurrency,
-                                sleep_s=sleep_s,
-                            )
-                        else:
-                            res = SchemaReembed(target_schema, "swapped", 0)
-                        routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
-                        shard_done = 0
-                        for route in routes:
-                            shard_done += await _reembed_shard_table(
-                                conn,
-                                target_schema,
-                                route,
-                                ext,
-                                embeddings,
-                                batch_size=batch_size,
-                                concurrency=concurrency,
-                                sleep_s=sleep_s,
-                            )
-                        results.append(
-                            SchemaReembed(
-                                schema=target_schema,
-                                status=res.status,
-                                rows_embedded=res.rows_embedded + shard_done,
-                            )
+                        if core_exists
+                        else SchemaReembed(target_schema, "swapped", 0)
+                    )
+                    shard_done = 0
+                    for route in routes:
+                        shard_done += await _reembed_shard_table(
+                            conn,
+                            target_schema,
+                            route,
+                            ext,
+                            embeddings,
+                            batch_size=batch_size,
+                            concurrency=concurrency,
+                            sleep_s=sleep_s,
                         )
+                    results.append(SchemaReembed(target_schema, res.status, res.rows_embedded + shard_done))
         return results
     finally:
         await conn.close()
@@ -827,20 +702,14 @@ def reembed(
     concurrency: int = typer.Option(4, "--concurrency", min=1, help="Batches sent to the embedding model at once."),
     sleep_s: float = typer.Option(0.0, "--sleep", help="Seconds to pause between batches."),
 ) -> None:
-    """Sharding-aware `reembed`: re-embeds core tables plus every `<prefix>_memory_units` shard."""
+    """Sharding-aware ``reembed``: re-embeds core tables plus every ``<prefix>_memory_units`` shard."""
     if bool(schema) == all_schemas:
         typer.echo("Error: pass exactly one of --schema <name> or --all-schemas.", err=True)
         raise typer.Exit(2)
-    config = HindsightConfig.from_env()
-    if not config.database_url:
-        typer.echo("Error: Database URL not configured.", err=True)
-        raise typer.Exit(1)
-    if is_oracle_url(config.database_url):
-        typer.echo("Error: reembed is PostgreSQL-only.", err=True)
-        raise typer.Exit(1)
-
+    config = _require_db_config(pg_only_cmd="reembed")
+    assert config.database_url is not None
     schemas = [schema] if schema else asyncio.run(_resolve_schemas(config.database_schema))
-    results = asyncio.run(
+    for r in asyncio.run(
         run_sharded_reembed(
             config.database_url,
             schemas,
@@ -849,8 +718,7 @@ def reembed(
             concurrency=concurrency,
             sleep_s=sleep_s,
         )
-    )
-    for r in results:
+    ):
         rows = f", {r.rows_embedded} rows embedded" if r.rows_embedded else ""
         typer.echo(f"  {r.schema}: {r.status}{rows}")
 
@@ -862,23 +730,19 @@ async def _has_sharded_routes_for_schema(db_url: str, schema: str) -> bool:
     conn = await _admin_connect(db_url)
     try:
         async with _open_route_conn(conn, db_url) as (route_conn, _):
-            routes = await _list_sharded_routes_safe(route_conn, schema=schema)
-            return len(routes) > 0
+            return bool(await _list_sharded_routes_safe(route_conn, schema=schema))
     finally:
         await conn.close()
 
 
 def _extract_schema_flag(args: list[str], default_schema: str) -> str:
-    idx = 0
-    while idx < len(args):
-        arg = args[idx]
+    for idx, arg in enumerate(args):
         if arg in ("--schema", "-s") and idx + 1 < len(args):
             return args[idx + 1]
         if arg.startswith("--schema="):
             return arg.split("=", 1)[1]
         if arg.startswith("-s") and len(arg) > 2:
             return arg[2:]
-        idx += 1
     return default_schema
 
 
@@ -890,23 +754,23 @@ def check_backup(
     command_name: str = typer.Argument(..., help="Upstream command being checked (backup or restore)."),
     ctx: typer.Context = typer.Context,
 ) -> None:
-    """Block `backup` / `restore` on sharded schemas with actionable guidance."""
+    """Block ``backup`` / ``restore`` on sharded schemas with actionable guidance."""
     config = HindsightConfig.from_env()
-    # Upstream `backup` / `restore` commands default `--schema` to `"public"`, not `config.database_schema`.
     target_schema = _extract_schema_flag(ctx.args, DEFAULT_DATABASE_SCHEMA)
-
-    if config.database_url and not is_oracle_url(config.database_url):
-        has_shards = asyncio.run(_has_sharded_routes_for_schema(config.database_url, target_schema))
-        if has_shards:
-            typer.echo(
-                f"Error: `hindsight-admin {command_name}` is unsafe on sharded schema '{target_schema}' "
-                "because upstream backup/restore only walks static core tables and omits per-bank `<prefix>_*` shards "
-                "and `_omh_pg_bank_sharding.bank_storage_routes`.\n"
-                "Use `pg_dump` / physical snapshots (PITR) for full database backup/restore, or "
-                "`hindsight-admin export-bank` / `hindsight-admin import-bank` for per-bank transfers.",
-                err=True,
-            )
-            raise typer.Exit(1)
+    if (
+        config.database_url
+        and not is_oracle_url(config.database_url)
+        and asyncio.run(_has_sharded_routes_for_schema(config.database_url, target_schema))
+    ):
+        typer.echo(
+            f"Error: `hindsight-admin {command_name}` is unsafe on sharded schema '{target_schema}' "
+            "because upstream backup/restore only walks static core tables and omits per-bank `<prefix>_*` shards "
+            "and `_omh_pg_bank_sharding.bank_storage_routes`.\n"
+            "Use `pg_dump` / physical snapshots (PITR) for full database backup/restore, or "
+            "`hindsight-admin export-bank` / `hindsight-admin import-bank` for per-bank transfers.",
+            err=True,
+        )
+        raise typer.Exit(1)
 
 
 def main() -> None:

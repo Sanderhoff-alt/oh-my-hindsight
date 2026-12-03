@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import asyncpg
+from hindsight_api.config import get_config
 from hindsight_api.engine.schema import STORE_TABLES
+from hindsight_api.pg0 import parse_pg0_url
 
 from pg_bank_sharding.shard_steps import (
     initial_shard_schema_version_for_revisions,
@@ -54,9 +56,56 @@ def _unwrap_conn(conn: Any) -> Any:
 
 
 def _is_in_transaction(conn: Any) -> bool:
-    raw = _unwrap_conn(conn)
-    in_tx = getattr(raw, "is_in_transaction", None)
+    in_tx = getattr(_unwrap_conn(conn), "is_in_transaction", None)
     return bool(in_tx()) if callable(in_tx) else False
+
+
+def resolve_core_database_url(
+    *,
+    context: Any | None = None,
+    engine: Any | None = None,
+    extra_urls: Sequence[Any] = (),
+    include_migration_url: bool = False,
+) -> str | None:
+    """Resolve core PostgreSQL URL, preferring resolved libpq DSNs over unresolved ``pg0`` markers."""
+    if engine is None and context is not None:
+        get_eng = getattr(context, "get_memory_engine", None)
+        if callable(get_eng):
+            try:
+                engine = get_eng()
+            except Exception:
+                engine = None
+        if engine is None:
+            engine = getattr(context, "_memory_engine", None)
+
+    if include_migration_url:
+        mig_env = os.environ.get("HINDSIGHT_API_MIGRATION_DATABASE_URL", "").strip()
+        if mig_env:
+            return mig_env
+
+    db_env = os.environ.get("HINDSIGHT_API_DATABASE_URL", "").strip()
+    ctx_urls = (getattr(context, "database_url", None), getattr(context, "_database_url", None))
+    primary = (
+        (db_env, getattr(engine, "db_url", None), *ctx_urls)
+        if include_migration_url
+        else (getattr(engine, "db_url", None), *extra_urls, *ctx_urls, db_env)
+    )
+    pg0_fallback: str | None = None
+    for raw in primary:
+        if isinstance(raw, str) and (s := raw.strip()):
+            if not parse_pg0_url(s).is_pg0:
+                return s
+            if pg0_fallback is None:
+                pg0_fallback = s
+    if pg0_fallback:
+        return pg0_fallback
+
+    cfg = get_config()
+    cfg_urls = (cfg.migration_database_url, cfg.database_url) if include_migration_url else (cfg.database_url,)
+    for raw in cfg_urls:
+        if isinstance(raw, str) and (s := raw.strip()):
+            return s
+    return None
 
 
 async def run_ignoring_missing_table(
@@ -66,15 +115,9 @@ async def run_ignoring_missing_table(
     *,
     regclass_name: str | None = None,
 ) -> Any:
-    """Execute ``fn()`` returning ``default`` when a target table does not exist yet.
-
-    When ``regclass_name`` is supplied, ``to_regclass($1)`` checks relation existence
-    upfront so missing tables never raise ``UndefinedTableError`` or require a
-    savepoint inside an open PostgreSQL transaction.
-    """
+    """Execute ``fn()`` returning ``default`` when a target table does not exist yet."""
     if regclass_name is not None:
-        exists = bool(await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", regclass_name))
-        if not exists:
+        if not await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", regclass_name):
             return default
     raw = _unwrap_conn(conn)
     try:
@@ -87,16 +130,11 @@ async def run_ignoring_missing_table(
 
 
 def make_table_resolver(tenant_schema: str, table_prefix: str | None) -> Callable[[str], str]:
-    """Build a synchronous ``fq_table(logical_table)`` resolver for a bank route.
-
-    Only ``STORE_TABLES`` are rewritten to ``<table_prefix>_<logical_table>``;
-    control-plane tables always resolve directly inside ``tenant_schema``.
-    """
+    """Build a synchronous ``fq_table(logical_table)`` resolver for a bank route."""
 
     def _resolve(table_name: str) -> str:
-        if table_prefix and table_name in STORE_TABLES:
-            return fq_ident(tenant_schema, f"{table_prefix}_{table_name}")
-        return fq_ident(tenant_schema, table_name)
+        target = f"{table_prefix}_{table_name}" if table_prefix and table_name in STORE_TABLES else table_name
+        return fq_ident(tenant_schema, target)
 
     return _resolve
 
@@ -116,30 +154,21 @@ class ShardingConfig:
         env = environ if environ is not None else os.environ
         raw_mode = (env.get(ENV_MODE) or DEFAULT_MODE).strip().lower()
         if raw_mode not in _VALID_MODES:
-            raise ValueError(
-                f"Invalid {ENV_MODE}={raw_mode!r}; expected one of {sorted(_VALID_MODES)}"
-            )
-        raw_allowlist = env.get(ENV_TENANT_ALLOWLIST, "")
-        allowlist = frozenset(item.strip() for item in raw_allowlist.split(",") if item.strip())
-
+            raise ValueError(f"Invalid {ENV_MODE}={raw_mode!r}; expected one of {sorted(_VALID_MODES)}")
+        allowlist = frozenset(s for item in env.get(ENV_TENANT_ALLOWLIST, "").split(",") if (s := item.strip()))
         raw_ttl = env.get(ENV_ROUTE_CACHE_TTL_SECONDS)
         ttl = float(raw_ttl) if raw_ttl is not None and raw_ttl.strip() else DEFAULT_ROUTE_CACHE_TTL_SECONDS
-
-        raw_db_url = (env.get(ENV_DATABASE_URL) or "").strip() or None
         return cls(
             mode=raw_mode,  # type: ignore[arg-type]
             tenant_allowlist=allowlist,
             route_cache_ttl_seconds=ttl,
-            database_url=raw_db_url,
+            database_url=(env.get(ENV_DATABASE_URL) or "").strip() or None,
         )
 
     def should_shard_new_bank(self, tenant_schema: str) -> bool:
-        """Return whether a newly created bank in ``tenant_schema`` should be sharded."""
         if self.mode == "none":
             return False
-        if self.mode == "all_new":
-            return True
-        return tenant_schema in self.tenant_allowlist
+        return True if self.mode == "all_new" else tenant_schema in self.tenant_allowlist
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,9 +183,6 @@ class BankRoute:
     @property
     def is_sharded(self) -> bool:
         return self.backend == "sharded" and bool(self.table_prefix)
-
-    def table_resolver(self) -> Callable[[str], str]:
-        return make_table_resolver(self.tenant_schema, self.table_prefix if self.is_sharded else None)
 
 
 class RouteCache:
@@ -193,13 +219,10 @@ class RouteCache:
                 self._entries.pop(key, None)
                 return False, None
             self._entries.move_to_end(key)
-            if value is _MISSING_ROUTE:
-                return True, None
-            return True, value  # type: ignore[return-value]
+            return (True, None) if value is _MISSING_ROUTE else (True, value)  # type: ignore[return-value]
 
     def get(self, tenant_schema: str, bank_id: str) -> BankRoute | None:
-        _, route = self.get_entry(tenant_schema, bank_id)
-        return route
+        return self.get_entry(tenant_schema, bank_id)[1]
 
     def _put_raw(self, key: tuple[str, str], value: BankRoute | object, ttl: float) -> None:
         if not self.enabled or ttl <= 0:
@@ -215,9 +238,7 @@ class RouteCache:
         self._put_raw((route.tenant_schema, route.bank_id), route, self._ttl)
 
     def put_missing(self, tenant_schema: str, bank_id: str) -> None:
-        """Negative-cache absent routes for a short window when opt-in TTL caching is enabled."""
-        neg_ttl = min(self._ttl, _DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS)
-        self._put_raw((tenant_schema, bank_id), _MISSING_ROUTE, neg_ttl)
+        self._put_raw((tenant_schema, bank_id), _MISSING_ROUTE, min(self._ttl, _DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS))
 
     def invalidate(self, tenant_schema: str, bank_id: str) -> None:
         with self._lock:
@@ -260,6 +281,10 @@ class RouteStore:
         with self._known_lock:
             self._known_backends.pop((tenant_schema, bank_id), None)
 
+    def invalidate_local(self, tenant_schema: str, bank_id: str) -> None:
+        self.cache.invalidate(tenant_schema, bank_id)
+        self._forget_known_backend(tenant_schema, bank_id)
+
     def known_backend(self, tenant_schema: str, bank_id: str) -> Literal["shared", "sharded"] | None:
         """Return last committed backend seen for observability labels (never used for SQL routing)."""
         hit, cached = self.cache.get_entry(tenant_schema, bank_id)
@@ -268,24 +293,15 @@ class RouteStore:
         with self._known_lock:
             return self._known_backends.get((tenant_schema, bank_id))
 
-    @staticmethod
-    def _row_to_route(tenant_schema: str, bank_id: str, row: Mapping[str, Any]) -> BankRoute:
-        backend: Literal["shared", "sharded"] = row["backend"]
-        return BankRoute(
-            tenant_schema=tenant_schema,
-            bank_id=bank_id,
-            backend=backend,
-            table_prefix=row["table_prefix"],
-        )
-
-    def _cache_if_committed(self, conn: Any, route: BankRoute) -> None:
+    def _publish_row(self, conn: Any, tenant_schema: str, bank_id: str, row: Mapping[str, Any]) -> BankRoute:
+        route = BankRoute(tenant_schema, bank_id, row["backend"], row["table_prefix"])
         # Never publish uncommitted transactional rows into process-wide state.
         if not _is_in_transaction(conn):
             self.cache.put(route)
             self._record_known_backend(route)
+        return route
 
     async def _routes_table_ready(self, conn: Any) -> bool:
-        """Probe ``to_regclass(ROUTES_TABLE)`` safely without aborting open transactions."""
         if self._routes_table_exists:
             return True
         exists = bool(await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", ROUTES_TABLE))
@@ -329,13 +345,11 @@ class RouteStore:
         if row is None:
             if use_cache and not _is_in_transaction(conn):
                 self.cache.put_missing(tenant_schema, bank_id)
+                self._forget_known_backend(tenant_schema, bank_id)
             else:
-                self.cache.invalidate(tenant_schema, bank_id)
-            self._forget_known_backend(tenant_schema, bank_id)
+                self.invalidate_local(tenant_schema, bank_id)
             return None
-        route = self._row_to_route(tenant_schema, bank_id, row)
-        self._cache_if_committed(conn, route)
-        return route
+        return self._publish_row(conn, tenant_schema, bank_id, row)
 
     async def get_routes_many(
         self,
@@ -356,12 +370,7 @@ class RouteStore:
             ),
             [],
         )
-        found: dict[str, BankRoute] = {}
-        for row in rows:
-            route = self._row_to_route(tenant_schema, row["bank_id"], row)
-            self._cache_if_committed(conn, route)
-            found[route.bank_id] = route
-        return found
+        return {row["bank_id"]: self._publish_row(conn, tenant_schema, row["bank_id"], row) for row in rows}
 
     async def list_sharded_routes(
         self,
@@ -369,30 +378,21 @@ class RouteStore:
         *,
         tenant_schema: str | None = None,
     ) -> list[BankRoute]:
-        """Return all persisted ``'sharded'`` routes (optionally scoped to one tenant)."""
-        if tenant_schema is not None:
-            rows = await self._query_routes_table(
-                conn,
-                lambda: conn.fetch(
-                    f"SELECT tenant_schema, bank_id, backend, table_prefix FROM {ROUTES_TABLE} "
-                    "WHERE backend = 'sharded' AND tenant_schema = $1 ORDER BY bank_id",
-                    tenant_schema,
-                ),
-                [],
-            )
-        else:
-            rows = await self._query_routes_table(
-                conn,
-                lambda: conn.fetch(
-                    f"SELECT tenant_schema, bank_id, backend, table_prefix FROM {ROUTES_TABLE} "
-                    "WHERE backend = 'sharded' ORDER BY tenant_schema, bank_id"
-                ),
-                [],
-            )
-        routes = [self._row_to_route(row["tenant_schema"], row["bank_id"], row) for row in rows]
-        for route in routes:
-            self._cache_if_committed(conn, route)
-        return routes
+        where = (
+            "WHERE backend = 'sharded' AND tenant_schema = $1 ORDER BY bank_id"
+            if tenant_schema is not None
+            else "WHERE backend = 'sharded' ORDER BY tenant_schema, bank_id"
+        )
+        args = (tenant_schema,) if tenant_schema is not None else ()
+        rows = await self._query_routes_table(
+            conn,
+            lambda: conn.fetch(
+                f"SELECT tenant_schema, bank_id, backend, table_prefix FROM {ROUTES_TABLE} {where}",
+                *args,
+            ),
+            [],
+        )
+        return [self._publish_row(conn, row["tenant_schema"], row["bank_id"], row) for row in rows]
 
     async def get_route_or_tombstone(
         self,
@@ -404,24 +404,16 @@ class RouteStore:
         row = await self._query_routes_table(
             conn,
             lambda: conn.fetchrow(
-                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                "WHERE tenant_schema = $1 AND bank_id = $2",
+                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
                 tenant_schema,
                 bank_id,
             ),
             None,
         )
-        if row is None:
-            self.cache.invalidate(tenant_schema, bank_id)
-            self._forget_known_backend(tenant_schema, bank_id)
-            return None, False
-        if row["backend"] == "deleted":
-            self.cache.invalidate(tenant_schema, bank_id)
-            self._forget_known_backend(tenant_schema, bank_id)
-            return None, True
-        route = self._row_to_route(tenant_schema, bank_id, row)
-        self._cache_if_committed(conn, route)
-        return route, False
+        if row is None or row["backend"] == "deleted":
+            self.invalidate_local(tenant_schema, bank_id)
+            return None, row is not None
+        return self._publish_row(conn, tenant_schema, bank_id, row), False
 
     async def ensure_route(
         self,
@@ -458,24 +450,16 @@ class RouteStore:
 
         if core_exists or not self.config.should_shard_new_bank(tenant_schema):
             return await self._insert_shared_route(conn, tenant_schema, bank_id)
-
         return await self._allocate_sharded_route(conn, tenant_schema, bank_id, core_conn=core_conn)
 
-    async def _insert_shared_route(
-        self,
-        conn: Any,
-        tenant_schema: str,
-        bank_id: str,
-    ) -> BankRoute:
+    async def _insert_shared_route(self, conn: Any, tenant_schema: str, bank_id: str) -> BankRoute:
         row = await conn.fetchrow(
-            f"""
-            INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version)
-            VALUES ($1, $2, 'shared', NULL, 0)
-            ON CONFLICT (tenant_schema, bank_id) DO UPDATE
-            SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL, shard_schema_version = 0
-            WHERE {ROUTES_TABLE}.backend = 'deleted'
-            RETURNING backend, table_prefix
-            """,
+            f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version) "
+            "VALUES ($1, $2, 'shared', NULL, 0) "
+            "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
+            "SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL, shard_schema_version = 0 "
+            f"WHERE {ROUTES_TABLE}.backend = 'deleted' "
+            "RETURNING backend, table_prefix",
             tenant_schema,
             bank_id,
         )
@@ -490,30 +474,20 @@ class RouteStore:
             )
             if row is None:
                 return BankRoute(tenant_schema=tenant_schema, bank_id=bank_id, backend="shared")
-        route = self._row_to_route(tenant_schema, bank_id, row)
-        self._cache_if_committed(conn, route)
-        return route
+        return self._publish_row(conn, tenant_schema, bank_id, row)
 
-    async def _resolve_initial_shard_version(
-        self,
-        data_conn: Any,
-        tenant_schema: str,
-    ) -> int:
+    async def _resolve_initial_shard_version(self, data_conn: Any, tenant_schema: str) -> int:
         if latest_shard_schema_version() == 0:
             return 0
         alembic_table = fq_ident(tenant_schema, "alembic_version")
         rows = await run_ignoring_missing_table(
             data_conn,
-            lambda: data_conn.fetch(
-                f"SELECT version_num FROM {alembic_table} ORDER BY version_num"
-            ),
+            lambda: data_conn.fetch(f"SELECT version_num FROM {alembic_table} ORDER BY version_num"),
             None,
             regclass_name=alembic_table,
         )
-        if rows is None:
-            return initial_shard_schema_version_for_revisions(None)
-        revisions = [str(row["version_num"]) for row in rows if row["version_num"]]
-        return initial_shard_schema_version_for_revisions(revisions)
+        revs = None if rows is None else [str(r["version_num"]) for r in rows if r["version_num"]]
+        return initial_shard_schema_version_for_revisions(revs)
 
     async def _allocate_sharded_route(
         self,
@@ -523,22 +497,15 @@ class RouteStore:
         *,
         core_conn: Any | None = None,
     ) -> BankRoute:
-        initial_shard_version = await self._resolve_initial_shard_version(
-            core_conn or conn,
-            tenant_schema,
-        )
+        initial_shard_version = await self._resolve_initial_shard_version(core_conn or conn, tenant_schema)
         raw_conn = _unwrap_conn(conn)
         for _ in range(_MAX_PREFIX_ATTEMPTS):
             candidate = f"bank_{secrets.token_hex(4)}"
             row = await conn.fetchrow(
-                f"""
-                INSERT INTO {ROUTES_TABLE} (
-                    tenant_schema, bank_id, backend, table_prefix, shard_schema_version
-                )
-                VALUES ($1, $2, 'sharded', $3, $4)
-                ON CONFLICT DO NOTHING
-                RETURNING backend, table_prefix
-                """,
+                f"INSERT INTO {ROUTES_TABLE} "
+                "(tenant_schema, bank_id, backend, table_prefix, shard_schema_version) "
+                "VALUES ($1, $2, 'sharded', $3, $4) ON CONFLICT DO NOTHING "
+                "RETURNING backend, table_prefix",
                 tenant_schema,
                 bank_id,
                 candidate,
@@ -547,34 +514,25 @@ class RouteStore:
             if not _is_in_transaction(conn):
                 self._routes_table_exists = True
             if row is not None:
-                route = self._row_to_route(tenant_schema, bank_id, row)
-                self._cache_if_committed(conn, route)
-                return route
+                return self._publish_row(conn, tenant_schema, bank_id, row)
 
             existing = await conn.fetchrow(
-                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                "WHERE tenant_schema = $1 AND bank_id = $2",
+                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
                 tenant_schema,
                 bank_id,
             )
             if existing is not None and existing["backend"] != "deleted":
-                route = self._row_to_route(tenant_schema, bank_id, existing)
-                self._cache_if_committed(conn, route)
-                return route
+                return self._publish_row(conn, tenant_schema, bank_id, existing)
 
             if existing is not None and existing["backend"] == "deleted":
                 try:
                     async with raw_conn.transaction():
                         revived = await conn.fetchrow(
-                            f"""
-                            UPDATE {ROUTES_TABLE}
-                            SET backend = 'sharded',
-                                table_prefix = $3,
-                                synced_core_revision = NULL,
-                                shard_schema_version = $4
-                            WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'
-                            RETURNING backend, table_prefix
-                            """,
+                            f"UPDATE {ROUTES_TABLE} "
+                            "SET backend = 'sharded', table_prefix = $3, "
+                            "    synced_core_revision = NULL, shard_schema_version = $4 "
+                            "WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted' "
+                            "RETURNING backend, table_prefix",
                             tenant_schema,
                             bank_id,
                             candidate,
@@ -583,60 +541,35 @@ class RouteStore:
                 except asyncpg.UniqueViolationError:
                     continue
                 if revived is not None:
-                    route = self._row_to_route(tenant_schema, bank_id, revived)
-                    self._cache_if_committed(conn, route)
-                    return route
-            # Otherwise table_prefix collided under UNIQUE (tenant_schema, table_prefix); retry.
+                    return self._publish_row(conn, tenant_schema, bank_id, revived)
 
         raise RuntimeError(
             f"Failed to allocate unique table_prefix for ({tenant_schema}, {bank_id}) "
             f"after {_MAX_PREFIX_ATTEMPTS} attempts"
         )
 
-    async def delete_route(
-        self,
-        conn: Any,
-        tenant_schema: str,
-        bank_id: str,
-    ) -> None:
+    async def delete_route(self, conn: Any, tenant_schema: str, bank_id: str) -> None:
         """Write a ``'deleted'`` tombstone for a sharded route and invalidate local caches."""
         try:
             await self._query_routes_table(
                 conn,
                 lambda: conn.execute(
-                    f"""
-                    INSERT INTO {ROUTES_TABLE} (
-                        tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version
-                    )
-                    VALUES ($1, $2, 'deleted', NULL, NULL, 0)
-                    ON CONFLICT (tenant_schema, bank_id) DO UPDATE
-                    SET backend = 'deleted',
-                        table_prefix = NULL,
-                        synced_core_revision = NULL,
-                        shard_schema_version = 0
-                    """,
+                    f"INSERT INTO {ROUTES_TABLE} "
+                    "(tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version) "
+                    "VALUES ($1, $2, 'deleted', NULL, NULL, 0) "
+                    "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
+                    "SET backend = 'deleted', table_prefix = NULL, "
+                    "    synced_core_revision = NULL, shard_schema_version = 0",
                     tenant_schema,
                     bank_id,
                 ),
                 None,
             )
         finally:
-            self.cache.invalidate(tenant_schema, bank_id)
-            self._forget_known_backend(tenant_schema, bank_id)
+            self.invalidate_local(tenant_schema, bank_id)
 
-    async def delete_shared_route(
-        self,
-        conn: Any,
-        tenant_schema: str,
-        bank_id: str,
-    ) -> None:
-        """Clean up a deleted ``'shared'`` bank route according to cache TTL policy.
-
-        Under default ``TTL <= 0`` (no cross-process route cache), the ``'shared'`` row is
-        removed so recreating ``bank_id`` later follows current sharding policy. When
-        ``TTL > 0`` is explicitly configured, the committed ``'shared'`` row stays in place
-        to prevent stale cached replicas from splitting writes across shared and sharded tables.
-        """
+    async def delete_shared_route(self, conn: Any, tenant_schema: str, bank_id: str) -> None:
+        """Remove ``'shared'`` route when ``TTL <= 0``, or keep it when ``TTL > 0`` to avoid split-brain."""
         try:
             if self.config.route_cache_ttl_seconds <= 0:
                 await self._query_routes_table(
@@ -650,5 +583,4 @@ class RouteStore:
                     None,
                 )
         finally:
-            self.cache.invalidate(tenant_schema, bank_id)
-            self._forget_known_backend(tenant_schema, bank_id)
+            self.invalidate_local(tenant_schema, bank_id)
