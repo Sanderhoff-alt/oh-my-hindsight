@@ -137,6 +137,19 @@ def test_shard_steps_registry_invariants_and_validation() -> None:
     with pytest.raises(TypeError, match="must be callable"):
         validate_shard_steps((ShardStep(version=1, name="ok", upstream_revision="r1", apply="not_fn"),))  # type: ignore[arg-type]
 
+    # Rolling-upgrade safety: unknown newer DB revision satisfies steps targeting known graph revisions
+    known_step = ShardStep(version=1, name="known_rev_step", upstream_revision="kbtok1a2b3c4", apply=_noop)
+    assert initial_shard_schema_version_for_revisions(["future_release_rev"], (known_step,)) == 1
+    assert initial_shard_schema_version_for_revisions(["300fe58170e9"], (known_step,)) == 0
+
+    # Contiguous prefix invariant: an earlier unsatisfied step blocks later steps from being marked satisfied
+    out_of_order_steps = (
+        ShardStep(version=1, name="newer_rev_step", upstream_revision="kbtok1a2b3c4", apply=_noop),
+        ShardStep(version=2, name="older_rev_step", upstream_revision="300fe58170e9", apply=_noop),
+    )
+    assert initial_shard_schema_version_for_revisions(["300fe58170e9"], out_of_order_steps) == 0
+    assert initial_shard_schema_version_for_revisions(["kbtok1a2b3c4"], out_of_order_steps) == 2
+
 
 # ---------------------------------------------------------------------------
 # Gate 2: Real PostgreSQL full pg_catalog parity & interleaved evolution tests

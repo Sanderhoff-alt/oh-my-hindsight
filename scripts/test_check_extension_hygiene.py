@@ -510,6 +510,8 @@ class ExtensionHygieneGateTests(unittest.TestCase):
                 "    op.execute('ALTER TABLE ext_billing ALTER COLUMN status DROP NOT NULL')\n"
                 "    op.execute('ALTER TABLE ext_billing RENAME CONSTRAINT ck_a TO ck_b')\n"
                 "    op.execute('ALTER TABLE ext_billing ADD COLUMN x TEXT; DROP INDEX IF EXISTS idx_old')\n"
+                "    op.execute('ALTER INDEX idx_old RENAME TO idx_new')\n"
+                "    op.execute(\"ALTER TABLE ext_billing ADD COLUMN note TEXT DEFAULT 'drop old value'\")\n"
                 "    conn.execute(  # omh-allow-destructive-upgrade: retired in v2\n"
                 "        sa.text('ALTER TABLE ext_billing DROP COLUMN legacy')\n"
                 "    )\n"
@@ -534,6 +536,7 @@ class ExtensionHygieneGateTests(unittest.TestCase):
                 "    op.execute('ALTER TABLE _omh_pkg.tbl DROP IF EXISTS old_col')\n"
                 "    op.execute('ALTER TABLE _omh_pkg.tbl DROP old_col_2')\n"
                 "    op.execute('ALTER TABLE _omh_pkg.tbl RENAME old_col_3 TO new_col_3')\n"
+                "    op.execute('ALTER TABLE _omh_pkg.tbl RENAME TO tbl_v2')\n"
                 "    conn.execute(sa.text('ALTER TABLE ext_billing DROP COLUMN legacy_3'))\n"
                 "    with op.batch_alter_table('ext_billing') as batch_op:\n"
                 "        batch_op.drop_column('batch_dropped')\n"
@@ -544,10 +547,11 @@ class ExtensionHygieneGateTests(unittest.TestCase):
         )
         violation_list = check_migration_hygiene(self.root)
         joined = "\n".join(violation_list)
-        self.assertEqual(len(violation_list), 6, msg=joined)
+        self.assertEqual(len(violation_list), 7, msg=joined)
         self.assertIn("DROP IF EXISTS OLD_COL", joined)
         self.assertIn("DROP OLD_COL_2", joined)
         self.assertIn("RENAME OLD_COL_3 TO", joined)
+        self.assertIn("RENAME TO", joined)
         self.assertIn("SQL 'DROP COLUMN'", joined)
         self.assertIn("batch_op.drop_column()", joined)
         self.assertIn("batch_op.alter_column(..., new_column_name=...)", joined)

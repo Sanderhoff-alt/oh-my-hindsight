@@ -474,9 +474,13 @@ def _validate_version_table_expr(
 
 _SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 _SQL_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+_SQL_COMMENT_OR_LITERAL_RE = re.compile(
+    r"(?P<str>'(?:''|[^'])*')|(?P<block>/\*[\s\S]*?\*/)|(?P<line>--[^\n]*)"
+)
 _SQL_IDENT_OR_VAR = r'(?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?|\{_VAR_\})'
 _SQL_DESTRUCTIVE_UPGRADE_RE = re.compile(
-    rf"\b(?:DROP\s+TABLE|DROP\s+COLUMN|RENAME\s+COLUMN|RENAME\s+TO)\b"
+    rf"\b(?:DROP\s+TABLE|DROP\s+COLUMN|RENAME\s+COLUMN)\b"
+    rf"|\bALTER\s+TABLE\b[^;]*\bRENAME\s+TO\b"
     rf"|\bALTER\s+TABLE\b[^;]*\bDROP\s+"
     rf"(?!COLUMN\b|CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b"
     rf"|INDEX\b|TRIGGER\b|RULE\b|POLICY\b|VIEW\b|EXTENSION\b|TYPE\b|FUNCTION\b|PROCEDURE\b|SEQUENCE\b|SCHEMA\b)"
@@ -511,6 +515,13 @@ def _is_alembic_revision_file(tree: ast.Module, py_file: Path) -> bool:
 
 def _strip_sql_comments(sql: str) -> str:
     return _SQL_LINE_COMMENT_RE.sub("", _SQL_BLOCK_COMMENT_RE.sub("", sql))
+
+
+def _strip_sql_comments_and_literals(sql: str) -> str:
+    return _SQL_COMMENT_OR_LITERAL_RE.sub(
+        lambda m: "''" if m.group("str") is not None else "",
+        sql,
+    )
 
 
 def _is_op_call(node: ast.Call) -> bool:
@@ -737,7 +748,7 @@ def _check_rolling_upgrade_safety(
                     sql_text = _flatten_str_expr(sql_arg)
                     if not sql_text:
                         continue
-                    match = _SQL_DESTRUCTIVE_UPGRADE_RE.search(_strip_sql_comments(sql_text))
+                    match = _SQL_DESTRUCTIVE_UPGRADE_RE.search(_strip_sql_comments_and_literals(sql_text))
                     if match:
                         matched_sql = " ".join(match.group(0).split()).upper()
                         reason = f"SQL '{matched_sql}'"

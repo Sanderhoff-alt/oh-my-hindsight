@@ -25,10 +25,8 @@ from hindsight_api.schema_context import _current_schema
 from hindsight_ext_composite.migrations import resolve_extension_database_url, run_extension_migrations
 
 from pg_bank_sharding.ddl import (
-    _ADVISORY_CLASS_ID,
     SHARD_TABLE_ORDER,
-    _advisory_key,
-    acquire_session_advisory_lock,
+    bank_advisory_lock,
     detect_vector_extension_async,
     ensure_empty_vector_dimension,
     ensure_mental_models_vector_index,
@@ -37,7 +35,6 @@ from pg_bank_sharding.ddl import (
     get_column_vector_dimension,
     is_shard_reembed_active,
     list_shard_tables_for_prefix,
-    release_session_advisory_lock,
     safe_prefixed_ident,
     sync_table_constraints_and_indexes,
 )
@@ -163,6 +160,7 @@ async def sync_shard_table_from_template(
         logical_table,
         prefix,
         concurrently=concurrently,
+        include_text_search_index=False,
     )
 
 
@@ -228,15 +226,7 @@ async def sync_route_tables_and_revision(
             "an explicit transaction on route_conn as well."
         )
 
-    lock_key = _advisory_key(schema, route.bank_id)
-    session_locked = False
-    if conn.is_in_transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
-    else:
-        await acquire_session_advisory_lock(conn, lock_key)
-        session_locked = True
-
-    try:
+    async with bank_advisory_lock(conn, schema, route.bank_id):
         existing_shards = await list_shard_tables_for_prefix(conn, schema, route.table_prefix)
         if len(existing_shards) < len(SHARD_TABLE_ORDER):
             logger.debug(
@@ -378,13 +368,6 @@ async def sync_route_tables_and_revision(
                 route.table_prefix,
             )
         return True
-    finally:
-        if session_locked:
-            await release_session_advisory_lock(
-                conn,
-                lock_key,
-                context_label=f"({schema}, {route.bank_id})",
-            )
 
 
 async def _discover_candidate_schemas(
@@ -581,15 +564,31 @@ async def reconcile_schema_templates_and_shards(
                     continue
                 if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(SHARD_TABLE_ORDER):
                     continue
-                needs_fts = await ensure_shard_text_search_reconciled(
-                    conn,
-                    schema,
-                    route.table_prefix,
-                    bank_id=route.bank_id,
-                    text_search_extension=text_search_extension,
-                    pg_search_tokenizer=pg_search_tokenizer,
-                    check_only=True,
-                )
+                try:
+                    if conn.is_in_transaction():
+                        async with conn.transaction():
+                            needs_fts = await ensure_shard_text_search_reconciled(
+                                conn,
+                                schema,
+                                route.table_prefix,
+                                bank_id=route.bank_id,
+                                text_search_extension=text_search_extension,
+                                pg_search_tokenizer=pg_search_tokenizer,
+                                check_only=True,
+                            )
+                    else:
+                        needs_fts = await ensure_shard_text_search_reconciled(
+                            conn,
+                            schema,
+                            route.table_prefix,
+                            bank_id=route.bank_id,
+                            text_search_extension=text_search_extension,
+                            pg_search_tokenizer=pg_search_tokenizer,
+                            check_only=True,
+                        )
+                except asyncpg.UndefinedTableError:
+                    # Shard was dropped concurrently between listing and FTS check.
+                    continue
                 if needs_fts:
                     routes_needing_fts.append(route)
 
@@ -597,14 +596,7 @@ async def reconcile_schema_templates_and_shards(
             for route in routes_needing_fts:
                 if not route.table_prefix:
                     continue
-                lock_key = _advisory_key(schema, route.bank_id)
-                session_locked = False
-                if conn.is_in_transaction():
-                    await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
-                else:
-                    await acquire_session_advisory_lock(conn, lock_key)
-                    session_locked = True
-                try:
+                async with bank_advisory_lock(conn, schema, route.bank_id):
                     if len(await list_shard_tables_for_prefix(conn, schema, route.table_prefix)) < len(
                         SHARD_TABLE_ORDER
                     ):
@@ -630,13 +622,6 @@ async def reconcile_schema_templates_and_shards(
                     )
                     if fts_reconciled:
                         synced_bank_ids.add(route.bank_id)
-                finally:
-                    if session_locked:
-                        await release_session_advisory_lock(
-                            conn,
-                            lock_key,
-                            context_label=f"({schema}, {route.bank_id})",
-                        )
 
             synced_count += len(synced_bank_ids)
         return synced_count

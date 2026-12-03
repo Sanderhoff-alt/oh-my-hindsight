@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 
 import asyncpg
 from hindsight_api._pg_search import pg_search_bm25_columns
@@ -111,6 +112,35 @@ async def release_session_advisory_lock(
             "Failed to release shard advisory lock%s",
             f" for {context_label}" if context_label else "",
             exc_info=True,
+        )
+
+
+@asynccontextmanager
+async def bank_advisory_lock(
+    conn: asyncpg.Connection,
+    tenant_schema: str,
+    bank_id: str,
+) -> AsyncIterator[None]:
+    """Serialize DDL/lifecycle operations for ``(tenant_schema, bank_id)``.
+
+    Uses ``pg_advisory_xact_lock`` when ``conn`` is already inside a transaction and
+    non-blocking ``pg_try_advisory_lock`` polling otherwise so autocommit callers do
+    not hold snapshots while waiting (preventing deadlocks with ``CREATE INDEX CONCURRENTLY``).
+    """
+    lock_key = _advisory_key(tenant_schema, bank_id)
+    if conn.is_in_transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+        yield
+        return
+
+    await acquire_session_advisory_lock(conn, lock_key)
+    try:
+        yield
+    finally:
+        await release_session_advisory_lock(
+            conn,
+            lock_key,
+            context_label=f"({tenant_schema}, {bank_id})",
         )
 
 
@@ -437,6 +467,7 @@ async def sync_table_constraints_and_indexes(
     prefix: str,
     *,
     concurrently: bool = False,
+    include_text_search_index: bool = True,
 ) -> None:
     """Synchronize PK/UNIQUE/CHECK/intra-group FK constraints and non-vector indexes from template."""
     shard_table = f"{prefix}_{logical_table}"
@@ -468,6 +499,8 @@ async def sync_table_constraints_and_indexes(
         if idx["indisprimary"]:
             continue
         if idx_name.startswith(("idx_mu_emb_", "hindsight_reembed_todo_")) or idx["amname"] in _VECTOR_AM_NAMES:
+            continue
+        if not include_text_search_index and logical_table == "memory_units" and idx_name == "idx_memory_units_text_search":
             continue
         if "embedding_next" in idx["indexdef"]:
             continue
@@ -884,15 +917,8 @@ async def provision_bank_tables(
         return
     schema = route.tenant_schema
     prefix = route.table_prefix
-    lock_key = _advisory_key(schema, route.bank_id)
 
-    async def _provision(*, acquire_xact_lock: bool) -> None:
-        if acquire_xact_lock:
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock($1, $2)",
-                _ADVISORY_CLASS_ID,
-                lock_key,
-            )
+    async def _provision() -> None:
         for logical_table in SHARD_TABLE_ORDER:
             template_fq = fq_ident(schema, logical_table)
             shard_name = f"{prefix}_{logical_table}"
@@ -945,19 +971,12 @@ async def provision_bank_tables(
                 concurrently=False,
             )
 
-    if conn.is_in_transaction():
-        await _provision(acquire_xact_lock=True)
-    else:
-        await acquire_session_advisory_lock(conn, lock_key)
-        try:
+    async with bank_advisory_lock(conn, schema, route.bank_id):
+        if conn.is_in_transaction():
+            await _provision()
+        else:
             async with conn.transaction():
-                await _provision(acquire_xact_lock=False)
-        finally:
-            await release_session_advisory_lock(
-                conn,
-                lock_key,
-                context_label=f"({schema}, {route.bank_id})",
-            )
+                await _provision()
 
 
 async def drop_bank_tables(

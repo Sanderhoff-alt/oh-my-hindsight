@@ -111,46 +111,71 @@ def _upstream_alembic_script_directory() -> Any | None:
         return None
 
 
-def _reachable_upstream_revisions(current_revisions: Sequence[str]) -> set[str]:
-    """Return all upstream revisions reachable from ``current_revisions`` (inclusive)."""
-    reachable: set[str] = {r.strip() for r in current_revisions if r and r.strip()}
-    if not reachable:
-        return reachable
+@functools.lru_cache(maxsize=1)
+def _known_upstream_revisions() -> frozenset[str]:
+    """Return all revision IDs present in upstream ``hindsight_api``'s Alembic graph."""
     script_dir = _upstream_alembic_script_directory()
     if script_dir is None:
-        return reachable
-    for rev in list(reachable):
-        try:
-            for script in script_dir.iterate_revisions(rev, "base"):
-                reachable.add(script.revision)
-        except Exception:
-            # Unknown/synthetic revision (e.g., newer release or test revision); retain rev itself.
-            continue
-    return reachable
+        return frozenset()
+    return frozenset(script.revision for script in script_dir.walk_revisions())
+
+
+@functools.lru_cache(maxsize=64)
+def _ancestors_for_revision(rev: str) -> tuple[frozenset[str], bool]:
+    """Return ``(reachable_revs, is_unknown_revision)`` for a single Alembic revision ID."""
+    script_dir = _upstream_alembic_script_directory()
+    if script_dir is None:
+        return frozenset({rev}), False
+    try:
+        revs = frozenset(script.revision for script in script_dir.iterate_revisions(rev, "base"))
+        return revs | {rev}, False
+    except Exception:
+        # Unknown revision: either a newer release during rolling upgrade or a synthetic test revision.
+        return frozenset({rev}), True
 
 
 def initial_shard_schema_version_for_revisions(
     current_revisions: Sequence[str] | None,
     steps: Sequence[ShardStep] | None = None,
 ) -> int:
-    """Compute the highest linear ShardStep version already satisfied by ``current_revisions``.
+    """Compute the longest contiguous ShardStep prefix already satisfied by ``current_revisions``.
 
-    When ``current_revisions`` is ``None`` (e.g. target schema has no ``alembic_version``
-    table), falls back to :func:`latest_shard_schema_version`. When ``current_revisions``
-    is known, only counts steps up to the highest step whose ``upstream_revision`` is
-    reachable from ``current_revisions`` so banks created in lagging tenant schemas do not
-    skip pending :class:`ShardStep` migrations once that tenant upgrades.
+    - When ``current_revisions`` is ``None`` (e.g. target schema has no ``alembic_version``
+      table), falls back to :func:`latest_shard_schema_version`.
+    - When ``current_revisions`` contains revisions known to upstream's Alembic graph, only
+      the contiguous prefix of steps whose ``upstream_revision`` is reachable is satisfied.
+    - During a rolling upgrade where the DB is already at a newer revision unknown to this
+      replica's Alembic graph, steps targeting revisions in this replica's known graph are
+      already in the past and treated as satisfied so older replicas do not stamp ``0``.
     """
     validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
     if not validated:
         return 0
     if current_revisions is None:
         return validated[-1].version
-    reachable = _reachable_upstream_revisions(current_revisions)
-    return max(
-        (step.version for step in validated if step.upstream_revision in reachable),
-        default=0,
-    )
+
+    normalized = [r.strip() for r in current_revisions if r and r.strip()]
+    if not normalized:
+        return 0
+
+    reachable: set[str] = set()
+    has_unknown_newer_rev = False
+    for rev in normalized:
+        ancestors, is_unknown = _ancestors_for_revision(rev)
+        reachable.update(ancestors)
+        if is_unknown:
+            has_unknown_newer_rev = True
+
+    known_revs = _known_upstream_revisions() if has_unknown_newer_rev else frozenset()
+    satisfied = 0
+    for step in validated:
+        if step.upstream_revision in reachable or (
+            has_unknown_newer_rev and step.upstream_revision in known_revs
+        ):
+            satisfied = step.version
+        else:
+            break
+    return satisfied
 
 
 def _updated_row_count(command_tag: str | None) -> int:
