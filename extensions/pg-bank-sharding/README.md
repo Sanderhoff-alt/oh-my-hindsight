@@ -25,6 +25,7 @@ Maintenance CLI (also bridged automatically by `docker/omh-bin/hindsight-admin` 
 - `pg-bank-sharding-admin migrate` — runs core + extension migrations and template-diff shard sync
 - `pg-bank-sharding-admin rename-bank --from <old> --to <new>` — renames shared or sharded banks + route metadata
 - `pg-bank-sharding-admin reembed --schema <schema>` — online `embedding_next` re-embed across core tables and `<prefix>_memory_units` shards
+- `pg-bank-sharding-admin repair-vector-indexes [--schema <schema>]` — builds missing or newly eligible shard vector indexes (`CONCURRENTLY`)
 
 ## Documentation
 

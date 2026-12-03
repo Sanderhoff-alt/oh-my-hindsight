@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 328" width="960" height="328" role="img" aria-label="oh-my-hindsight Key Capabilities">
+  <!-- Card 1: Top-Left -->
+  <g transform="translate(0, 0)">
+    <rect width="470" height="154" rx="12" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+    <rect x="20" y="20" width="34" height="34" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <path d="M 37 29.5 L 43.5 32.3 V 37.5 C 43.5 41.4 40.6 44.5 37 45.7 C 33.4 44.5 30.5 41.4 30.5 37.5 V 32.3 Z" fill="none" stroke="#18181B" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M 34.3 37.5 L 36.3 39.5 L 40 35.6" fill="none" stroke="#059669" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <text x="66" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#09090B">Zero Upstream Fork Drift</text>
+    <text x="66" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="12.5" fill="#52525B">Read-only Hindsight submodule audited on every PR.</text>
+
+    <rect x="20" y="84" width="430" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+    <text x="34" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#09090B">upstream/hindsight</text>
+    <text x="176" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">v1.3.0 · 9378861</text>
+    <circle cx="348" cy="108" r="3.5" fill="#059669"/>
+    <text x="359" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="11.5" font-weight="500" fill="#18181B">0 Core Edits</text>
+  </g>
+
+  <!-- Card 2: Top-Right -->
+  <g transform="translate(490, 0)">
+    <rect width="470" height="154" rx="12" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+    <rect x="20" y="20" width="34" height="34" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <path d="M 38.8 29 L 32 38.5 H 37 L 35.2 45.5 L 42 36 H 37 Z" fill="none" stroke="#18181B" stroke-width="1.4" stroke-linejoin="round"/>
+
+    <text x="66" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#09090B">Single-Switch Atomic Activation</text>
+    <text x="66" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="12.5" fill="#52525B">One env var expands hooks, migrations, and UI gates.</text>
+
+    <rect x="20" y="84" width="208" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+    <text x="34" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#09090B">pg_bank_sharding</text>
+    <rect x="184" y="99" width="32" height="18" rx="9" fill="#18181B"/>
+    <circle cx="207" cy="108" r="6" fill="#FFFFFF"/>
+
+    <rect x="242" y="84" width="208" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+    <text x="256" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="500" fill="#09090B">voice_memory</text>
+    <rect x="406" y="99" width="32" height="18" rx="9" fill="#18181B"/>
+    <circle cx="429" cy="108" r="6" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Card 3: Bottom-Left -->
+  <g transform="translate(0, 174)">
+    <rect width="470" height="154" rx="12" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+    <rect x="20" y="20" width="34" height="34" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <path d="M 37 29.5 L 44.5 33.2 L 37 37 L 29.5 33.2 Z" fill="none" stroke="#18181B" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M 29.5 37.8 L 37 41.5 L 44.5 37.8 M 29.5 42.2 L 37 45.8 L 44.5 42.2" fill="none" stroke="#71717A" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <text x="66" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#09090B">Composable Backend &amp; Gated UI</text>
+    <text x="66" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="12.5" fill="#52525B">Deterministic pipelines with closed-by-default /api/ext.</text>
+
+    <g transform="translate(20, 84)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif">
+      <rect x="0" y="0" width="136" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+      <text x="68" y="21" text-anchor="middle" font-size="12" font-weight="600" fill="#09090B">6 Composites</text>
+      <text x="68" y="37" text-anchor="middle" font-size="10.5" fill="#71717A">HTTP · MCP · Hooks</text>
+
+      <rect x="147" y="0" width="136" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+      <text x="215" y="21" text-anchor="middle" font-size="12" font-weight="600" fill="#09090B">2 Exclusive</text>
+      <text x="215" y="37" text-anchor="middle" font-size="10.5" fill="#71717A">Tenant · Memories</text>
+
+      <rect x="294" y="0" width="136" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+      <text x="362" y="21" text-anchor="middle" font-size="12" font-weight="600" fill="#09090B">file_parsers</text>
+      <text x="362" y="37" text-anchor="middle" font-size="10.5" fill="#71717A">API + omh-worker</text>
+    </g>
+  </g>
+
+  <!-- Card 4: Bottom-Right -->
+  <g transform="translate(490, 174)">
+    <rect width="470" height="154" rx="12" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+    <rect x="20" y="20" width="34" height="34" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <path d="M 37 29 L 44 32.8 V 41.2 L 37 45 L 30 41.2 V 32.8 Z" fill="none" stroke="#18181B" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M 30 32.8 L 37 36.5 L 44 32.8 M 37 36.5 V 45" fill="none" stroke="#71717A" stroke-width="1.3"/>
+
+    <text x="66" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#09090B">Unified Multi-Stage Packaging</text>
+    <text x="66" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="12.5" fill="#52525B">One Dockerfile for all runtime topologies &amp; smoke CI.</text>
+
+    <g transform="translate(20, 84)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+      <rect x="0" y="0" width="136" height="48" rx="8" fill="#F4F4F5" stroke="#D4D4D8"/>
+      <text x="68" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#09090B">standalone</text>
+      <text x="68" y="37" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.5" fill="#52525B">API + pg0 + CP</text>
+
+      <rect x="147" y="0" width="136" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+      <text x="215" y="21" text-anchor="middle" font-size="11.5" font-weight="500" fill="#18181B">api-only</text>
+      <text x="215" y="37" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.5" fill="#71717A">API / Worker Pods</text>
+
+      <rect x="294" y="0" width="136" height="48" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+      <text x="362" y="21" text-anchor="middle" font-size="11.5" font-weight="500" fill="#18181B">cp-only</text>
+      <text x="362" y="37" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="10.5" fill="#71717A">Alpine Next.js UI</text>
+    </g>
+  </g>
+</svg>

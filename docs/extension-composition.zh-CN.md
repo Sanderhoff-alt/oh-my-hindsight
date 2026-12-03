@@ -16,11 +16,11 @@ Hindsight 每个扩展点环境变量（`HINDSIGHT_API_<TYPE>_EXTENSION`）仅�
 OMH_ENABLED_EXTENSIONS=auth,billing,audit
 ```
 
-- **声明式 Manifest**：每个 Python 扩展包通过 `entry_points`（`"oh_my_hindsight.extensions"`）暴露 `ExtensionPackageManifest`，声明包 `id`、包含的全部后端扩展类（`http`、`operation_validator`、`model_call` 等）、可选迁移元数据（`migration_versions`、`migration_script_location`、`migration_schema`、`migration_hook`）、`has_ui`、`requires`（包间前置依赖）与 `required_envs`。
-- **启动前引导校验（`omh-bootstrap`）**：在容器 `exec hindsight-api` / `exec hindsight-worker` 前执行：
+- **声明式 Manifest**：每个 Python 扩展包通过 `entry_points`（`"oh_my_hindsight.extensions"`）暴露 `ExtensionPackageManifest`，声明包 `id`、包含的全部后端扩展类（`http`、`operation_validator`、`llm_request`、`model_call` 等）、可选 `file_parsers` 工厂/类、可选迁移元数据（`migration_versions`、`migration_script_location`、`migration_schema`、`migration_hook`）、`has_ui`、`requires`（包间前置依赖）与 `required_envs`。
+- **启动前引导校验（`omh-bootstrap`）**：在容器 `exec hindsight-api` / `exec omh-worker`（经由 `docker/omh-bin/hindsight-worker`）前执行：
   1. 加载 `.env`（`load_dotenv_for_entrypoint()`）并读取 `OMH_ENABLED_EXTENSIONS`。
   2. Fail-fast 校验：包是否已安装、前置依赖（`requires`）与必填环境变量是否齐备、是否存在多个包同时声明互斥点（`TenantExtension` / `MemoriesExtension`），以及是否与 `.env` 中手工填写的 `HINDSIGHT_API_*_EXTENSION` 冲突（防止后续 `override=True` 覆盖）。
-  3. 自动展开各扩展点为 Hindsight 识别的 `HINDSIGHT_API_<TYPE>_EXTENSION`（单包直连，多包挂 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`）；当任一激活包声明了迁移或使用了 `operation_validator` / `memory_defense` 时，自动向 `http` 注入 `OmhLifecycleBridgeHttpExtension`，并通过 `os.execvpe` 移交进程启动。
+  3. 自动展开各扩展点为 Hindsight 识别的 `HINDSIGHT_API_<TYPE>_EXTENSION`（单包直连，多包挂 `Composite*` + `HINDSIGHT_API_<TYPE>_TARGETS`）；当任一激活包声明了迁移、`file_parsers` 或使用了 `operation_validator` / `memory_defense` 时，自动向 `http` 注入 `OmhLifecycleBridgeHttpExtension`，并通过 `os.execvpe` 移交进程启动。
 - **前后端单一真相源**：Control Plane 共享同一 `OMH_ENABLED_EXTENSIONS`（或从后端暴露的已启用包接口读取），保证某个包的后端钩子、数据库迁移与前端页面原子性同时生效或退场。
 
 ## 3. 后端组合器规范（`hindsight-ext-composite`）
@@ -36,11 +36,12 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
    - `on_*_complete`：广播调用所有子扩展。
    - `filter_*`：管道式收窄（上一个的输出作为下一个的输入）。
 4. **`MemoryDefenseExtension`**：管道串联 `screen()`，遇 `block` 立即阻断，遇 `redact` 将脱敏后文本传入下一级。
-5. **`ModelCallExtension`**：将 `record()` 与 `record_operation()` 广播转发给所有子扩展。
-6. **上下文与生命周期**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。`OmhLifecycleBridgeHttpExtension` 会在 `MemoryEngine.initialize()` 之后（此时内嵌 `pg0` 已启动）按拓扑序统一执行各包声明的迁移，并在 API 进程中将 `on_startup()`/`on_shutdown()` 桥接至 `OperationValidatorExtension` 与 `MemoryDefenseExtension`；组合器自身保持 `alembic_version_locations()` 返回 `[]`。
-7. **配置隔离**：子扩展优先读取各自独立的自定义前缀环境变量（如 `EXT_BILLING_*`），或由组合器按子前缀切片分发，避免键名冲突。
-8. **严禁跨扩展直接 `import`（即便统一打包）**：后端扩展包（`extensions/<pkg>/`）与前端扩展目录（`extensions/<pkg>/ui/`、`control-plane/overlay/src/extensions/<pkg>/`）均禁止直接 `import` 其他扩展（如 `hindsight_ext_<other>` 或 `@/extensions/<other>`）。虽然统一镜像会打入所有扩展源码，但部署时可能仅开启 `OMH_ENABLED_EXTENSIONS=B` 而不开启 `A`（若源码直接跨包引入会绕过 `omh-bootstrap` 的开关、`requires`、环境变量与迁移检查，并破坏将来按客户裁剪或拆包分发的能力）。跨扩展协作应通过 `manifest.requires` 声明前置依赖，借助扩展点管道、公共基础库或 HTTP/数据契约完成，禁止直接耦合源码内部。
-9. **执行顺序确定性与副作用卫生**：由于管道式扩展点（`validate_*`、`filter_*`、`screen()`）通常顺序敏感，`omh-bootstrap` 先按 `manifest.requires` 拓扑排序、同级再按 `OMH_ENABLED_EXTENSIONS` 声明顺序固定执行顺序。`precheck` / `validate_*` 应只做鉴权校验、配额检查与上下文改写，不可逆副作用（如扣费入账、正式审计落库）统一后置到 `on_*_complete`，避免前一个扩展写入状态后被后续扩展拒绝导致脏数据。
+5. **`LLMRequestExtension`**：按顺序合并各子扩展返回的 `llm`、`api_key` 与 `headers` 覆盖配置（`CompositeLLMRequestExtension`）。
+6. **`ModelCallExtension`**：将 `record()` 与 `record_operation()` 广播转发给所有子扩展。
+7. **上下文、生命周期与 `file_parsers`**：`set_context()`、`on_startup()`、`on_shutdown()` 依次透传给所有子扩展。`OmhLifecycleBridgeHttpExtension` 会包装 `MemoryEngine.initialize()`（`on_startup()` 保留幂等兜底），在核心初始化及内嵌 `pg0` 启动后、后台轮询器启动前按拓扑序执行各包迁移并向 `memory._parser_registry` 注册 `file_parsers`，在 API 进程中将 `on_startup()`/`on_shutdown()` 桥接至 `OperationValidatorExtension` 与 `MemoryDefenseExtension`，并在关闭时释放已注册的 `file_parsers`；独立 Worker 通过 `omh-worker`（`docker/omh-bin/hindsight-worker`）完成 `file_parsers` 扩展迁移与注册/关闭。组合器自身保持 `alembic_version_locations()` 返回 `[]`。
+8. **配置隔离**：子扩展优先读取各自独立的自定义前缀环境变量（如 `EXT_BILLING_*`），或由组合器按子前缀切片分发，避免键名冲突。
+9. **严禁跨扩展直接 `import`（即便统一打包）**：后端扩展包（`extensions/<pkg>/`）与前端扩展目录（`extensions/<pkg>/ui/`、`control-plane/overlay/src/extensions/<pkg>/`）均禁止直接 `import` 其他扩展（如 `hindsight_ext_<other>` 或 `@/extensions/<other>`）。虽然统一镜像会打入所有扩展源码，但部署时可能仅开启 `OMH_ENABLED_EXTENSIONS=B` 而不开启 `A`（若源码直接跨包引入会绕过 `omh-bootstrap` 的开关、`requires`、环境变量与迁移检查，并破坏将来按客户裁剪或拆包分发的能力）。跨扩展协作应通过 `manifest.requires` 声明前置依赖，借助扩展点管道、公共基础库或 HTTP/数据契约完成，禁止直接耦合源码内部。
+10. **执行顺序确定性与副作用卫生**：由于管道式扩展点（`validate_*`、`filter_*`、`screen()`）通常顺序敏感，`omh-bootstrap` 先按 `manifest.requires` 拓扑排序、同级再按 `OMH_ENABLED_EXTENSIONS` 声明顺序固定执行顺序。`precheck` / `validate_*` 应只做鉴权校验、配额检查与上下文改写，不可逆副作用（如扣费入账、正式审计落库）统一后置到 `on_*_complete`，避免前一个扩展写入状态后被后续扩展拒绝导致脏数据。
 
 ## 4. 数据库选型与自动升级规范
 
@@ -66,6 +67,6 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
 
 ## 6. 统一打包与部署检查清单
 
-1. 构建统一的 API 镜像（安装各独立 Python 扩展包与包含 `omh-bootstrap` 的 `hindsight-ext-composite`）。
-2. 组装统一的 Control Plane 镜像（`apply-overlay.sh` $\rightarrow$ `pnpm build`）。
+1. 构建统一的 API 镜像（安装各独立 Python 扩展包与包含 `omh-bootstrap`、`omh-worker` 的 `hindsight-ext-composite`）。
+2. 组装统一的 Control Plane 镜像（`apply-overlay.sh` $\rightarrow$ `npm run build`）。
 3. 部署时只需配置单一总开关 `OMH_ENABLED_EXTENSIONS`，由 `omh-bootstrap` 与前端开关原子化联动生效。

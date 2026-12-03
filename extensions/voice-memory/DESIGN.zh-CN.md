@@ -109,7 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_asr_usage_in_progress_deadline
 | 访问路径 | 作用域与鉴权 | 返回 / 用途 |
 | --- | --- | --- |
 | `GET /ext/voice/v1/banks/{bank_id}/asr-usage` | 放行**租户全量调用者**与**授权的指定 Bank 受限调用者**（`refuse_knowledge_bank`、`get_bank_profile` / `validate_bank_read`、`_refuse_bank_wide_if_scoped`；Knowledge Bank 返回 `400`，Tag 受限调用者返回 `403`）；处理函数在当前租户内查出当前 `banks.internal_id` 并按 `(tenant_schema, bank_internal_id)` 过滤，确保删库重建同名 Bank 不混账 | 对齐 `LLMRequestListResponse`（`bank_id`、`total`、`limit` 默认 `50`/最大 `500`、`offset`、`items`、`retention_days`），支持按 `provider`、`model`、`status`（含 `unknown`）、`start_date`/`end_date` 筛选。 |
-| `GET /ext/voice/v1/banks/{bank_id}/asr-usage/stats` | 同上（`refuse_knowledge_bank` + `get_bank_profile` + `_refuse_bank_wide_if_scoped` + `banks.internal_id` 查询） | 沿用 `LLMRequestStatsResponse` 基础结构（`bank_id`、`period` `1d`/`7d`/`30d` 或自定义区间设为 `"custom"`、`trunc` 在 `1d` 为 `hour`/其余为 `day`、`start`、`retention_days`、`buckets`）并面向计费扩展：增加顶层 `totals`、在 `totals` 与各 `bucket` 中返回时长汇总（`input_audio_ms`、`provider_audio_ms`、`provider_duration_count`），及 `split_by=model\|provider` 时的 `series: dict[str, ...]`（`attempts`、`input_audio_ms`、`provider_audio_ms`、`provider_duration_count`）；`start_date >= end_date` 或与非默认 `period` 混用时返回 `422`。 |
+| `GET /ext/voice/v1/banks/{bank_id}/asr-usage/stats` | 同上（`refuse_knowledge_bank` + `get_bank_profile` + `_refuse_bank_wide_if_scoped` + `banks.internal_id` 查询） | 沿用 `LLMRequestStatsResponse` 基础结构（`bank_id`、`period` `1d`/`7d`/`30d` 或自定义区间设为 `"custom"`、`trunc` 在 `1d` 为 `hour`/其余为 `day`、`start`、`retention_days`、`buckets`）并面向计费扩展：增加顶层 `totals`、在 `totals` 与各 `bucket` 中返回时长汇总（`input_audio_ms`、`provider_audio_ms`、`provider_duration_count`），及 `split_by=model\|provider` 时的 `series: dict[str, ...]`（`attempts`、`input_audio_ms`、`provider_audio_ms`、`provider_duration_count`）；`start_date >= end_date` 或与显式 `period` 混用时返回 `422`。 |
 | 运营直连 SQL（`_omh_voice_memory.asr_usage`） | 计费/出账后台服务直查（不暴露跨租户 HTTP 接口） | 一条 `GROUP BY tenant_schema, bank_id` SQL 即可拿齐所有租户用量（含月中已删 Bank），按自有单价推账单并与百度总账核对，无需像原生 `llm_requests` 那样循环扫 N 个 Schema。 |
 
 ## 3. 扩展集成与零上游修改接线
@@ -197,7 +197,7 @@ flowchart LR
 | --- | --- |
 | 第一性原理 | 语音入库与原生 `file_convert_retain` 本质同构；将千帆实现为原生 `FileParser`，彻底复用排队、存储、清理、取消、重试与 Webhook 机制。 |
 | 奥卡姆剃刀 | 零自建上传接口、零平台管理员 HTTP 接口与密钥、零自建任务表、零自建 `SKIP LOCKED` 调度器、零自定义任务状态接口；核心仅 1 个 `QianfanASRParser` + 1 张中心化 `_omh_voice_memory.asr_usage` 账本（运营单 SQL 出账）及 2 个对标原生的 Bank 查询接口，完全贴合原生 `/files/retain` + `/operations` + `retain.completed` Webhook。 |
-| 面向未来 | `FileParserRegistry` 回退链让 `qianfan_asr` 与 `markitdown`/`iris` 隔离共存；若未来确需突破百 MB Base64 上限，也可平滑切换到独立队列版本。 |
+| 面向未来 | `FileParserRegistry` 回退链让 `qianfan_asr` 与 `markitdown`/`iris` 隔离共存，并将 ASR 计量独立沉淀在 `asr_usage` 中；后续上游合入 `#7207`/`#7208` 后可在原生 `FileParser` 体系内平滑演进至 `speech_url` 与流式上传。 |
 
 实现前已用真实千帆 Key 完成 `topspeed` PoC 实测：验证了 `Bearer bce-v3/...` + `model="qianfan-asr-v1"` 鉴权、`smooth_text=0` 保留自我纠正、48 kHz 双声道 `wav`/`m4a` 自动重采样、纯静音返回 HTTP 200 `result: [""]`（无 `detailed_result`）及空音频返回 `error_code=-5000`、长音频多段 `corpus_no` 后缀（`-0`/`-1`）、54 分钟 M4A（`3,266,550 ms`）耗时 `9.89s`，以及 `88.3 MB` WAV（`117.8 MB` Base64）耗时 `12.57s`。（`mp3` 仍按 `tinytag` 与千帆契约支持，因本地无 MP3 编码器未在本次 PoC 实时录制测试。）
 

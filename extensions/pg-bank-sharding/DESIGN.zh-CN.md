@@ -94,7 +94,7 @@ CREATE SCHEMA IF NOT EXISTS _omh_pg_bank_sharding;
 CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
     tenant_schema         TEXT NOT NULL,
     bank_id               TEXT NOT NULL,
-    backend               TEXT NOT NULL CHECK (backend IN ('shared', 'sharded')),
+    backend               TEXT NOT NULL CHECK (backend IN ('shared', 'sharded', 'deleted')),
     table_prefix          TEXT,
     synced_core_revision  TEXT,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -212,7 +212,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 1. **以内核 `alembic_version` 为触发锚点**：在路由表中记录 `synced_core_revision`（对应 `"<schema>".alembic_version.version_num`）。启动检查时若版本号一致，直接 $O(1)$ 跳过。
 2. **复用 `hindsight-ext-composite` 生命周期钩子**：在 `ExtensionPackageManifest` 上配置 `migration_hook = "pg_bank_sharding.upgrade:run_migrations_and_sync"` 与 `migration_schema = "_omh_pg_bank_sharding"`（**不要**同时配置 `migration_versions`，`ExtensionPackageManifest` 校验禁止 `migration_hook` 与 `migration_versions` 混用）。由于存在 `migration_hook` 时 `OmhLifecycleBridgeHttpExtension` 会跳过默认迁移调用，该 hook 内应依次执行：
    - 先显式传入 `version_locations` 调用 `await run_extension_migrations(manifest.id, version_locations=..., schema=manifest.migration_schema, ...)` 升级 `_omh_pg_bank_sharding.bank_storage_routes`（直接复用共享的 `_alembic_env`、`alembic_version_ext_pg_bank_sharding` 与 `(0x4F4D48, objid)` Advisory Lock）；
-   - 按需对齐空模板表 `memory_units` 的非默认向量维度并保留 `mental_models` 向量索引（阶段一启用 `store_owned = True` 时，上游 `ensure_embedding_dimension(..., store_owned_memories=True)` 会跳过对 `memory_units` 的维度迁移导致新集群停留在 `vector(384)`，并摘除 `mental_models` 向量索引）；
+   - 按需对齐空模板表 `memory_units` 的非默认向量维度并保留 `mental_models` 向量索引（确保新集群下空模板表 `memory_units` 与配置维度一致，且不误删 `mental_models` 向量索引）；
    - 再触发对存量 `'sharded'` 分表的模板自动 Diff 同步。
 3. **基于同 Schema 模板表的元数据自动 Diff 同步**：内核 Alembic 升级后会先把同 Schema 下的 8 张模板表升到最新。当检测到 `alembic_version` 变化时，扩展对比 `pg_attribute`、`pg_attrdef`、`pg_constraint` 与 `pg_index`：
    - 自动补齐模板表新增的列（含默认值与 `GENERATED` 列，如 `search_vector`）：`ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...`；
@@ -225,12 +225,12 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
    - 完整实现或代理 `hindsight_api/engine/memories/base.py` 中 `MemoriesExtension` 定义的全部契约（含全部 29 个 `@abstractmethod`）。
    - 实现 `count_memories_many`、`last_write_at_many`、`last_document_at_many`，支持管理台 `list_banks` 混排展示存量 Bank 与分表 Bank。
    - 实现 `count_consolidation_backlog`，供 `engine/maintenance.py` 扫描分表 Bank 中的待合并记忆。
-   - 实现 `backend_name_for(bank_id)`（例如分表返回 `"pg_sharded"`、共享表返回 `""`），便于指标监控区分。
+   - 实现 `backend_name_for(bank_id)`（分表返回 `"pg_bank_sharding:sharded"`、共享表返回 `"postgres"`），便于指标监控区分。
 2. **备份、恢复与 `hindsight-admin` 命令兼容性**：
    - **`backup` / `restore`**：两者均只认静态 `BACKUP_TABLES`（与 `bank_stats_cache`）；`backup` 会漏掉 `<prefix>_*` 分表与 `_omh_pg_bank_sharding.bank_storage_routes`，`restore` 会导致分表 Schema 撕裂。全库备份统一使用 PG 原生 `pg_dump` 或物理快照（Snapshot + PITR），单 Bank 导入导出使用基于 `MemoriesExtension` 的 `export-bank` / `import-bank`（`bank_transfer`）。
    - **`hindsight-admin reembed`**：`admin/reembed.py` 硬编码只处理静态表 `("memory_units", "mental_models")`，不会重嵌任何 `<prefix>_memory_units` 分表。分表部署在线更换 Embedding 模型/维度时，应使用扩展自带的分表重嵌子命令（沿用同样 `embedding_next` + `CONCURRENTLY` 思路逐分表执行）。
    - **`hindsight-admin rename-bank`**：会扫描 `<tenant_schema>` 内所有带 `bank_id` 列的表（会改写 `<prefix>_*` 行内 `bank_id`），但**不会**更新位于 `_omh_pg_bank_sharding` 的 `bank_storage_routes`。应对分表 Bank 禁止原生改名，或通过扩展侧同步更新路由表。
-   - **`hindsight-admin run-db-migration`**：只运行内核 Alembic 迁移，不触发 `OmhLifecycleBridgeHttpExtension` 的 `migration_hook`。若 API 开启自动迁移（`run_migrations=True`）启动无影响；若生产关闭在线迁移（`HINDSIGHT_API_RUN_MIGRATIONS=false` / `OMH_SKIP_MIGRATIONS=true`）并由独立预迁移 Job 发布，则须同步执行扩展迁移命令。
+   - **`hindsight-admin run-db-migration`**：只运行内核 Alembic 迁移，不触发 `OmhLifecycleBridgeHttpExtension` 的 `migration_hook`。若 API 开启自动迁移（`run_migrations=True`）启动无影响；若生产关闭在线迁移（`HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP=false` / `OMH_SKIP_MIGRATIONS=true`）并由独立预迁移 Job 发布，则须同步执行扩展迁移命令。
    - **扩展加载前提与双层 CLI 包装方案（扩展子命令 + `/app/omh-bin/hindsight-admin`）**：`export-bank`、`import-bank`、`repair-bank`、`run-db-migration` 等命令会调用 `get_memories()` 读取环境变量中的扩展配置，因此必须经 `omh-bootstrap` 启动（裸跑原生 `hindsight-admin` 会回退为默认 `PostgresMemories`，导致 `export-bank` 导出空包、`repair-bank` 在共享 `memory_units` 上误建大量空局部向量索引）。具体按两层互补落地：在 `pg_bank_sharding` 内实现分表感知的运维子命令（`cli.py` / `[project.scripts]`），同时在容器 `/app/omh-bin/` 补齐薄包装 `hindsight-admin`（与 `hindsight-api` / `hindsight-worker` 并列）：兼容命令经 `omh-bootstrap` 透传原版，启用 `pg_bank_sharding` 时对 `run-db-migration` / `rename-bank` / `reembed` 路由到扩展处理，并对启用分表的 Schema 拦截 `backup` / `restore`，全程不改动 `upstream/hindsight/`。
    - **独立 `hindsight-worker` 启动顺序兜底**：`OmhLifecycleBridgeHttpExtension` 只挂在 HTTP API 进程中运行 `migration_hook`，独立的 `hindsight-worker` 进程不经过 HTTP lifespan。`router.py` 在查询 `_omh_pg_bank_sharding.bank_storage_routes` 时若遇表尚未建好（`UndefinedTableError`），应降级视作 `'shared'` 避免 Worker 启动崩溃；生产编排亦应确保先完成迁移/API 启动。
 3. **存量共享表的配套调优**：
@@ -245,10 +245,12 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 
 ## 9. `oh-my-hindsight` 工程目录与合规约束
 
-### 9.1 目标目录结构
+### 9.1 目录结构
 ```text
 extensions/pg-bank-sharding/
 ├── README.md / README.zh-CN.md
+├── DEPLOYMENT.md / DEPLOYMENT.zh-CN.md
+├── USAGE.md / USAGE.zh-CN.md
 ├── DESIGN.md / DESIGN.zh-CN.md
 ├── pyproject.toml
 ├── src/pg_bank_sharding/
@@ -257,7 +259,8 @@ extensions/pg-bank-sharding/
 │   ├── router.py            # RouteStore、阶段一 LRU/TTL 缓存 -> 阶段二异步同连接直查、存量 Bank 兜底识别
 │   ├── ddl.py               # LIKE 模板建表、组内外键补建、整表向量索引、删表
 │   ├── upgrade.py           # synced_core_revision 检查、维度对齐与 pg_catalog 模板 Diff
-│   ├── cli.py               # 扩展运维 CLI（migrate、rename-bank、分表 reembed）
+│   ├── cli.py               # 扩展运维 CLI（migrate、rename-bank、分表 reembed、repair-vector-indexes）
+│   ├── retain_session.py    # 分表 RetainSession 适配层
 │   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) 混合分发器
 │   ├── _pg_sharded/         # 阶段一 PG SQL 适配层（上游 #7072 合入后可移除）
 │   └── migrations/
@@ -285,7 +288,7 @@ extensions/pg-bank-sharding/
 1. **存量保护**：扩展启用前已在共享表创建的 Bank，在 `EXT_PG_BANK_SHARDING_MODE=all_new` 下仍保持 `backend = 'shared'` 并正常读写共享表。
 2. **分表创建与并发安全**：针对同一新建 `bank_id` 并发调用 `ensure_bank_storage`，能无报错建出 8 张 `<prefix>_*` 表、组内 `ON DELETE CASCADE` 外键与整表向量索引，且不建指向 `banks` 的外键、不在共享 `memory_units` 上残留空局部索引。
 3. **端到端完整生命周期**：分表 Bank 完成 `begin_retain` / `RetainSession` → 4 路 `recall_unified`（语义 / BM25 / 图 / 时序）→ `count_consolidation_backlog` 与合并 → `index_pages` / `search_pages_semantic`（Mental Models / `reflect`）→ `apply_edit` 与 `delete_where` → 删文档（级联清 `chunks`/`memory_units`）→ 删单条记忆（级联清 `unit_entities`/`memory_links`）→ `bank_transfer`（含 `scan_memories` 返回 `entity_ids`）→ 删 Bank（`drop_bank_storage` 清空 8 张分表及路由记录）。
-4. **非默认 Embedding 维度验证**：在 `store_owned = True` 下配合非默认维度（如 `FakeEmbeddings(dimension=768)`）执行初始化与 `migration_hook`，验证空模板表 `memory_units` 与 `<prefix>_memory_units` 均对齐到 `vector(768)`，且 `mental_models` 向量索引不被误删。
+4. **非默认 Embedding 维度验证**：在 `store_owned = False` 与按 Bank 粒度的 `store_owned_for(bank_id)` 下配合非默认维度（如 `FakeEmbeddings(dimension=768)`）执行初始化与 `migration_hook`，验证空模板表 `memory_units` 与 `<prefix>_memory_units` 均对齐到 `vector(768)`，且 `mental_models` 向量索引不被误删。
 5. **混排、多租户、双实例跨进程与 ASGI 生命周期**：同租户 Schema 内混排 `shared` 与 `sharded` Bank 时 `list_banks` 的 `fact_count` / `last_write_at` / `last_document_at` 准确；不同租户 Schema 下同名 `bank_id` 互不串表；通过两个独立 `ShardedPostgresMemories` / `Router` 实例模拟跨进程缓存刷新与 `UndefinedTableError` 降级，验证 `pg0://` 并发懒初始化连接池与 ASGI HTTP 生命周期迁移（`OmhLifecycleBridgeHttpExtension` / `migration_hook`）。
 6. **滚动升级验证**：给模板表新增列/索引并推进 `alembic_version`，验证同步任务能自动更新 `<prefix>_*` 结构，且版本一致时直接跳过。
 7. **仓库 CI 门禁全部通过**：
