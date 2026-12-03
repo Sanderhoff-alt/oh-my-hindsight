@@ -28,5 +28,6 @@ EXT_PG_BANK_SHARDING_MODE=all_new   # none | all_new | allowlist
 
 ## 文档
 
-- [设计文档（简体中文）](DESIGN.zh-CN.md)
-- [Design Document (English)](DESIGN.md)
+- [部署与运维指南（简体中文）](DEPLOYMENT.zh-CN.md) | [Deployment & Operations Guide (English)](DEPLOYMENT.md)
+- [用户与接入使用指南（简体中文）](USAGE.zh-CN.md) | [User & Integration Guide (English)](USAGE.md)
+- [设计文档（简体中文）](DESIGN.zh-CN.md) | [Design Document (English)](DESIGN.md)

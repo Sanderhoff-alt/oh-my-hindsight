@@ -1,0 +1,35 @@
+# `pg-bank-sharding` User & Integration Guide
+
+[简体中文](USAGE.zh-CN.md) | [Deployment Guide](DEPLOYMENT.md) | [Design Document](DESIGN.md)
+
+Guide for application developers, SDK consumers, and Control Plane Web UI users interacting with a Hindsight deployment that has `pg-bank-sharding` enabled.
+
+## 1. Key Takeaways
+
+- **100% API, SDK, and Web UI Transparent**: `pg-bank-sharding` runs entirely behind Hindsight's `MemoriesExtension` seam (`has_ui = False`). It adds **zero new HTTP routes**, requires **zero SDK or payload changes**, and requires **zero Control Plane UI changes**.
+- **Existing Banks Are Untouched**: Any Memory Bank created before `pg-bank-sharding` was enabled remains on shared core tables (`backend = 'shared'`) with zero migration or downtime.
+- **New Banks Scale Isolatedly**: Under the default `all_new` policy (or `allowlist` for opted-in tenant schemas), newly created banks automatically receive dedicated `<prefix>_*` PostgreSQL tables and full-table vector indexes inside the tenant schema.
+
+## 2. Backend HTTP API & SDK Behavior
+
+All existing `/v1/default/banks/{bank_id}/*` endpoints (`PUT`, `DELETE`, `retain`, `recall`, `reflect`, `documents`, `mental-models`, `operations`, `webhooks`, `export`/`import`, MCP tools) behave identically from the caller's perspective:
+
+- **Mixed-storage Bank Listing (`GET /v1/default/banks`)**: Shared and sharded banks inside the same tenant appear seamlessly in the same list with accurate `memory_count` / timestamps.
+- **Instant Bank Deletion Cleanup**: Deleting a `sharded` bank drops its 8 dedicated tables immediately (`DROP TABLE ... CASCADE`), reclaiming disk space right away without leaving dead tuples on shared tables used by other customers.
+- **Bank Aliasing (`bank_aliases`) & Linked Knowledge Banks (`reflect`)**: Continue working unchanged because `banks`, `bank_aliases`, `mental_models`, and `kb_*` remain unified in the tenant schema.
+- **Metrics Dimension**: Prometheus metrics emitted by Hindsight's `memories_backend_for(bank_id)` helper carry `memories_backend="pg_bank_sharding:sharded"` on sharded banks and `memories_backend="postgres"` on shared banks.
+
+### Operational Caveats Visible to API Callers
+
+1. **Deleting & Immediately Recreating the Exact Same `bank_id` (Multi-Replica Deployments)**:
+   - Because Phase 1 caches `(tenant_schema, bank_id)` route decisions per API/worker process for `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` (`30.0s` default):
+     - Deleting a legacy **`shared`** bank and recreating the same `bank_id` keeps that `bank_id` pinned to `'shared'` so stale caches cannot split writes.
+     - After deleting a **`sharded`** bank, either wait longer than the configured cache TTL before recreating the exact same `bank_id`, or allocate a fresh `bank_id` (for example, with a UUID suffix).
+2. **Renaming a Bank (`rename-bank`)**:
+   - Do **not** rename banks via raw SQL edits to core tables. Use the sharding-aware admin CLI (`hindsight-admin rename-bank --from <old> --to <new>`) so `<prefix>_*` rows and `_omh_pg_bank_sharding.bank_storage_routes` update together.
+
+## 3. Control Plane Web UI Behavior
+
+- No extra Web UI tabs, toggles, or setup steps are exposed (`has_ui = False`).
+- All native Control Plane views (**Bank Selector**, **Documents**, **Memories**, **Recall**, **Reflect**, **Operations**, **Stats**) work out of the box across both `shared` and `sharded` banks.
+- Per-bank portable transfer (`export-bank` / `import-bank`) via Admin CLI continues to work normally whenever invoked through `/app/omh-bin/hindsight-admin` or `omh-bootstrap` (note that `hindsight-admin backup` / `restore` is blocked on sharded schemas in favor of `pg_dump` / physical snapshots; see [DEPLOYMENT.md](DEPLOYMENT.md#4-database-upgrades-backups--admin-cli-operations)).
