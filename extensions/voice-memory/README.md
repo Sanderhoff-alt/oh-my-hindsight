@@ -6,7 +6,7 @@ Native `FileParser`-based voice ingestion for Hindsight Memory Banks. Clients up
 
 Phase 1 implements Baidu AI Cloud Qianfan's high-speed ASR (`topspeed`) as `QianfanASRParser`, adds pure-Python audio validation (`wave` + `tinytag`), records an authoritative centralized billing/reconciliation ledger in PostgreSQL (`_omh_voice_memory.asr_usage` with 90-day retention and `tenant_schema` / `bank_internal_id` isolation), exposes native-style per-bank query endpoints (`GET /ext/voice/v1/banks/{bank_id}/asr-usage` and `/stats`), and ships OTel metrics + a standalone Grafana dashboard. [ASR usage ledger](DESIGN.md#asr-usage-ledger--billing-query-apis)
 
-The extension is in the pre-implementation design phase, with the Python package namespace in place. Integration extends `hindsight-ext-composite` (`ExtensionPackageManifest.file_parsers` + `omh-worker`) alongside `HttpExtension` (`id="voice_memory"`), registering `qianfan_asr` and running migrations safely in both `hindsight-api` and standalone `hindsight-worker` without modifying `upstream/hindsight/`. [Extension integration](DESIGN.md#3-extension-integration--zero-upstream-edits-wiring)
+Integration extends `hindsight-ext-composite` (`ExtensionPackageManifest.file_parsers` + `omh-worker`) alongside `VoiceMemoryHttpExtension` (`id="voice_memory"`), registering `qianfan_asr` and running `_omh_voice_memory` migrations safely in both `hindsight-api` and standalone `hindsight-worker` without modifying `upstream/hindsight/`. [Extension integration](DESIGN.md#3-extension-integration--zero-upstream-edits-wiring)
 
 ```text
 voice-memory/
@@ -14,10 +14,20 @@ voice-memory/
   README.zh-CN.md
   DESIGN.md
   DESIGN.zh-CN.md
-  src/voice_memory/__init__.py
+  pyproject.toml
+  src/voice_memory/
+    __init__.py
+    audio.py
+    config.py
+    http_extension.py
+    manifest.py
+    metrics.py
+    models.py
+    parser.py
+    repository.py
+    migrations/
+  tests/
 ```
-
-Add `pyproject.toml` (`httpx`, `tinytag`), Alembic migrations, and the manifest once implementation starts. The repository's build and CI automatically discover extension directories that contain `pyproject.toml`.
 
 ## Deployment configuration
 

@@ -6,7 +6,7 @@
 
 一期将百度智能云千帆极速版（`topspeed`）实现为 `QianfanASRParser`，内置纯 Python 音频校验（`wave` + `tinytag`），在独立中心化扩展 schema 落库权威计费与对账账本（`_omh_voice_memory.asr_usage`，默认保留 90 天，按 `tenant_schema` + `bank_internal_id` 隔离，支持单租户与多租户统一对账），提供与原生 `llm-requests` 对齐的 Bank 级查询接口（`GET /ext/voice/v1/banks/{bank_id}/asr-usage` 与 `/stats`），并交付 OTel 指标与独立 Grafana 看板。 [ASR 计费账本](DESIGN.zh-CN.md#asr-计费账本与查询接口)
 
-当前已完成定稿并保留 Python 包命名空间待实现。计划通过扩展 `hindsight-ext-composite`（`ExtensionPackageManifest.file_parsers` + `omh-worker`）配合 `HttpExtension`（`id="voice_memory"`），在不修改 `upstream/hindsight/` 的前提下同时向 `hindsight-api` 与独立 `hindsight-worker` 安全注册 `qianfan_asr` 并运行迁移。 [扩展集成与零上游修改接线](DESIGN.zh-CN.md#3-扩展集成与零上游修改接线)
+扩展通过 `hindsight-ext-composite`（`ExtensionPackageManifest.file_parsers` + `omh-worker`）配合 `VoiceMemoryHttpExtension`（`id="voice_memory"`），在不修改 `upstream/hindsight/` 的前提下同时向 `hindsight-api` 与独立 `hindsight-worker` 安全注册 `qianfan_asr` 并运行 `_omh_voice_memory` 迁移。 [扩展集成与零上游修改接线](DESIGN.zh-CN.md#3-扩展集成与零上游修改接线)
 
 ```text
 voice-memory/
@@ -14,10 +14,20 @@ voice-memory/
   README.zh-CN.md
   DESIGN.md
   DESIGN.zh-CN.md
-  src/voice_memory/__init__.py
+  pyproject.toml
+  src/voice_memory/
+    __init__.py
+    audio.py
+    config.py
+    http_extension.py
+    manifest.py
+    metrics.py
+    models.py
+    parser.py
+    repository.py
+    migrations/
+  tests/
 ```
-
-进入编码实现时再添加 `pyproject.toml`（声明 `httpx`、`tinytag`）、Alembic 迁移与 Manifest；仓库构建和 CI 会自动识别含 `pyproject.toml` 的扩展目录。
 
 ## 部署配置
 
