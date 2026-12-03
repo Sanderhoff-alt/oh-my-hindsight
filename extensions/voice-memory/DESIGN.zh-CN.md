@@ -104,6 +104,11 @@ CREATE INDEX IF NOT EXISTS idx_asr_usage_in_progress_deadline
     ON _omh_voice_memory.asr_usage (deadline_at) WHERE status = 'in_progress';
 ```
 
+**表结构演进与迁移隔离**：
+- `_omh_voice_memory.asr_usage` 由 `extensions/voice-memory/src/voice_memory/migrations/versions/`（起始版本 `0001_create_asr_usage`）独立管理，版本记录落在专属表 `_omh_voice_memory.alembic_version_ext_voice_memory`，与内核 `"<tenant_schema>".alembic_version` 完全解耦——无论是单独升级内核、单独升级 `voice-memory`、双线交叉升级还是下线该扩展，均互不干扰。
+- 迁移通过 `hindsight-ext-composite` 的 `run_extension_migrations()` 在 `MemoryEngine.initialize()` 之后自动触发（覆盖 `hindsight-api` 的 `OmhLifecycleBridgeHttpExtension` 与 `omh-worker` 的 `file_parsers` 启动钩子），通过双参数 PostgreSQL Advisory Lock `(0x4F4D48, objid)` 保证多副本并发安全；支持与内核合库或通过 `EXT_VOICE_MEMORY_DATABASE_URL` / `EXT_VOICE_MEMORY_MIGRATION_DATABASE_URL` 独立分库，亦支持 `OMH_SKIP_MIGRATIONS=true` 配合预迁移 Job 发布。
+- 后续对 `asr_usage` 的字段/索引演进严格遵守仓库的滚动发布 Expand-and-Contract 规范（单 head 版本链、同时提供 `upgrade()`/`downgrade()`、`CONCURRENTLY` 置于 `autocommit_block()` 内、`upgrade()` 禁止无豁免的破坏性 DDL，由 `scripts/check_extension_hygiene.py --migration-hygiene` 静态强校验）。
+
 **查询方式**（HTTP 侧与原生 `/v1/default/banks/{bank_id}/llm-requests` 和 `/stats` 1:1 对齐；运营跨租户计费直查单表 SQL）：
 
 | 访问路径 | 作用域与鉴权 | 返回 / 用途 |

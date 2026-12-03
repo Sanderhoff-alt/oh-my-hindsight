@@ -78,8 +78,9 @@ When bumping `upstream/hindsight` to a newer release:
 
 Unlike read-side/parser extensions, **`pg-bank-sharding` owns the storage location of sharded banks**.
 
-1. If any banks already have `backend = 'sharded'` (`SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded'`), simply removing `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS` makes native `PostgresMemories` read the empty shared tables for those `bank_id`s—making their existing memories invisible!
-2. To decommission without data loss:
+1. If any banks already have `backend = 'sharded'` (`SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded'`), simply removing `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS` makes native `PostgresMemories` read and write the shared tables for those `bank_id`s—making their existing sharded memories invisible and causing **split-brain** if `pg_bank_sharding` is later re-enabled.
+2. **To pause sharding temporarily and resume later**: keep `pg_bank_sharding` in `OMH_ENABLED_EXTENSIONS` and set `EXT_PG_BANK_SHARDING_MODE=none` (existing sharded banks continue routing cleanly without split-brain while new banks use shared tables; switch back to `all_new` or `allowlist` whenever you want to resume).
+3. To decommission permanently without data loss:
    - While `pg_bank_sharding` is still enabled, export every `sharded` bank (`hindsight-admin export-bank --bank <bank_id> --output <path>`), **delete** those sharded banks so their `<prefix>_*` tables are dropped cleanly, or consolidate them externally;
    - Remove `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS`;
    - Re-import the exported archives into shared storage (`hindsight-admin import-bank ...`);

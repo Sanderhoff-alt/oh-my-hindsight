@@ -104,6 +104,11 @@ CREATE INDEX IF NOT EXISTS idx_asr_usage_in_progress_deadline
     ON _omh_voice_memory.asr_usage (deadline_at) WHERE status = 'in_progress';
 ```
 
+**Schema evolution & migration isolation**:
+- `_omh_voice_memory.asr_usage` is owned exclusively by `extensions/voice-memory/src/voice_memory/migrations/versions/` (starting at `0001_create_asr_usage`) and tracked in its own isolated version table `_omh_voice_memory.alembic_version_ext_voice_memory`—completely decoupled from Hindsight core's `"<tenant_schema>".alembic_version` so core upgrades, `voice-memory` upgrades, and enabling/disabling the extension never interfere with each other.
+- Migrations run automatically via `hindsight-ext-composite`'s `run_extension_migrations()` after `MemoryEngine.initialize()` in both `hindsight-api` (`OmhLifecycleBridgeHttpExtension`) and `omh-worker` (for `file_parsers` manifests), serialized across replicas by PostgreSQL advisory lock `(0x4F4D48, objid)`, and respect `EXT_VOICE_MEMORY_DATABASE_URL` / `EXT_VOICE_MEMORY_MIGRATION_DATABASE_URL` (supporting shared DB or dedicated billing DB) as well as `OMH_SKIP_MIGRATIONS=true` for pre-deploy migration jobs.
+- Future schema changes to `asr_usage` follow the repository's expand-and-contract rules (single-head revision chain, `upgrade()` + `downgrade()`, `CONCURRENTLY` wrapped in `autocommit_block()`, no unannotated destructive DDL in `upgrade()`, enforced by `scripts/check_extension_hygiene.py --migration-hygiene`).
+
 **HTTP query APIs** (1:1 symmetric with native `/v1/default/banks/{bank_id}/llm-requests` and `/stats`, plus centralized SQL for operator billing):
 
 | Access path | Scope & authorization | Result |

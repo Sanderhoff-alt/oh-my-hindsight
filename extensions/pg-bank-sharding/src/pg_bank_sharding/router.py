@@ -19,6 +19,11 @@ from hindsight_api.db_url import to_libpq_url
 from hindsight_api.engine.memories.base import StoreWriteUnavailable
 from hindsight_api.engine.schema import STORE_TABLES
 
+from pg_bank_sharding.shard_steps import (
+    initial_shard_schema_version_for_revisions,
+    latest_shard_schema_version,
+)
+
 logger = logging.getLogger(__name__)
 
 ROUTES_SCHEMA = "_omh_pg_bank_sharding"
@@ -47,6 +52,21 @@ def quote_ident(identifier: str) -> str:
 def fq_ident(schema: str, table: str) -> str:
     """Return a quoted ``"schema"."table"`` identifier."""
     return f"{quote_ident(schema)}.{quote_ident(table)}"
+
+
+async def run_ignoring_missing_table(
+    conn: asyncpg.Connection,
+    fn: Callable[[], Any],
+    default: Any,
+) -> Any:
+    """Execute ``fn()`` returning ``default`` on ``UndefinedTableError`` without aborting open transactions."""
+    try:
+        if conn.is_in_transaction():
+            async with conn.transaction():
+                return await fn()
+        return await fn()
+    except asyncpg.UndefinedTableError:
+        return default
 
 
 def make_table_resolver(tenant_schema: str, table_prefix: str | None) -> Callable[[str], str]:
@@ -260,13 +280,7 @@ class RouteStore:
         fn: Callable[[], Any],
         default: Any,
     ) -> Any:
-        try:
-            if conn.is_in_transaction():
-                async with conn.transaction():
-                    return await fn()
-            return await fn()
-        except asyncpg.UndefinedTableError:
-            return default
+        return await run_ignoring_missing_table(conn, fn, default)
 
     async def get_route(
         self,
@@ -388,6 +402,7 @@ class RouteStore:
         bank_id: str,
         *,
         in_core_banks: bool | None = None,
+        core_conn: asyncpg.Connection | None = None,
     ) -> BankRoute:
         """Resolve or atomically persist the immutable route for ``(tenant_schema, bank_id)``.
 
@@ -406,11 +421,12 @@ class RouteStore:
                 core_exists = bool(in_core_banks)
             else:
                 # Legacy safety net: if the bank already exists in core banks, lock it to 'shared'.
+                data_conn = core_conn or conn
                 banks_table = fq_ident(tenant_schema, "banks")
                 core_exists = bool(
                     await self._run_ignoring_missing_table(
-                        conn,
-                        lambda: conn.fetchval(
+                        data_conn,
+                        lambda: data_conn.fetchval(
                             f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
                             bank_id,
                         ),
@@ -421,7 +437,7 @@ class RouteStore:
         if core_exists or not self.config.should_shard_new_bank(tenant_schema):
             return await self._insert_shared_route(conn, tenant_schema, bank_id)
 
-        return await self._allocate_sharded_route(conn, tenant_schema, bank_id)
+        return await self._allocate_sharded_route(conn, tenant_schema, bank_id, core_conn=core_conn)
 
     async def _insert_shared_route(
         self,
@@ -431,10 +447,10 @@ class RouteStore:
     ) -> BankRoute:
         row = await conn.fetchrow(
             f"""
-            INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix)
-            VALUES ($1, $2, 'shared', NULL)
+            INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version)
+            VALUES ($1, $2, 'shared', NULL, 0)
             ON CONFLICT (tenant_schema, bank_id) DO UPDATE
-            SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL
+            SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL, shard_schema_version = 0
             WHERE {ROUTES_TABLE}.backend = 'deleted'
             RETURNING backend, table_prefix
             """,
@@ -454,24 +470,53 @@ class RouteStore:
         self._cache_if_committed(conn, route)
         return route
 
+    async def _resolve_initial_shard_version(
+        self,
+        data_conn: asyncpg.Connection,
+        tenant_schema: str,
+    ) -> int:
+        if latest_shard_schema_version() == 0:
+            return 0
+        alembic_table = fq_ident(tenant_schema, "alembic_version")
+        rows = await self._run_ignoring_missing_table(
+            data_conn,
+            lambda: data_conn.fetch(
+                f"SELECT version_num FROM {alembic_table} ORDER BY version_num"
+            ),
+            None,
+        )
+        if rows is None:
+            return initial_shard_schema_version_for_revisions(None)
+        revisions = [str(row["version_num"]) for row in rows if row["version_num"]]
+        return initial_shard_schema_version_for_revisions(revisions)
+
     async def _allocate_sharded_route(
         self,
         conn: asyncpg.Connection,
         tenant_schema: str,
         bank_id: str,
+        *,
+        core_conn: asyncpg.Connection | None = None,
     ) -> BankRoute:
+        initial_shard_version = await self._resolve_initial_shard_version(
+            core_conn or conn,
+            tenant_schema,
+        )
         for _ in range(_MAX_PREFIX_ATTEMPTS):
             candidate = f"bank_{secrets.token_hex(4)}"
             row = await conn.fetchrow(
                 f"""
-                INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix)
-                VALUES ($1, $2, 'sharded', $3)
+                INSERT INTO {ROUTES_TABLE} (
+                    tenant_schema, bank_id, backend, table_prefix, shard_schema_version
+                )
+                VALUES ($1, $2, 'sharded', $3, $4)
                 ON CONFLICT DO NOTHING
                 RETURNING backend, table_prefix
                 """,
                 tenant_schema,
                 bank_id,
                 candidate,
+                initial_shard_version,
             )
             if row is not None:
                 route = self._row_to_route(tenant_schema, bank_id, row)
@@ -495,13 +540,17 @@ class RouteStore:
                         revived = await conn.fetchrow(
                             f"""
                             UPDATE {ROUTES_TABLE}
-                            SET backend = 'sharded', table_prefix = $3, synced_core_revision = NULL
+                            SET backend = 'sharded',
+                                table_prefix = $3,
+                                synced_core_revision = NULL,
+                                shard_schema_version = $4
                             WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted'
                             RETURNING backend, table_prefix
                             """,
                             tenant_schema,
                             bank_id,
                             candidate,
+                            initial_shard_version,
                         )
                 except asyncpg.UniqueViolationError:
                     continue
@@ -527,10 +576,15 @@ class RouteStore:
                 conn,
                 lambda: conn.execute(
                     f"""
-                    INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, synced_core_revision)
-                    VALUES ($1, $2, 'deleted', NULL, NULL)
+                    INSERT INTO {ROUTES_TABLE} (
+                        tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version
+                    )
+                    VALUES ($1, $2, 'deleted', NULL, NULL, 0)
                     ON CONFLICT (tenant_schema, bank_id) DO UPDATE
-                    SET backend = 'deleted', table_prefix = NULL, synced_core_revision = NULL
+                    SET backend = 'deleted',
+                        table_prefix = NULL,
+                        synced_core_revision = NULL,
+                        shard_schema_version = 0
                     """,
                     tenant_schema,
                     bank_id,

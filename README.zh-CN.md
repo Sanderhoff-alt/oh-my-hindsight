@@ -55,7 +55,7 @@
 > [!NOTE]
 > **适配基线**：Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0)。
 >
-> 项目仍处于活跃演进期，暂不承诺向后兼容性。
+> **升级兼容性**：承诺正式稳定版（Stable Release）之间的平滑升级（如 `v0.1.0 → v0.2.0` 或直接跳升 `v0.1.0 → v1.0.0`，每次发版通过 Submodule 同时锁定内核与全部扩展版本）；不保证未发版（`main` / nightly）及预发布/候选版（`alpha`/`beta`/`rc`）的升级兼容性。
 
 | 模块 | 状态 | 核心能力 | 文档 |
 | :--- | :---: | :--- | :--- |

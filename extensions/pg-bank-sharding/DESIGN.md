@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
     backend               TEXT NOT NULL CHECK (backend IN ('shared', 'sharded', 'deleted')),
     table_prefix          TEXT,
     synced_core_revision  TEXT,
+    shard_schema_version  INTEGER NOT NULL DEFAULT 0,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_schema, bank_id),
     UNIQUE (tenant_schema, table_prefix)
@@ -212,19 +213,28 @@ Because `upstream/hindsight/` must remain unmodified:
     2. Eliminate the Phase-1 cross-process LRU/TTL routing cache (`TTL = 0` by default) and resolve `(tenant_schema, bank_id)` directly on the active `conn` with per-connection/request deduplication (see [Section 4.3](#43-cross-process-routing-lookup--upstream-7072-transition)).
     3. Remove `RetainSession`, `index_pages` / `search_pages*`, `delete_where`, and self-managed pool plumbing once shared-table checks are decoupled from `store_owned_for`.
 
-## 7. Rolling Schema Upgrades (Template-Diff Auto-Sync)
+## 7. Rolling Schema Upgrades (3-Stage Evolution & Template-Diff Auto-Sync)
 
-Instead of hand-authoring per-release migration scripts for every dynamic `<prefix>_*` table:
+Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_routes`) and the dynamic per-bank `<prefix>_*` shard tables evolve through a strict 3-stage pipeline (`Core Alembic → Extension Alembic → Shard Evolution`) enforced identically in `hindsight-api` startup (`run_migrations_and_sync`) and CLI (`pg-bank-sharding-admin migrate` / `hindsight-admin run-db-migration`):
 
-1. **Revision anchor**: Store the tenant's latest synced core Alembic revision (`"<schema>".alembic_version.version_num`) in `bank_storage_routes.synced_core_revision`. When unchanged on startup, sync is skipped in $O(1)$.
-2. **Reuse `hindsight-ext-composite` lifecycle hook**: Register `migration_hook = "pg_bank_sharding.upgrade:run_migrations_and_sync"` and `migration_schema = "_omh_pg_bank_sharding"` on `ExtensionPackageManifest` (without setting `migration_versions`, as `migration_hook` and `migration_versions` are mutually exclusive in `ExtensionPackageManifest`). Because `OmhLifecycleBridgeHttpExtension` skips default `run_extension_migrations(...)` when `migration_hook` is provided, the hook should:
-   - First invoke `await run_extension_migrations(manifest.id, version_locations=..., schema=manifest.migration_schema, ...)` from `hindsight_ext_composite.migrations` to upgrade `_omh_pg_bank_sharding.bank_storage_routes` (reusing the shared `_alembic_env`, `alembic_version_ext_pg_bank_sharding`, and `(0x4F4D48, objid)` advisory lock);
-   - Reconcile non-default embedding dimensions on empty core `memory_units` and preserve `mental_models` vector indexes when needed (ensuring new clusters align empty template `memory_units` to the configured dimension even if upstream `ensure_embedding_dimension` skips it, and never drop `mental_models` vector indexes);
-   - Then run the template-diff DDL sync across existing `'sharded'` banks.
-3. **Template-diff DDL sync**: Because core Alembic has already upgraded the 8 template tables in the same schema, an upgrade runner inspects `pg_attribute`, `pg_attrdef`, `pg_constraint`, and `pg_index` comparing `"<schema>"."<table>"` against `"<schema>"."<prefix>_<table>"`:
-   - Idempotently adds new columns (including defaults and generated columns such as `search_vector`) via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`.
-   - Idempotently widens column types or adds new check constraints and non-per-bank indexes (`CREATE INDEX CONCURRENTLY IF NOT EXISTS` executed outside transactions on raw autocommit connections), skipping per-bank partial vector indexes (`idx_mu_emb_*`).
-4. **Explicit backfill hooks for rare data migrations**: Whenever bumping the pinned `upstream/hindsight` baseline version, review new core `alembic/versions/` touching `STORE_TABLES` for data backfills or column renames and attach an explicit revision-keyed idempotent backfill handler if needed.
+1. **Stage 1 — Core Alembic (`"<tenant_schema>".alembic_version`)**: Upgrades the 8 shared template tables inside each tenant schema to the latest upstream head. `_get_core_alembic_revision()` reads all rows ordered by `version_num` (joined by `,` if multiple branches exist) so revision anchors remain deterministic even if a third-party native extension shares core `alembic_version`.
+2. **Stage 2 — Extension Self-Managed Alembic (`_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding`)**: Inside `MANIFEST.migration_hook` (`pg_bank_sharding.upgrade:run_migrations_and_sync`, mutually exclusive with `migration_versions`), first invokes `await run_extension_migrations(...)` against the routing DB (either shared with core or isolated via `EXT_PG_BANK_SHARDING_DATABASE_URL`) using the shared `_alembic_env` and `(0x4F4D48, objid)` advisory lock. This ensures any new route-tracking columns (such as `0002_add_shard_schema_version`) exist before Stage 3 runs.
+3. **Stage 3 — Per-Bank Shard Evolution (`ShardStep` + Template-Diff)**:
+   - Reconciles non-default embedding dimensions on empty core `memory_units` and preserves `mental_models` vector indexes.
+   - Opens `data_conn` (core/shard DB) and `route_conn` (routing DB, reused when identical) and processes each provisioned `'sharded'` route in fixed order:
+     1. **Ordered `ShardStep`s (`shard_steps.py`)**: Executes any step with `step.version > route.shard_schema_version` strictly in `1..N` order, persisting `shard_schema_version` on `route_conn` immediately after each step for per-bank, per-step resumability. Newly created (or tombstone-revived) banks are stamped with `latest_shard_schema_version()` at route allocation time so they never replay historical steps.
+     2. **Template-diff DDL sweep**: Skipped in $O(1)$ when `steps_applied == 0`, `synced_core_revision == core_revision`, and vector dimension matches. Otherwise inspects `pg_attribute`, `pg_attrdef`, `pg_constraint`, and `pg_index` comparing `"<schema>"."<table>"` against `"<schema>"."<prefix>_<table>"` to idempotently add new columns (including defaults and `GENERATED` columns), widen `varchar(N) -> text`, and add missing constraints and non-vector indexes (`CREATE INDEX CONCURRENTLY IF NOT EXISTS` on autocommit connections), then stamps `synced_core_revision`.
+4. **Explicit Template-Diff Boundaries (When a `ShardStep` or CLI Migration Is Required)**:
+   Template-diff is intentionally an **additive DDL synchronizer**, not a general DML migration runner. It does **not** automatically handle:
+   - **Data backfills or column renames** (`UPDATE` over historical shard rows, `RENAME COLUMN`);
+   - **Column drops, non-`varchar -> text` type changes, or in-place column attribute edits** (`DROP COLUMN`, `int -> bigint`, changing existing `DEFAULT`/`NOT NULL`/`GENERATED` expressions; new `NOT NULL` columns without a `DEFAULT` are added nullable to protect populated shards);
+   - **Dropped or in-place modified constraints/indexes and non-internal triggers** (or new `UNIQUE`/`CHECK` constraints violated by existing rows);
+   - **Changes outside the fixed 8 `STORE_TABLES`** (adding/renaming a 9th sharded table requires updating `SHARD_TABLE_ORDER` and SQL adapters);
+   - **Vector dimension or FTS backend changes on populated shards** (must use online `pg-bank-sharding-admin reembed` / rebuild).
+5. **CI Schema Evolution Gates**:
+   - **Upstream audit baseline (`test_shard_evolution_and_parity.py`)**: Pins `VERIFIED_UPSTREAM_ALEMBIC_HEADS` and asserts `set(SHARD_TABLE_ORDER) == set(STORE_TABLES)`. Any new upstream Alembic revision fails CI immediately and prints the newly added migration files for audit before advancing the baseline.
+   - **Full PostgreSQL `pg_catalog` parity & interleaved upgrade matrix (`test_shard_evolution_and_parity.py`)**: Runs all upstream core migrations on real PG, asserts two-way `pg_catalog` parity (columns, constraints, indexes, vector index, non-internal triggers) across all 8 shard tables, and exercises extension-only (`0001 -> 0002` and extension-only `ShardStep`), core+extension combined leapfrog, born-at-latest new banks, mid-way step failure resumption, tombstone recreation, and separate routing DB topologies.
+   - **Extension Alembic hygiene (`scripts/check_extension_hygiene.py --migration-hygiene`)**: Enforces isolated `alembic_version_ext_*`, zero core FKs, acyclic single-head revision graph, and rolling-safe expand-and-contract `upgrade()`.
 
 ## 8. Auxiliary Hooks & Operational Guidelines
 
@@ -266,7 +276,8 @@ extensions/pg-bank-sharding/
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
 │   ├── router.py            # RouteStore, Phase 1 LRU/TTL cache -> Phase 2 async conn lookup, legacy detection
 │   ├── ddl.py               # LIKE template provisioning, intra-group FKs, vector index, drop
-│   ├── upgrade.py           # synced_core_revision check, dim align, pg_catalog template-diff sync
+│   ├── upgrade.py           # synced_core_revision check, shard steps, dim align, pg_catalog template-diff sync
+│   ├── shard_steps.py       # Linear versioned ShardStep registry & VERIFIED_UPSTREAM_ALEMBIC_HEADS audit baseline
 │   ├── cli.py               # Extension maintenance CLI (migrate, rename-bank, reembed, repair-vector-indexes)
 │   ├── retain_session.py    # Sharded RetainSession adapter
 │   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) hybrid dispatcher
