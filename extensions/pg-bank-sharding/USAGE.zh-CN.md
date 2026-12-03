@@ -21,10 +21,9 @@
 
 ### 使用时需要注意的 2 个边界
 
-1. **删除 Bank 后立刻用同名 `bank_id` 重建（多副本环境下）**：
-   - Phase 1 会在每个 API/Worker 进程内对 `(tenant_schema, bank_id)` 路由保留默认 `30s`（`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`）的内存缓存：
-     - 原先在 **`shared`** 共享表上的 Bank 删除并用同一 `bank_id` 重建，仍会留在 `'shared'`（防跨副本写裂）；
-     - 原先在 **`sharded`** 分表上的 Bank 被删除后，如需立即重建新 Bank，**建议更换新的 `bank_id`**，或等待超过缓存 TTL 窗口后再复用原名。
+1. **删除 Bank 后用同名 `bank_id` 重建**：
+   - 在默认的 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0` 下，各副本直接在活跃 PostgreSQL 连接上查询最新路由，无跨副本缓存滞后窗口；删除任意 Bank（无论原为 `'shared'` 还是 `'sharded'`）后立即用同一 `bank_id` 重建，均会严格按当前分流策略分配。
+   - 仅当运维显式开启 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`（高 RTT 链路可选缓存）时，已删 `'shared'` Bank 同名重建会保留 `'shared'`（防脑裂），已删 `'sharded'` Bank 建议等待超过 TTL 窗口或更换新 `bank_id`。
 2. **禁止直接用原生 SQL 改 `bank_id`**：
    - 如有改名需求，必须由运维执行分表感知的重命名命令（`hindsight-admin rename-bank --from <old> --to <new>`），确保路由表和分表行数据同步变更。
 

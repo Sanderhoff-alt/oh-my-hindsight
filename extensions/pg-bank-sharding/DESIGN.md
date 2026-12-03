@@ -60,22 +60,24 @@ As `bank_count * memories_per_bank` grows within a single tenant schema, keeping
 
 ## 3. Architecture Overview
 
-`pg-bank-sharding` implements a hybrid `MemoriesExtension` router (`ShardedPostgresMemories`) registered via `ExtensionPackageManifest` (`id = "pg_bank_sharding"`).
+`pg-bank-sharding` implements a hybrid `PostgresMemories` subclass (`ShardedPostgresMemories`) registered via `ExtensionPackageManifest` (`id = "pg_bank_sharding"`).
 
 ```mermaid
 flowchart TD
-    Req["API / Worker Operation (tenant_schema, bank_id)"] --> Router["ShardedPostgresMemories.store_owned_for(bank_id)"]
-    Router --> RouteDB[("_omh_pg_bank_sharding.bank_storage_routes")]
-    RouteDB -->|"backend = 'shared' (legacy banks)"| Shared["sql_memories() -> {tenant_schema}.memory_units etc."]
-    RouteDB -->|"backend = 'sharded' (new banks)"| Sharded["_pg_sharded SQL -> {tenant_schema}.{prefix}_*"]
+    Req["API / Worker SQL Operation (tenant_schema, bank_id, conn)"] --> Store["ShardedPostgresMemories(PostgresMemories)"]
+    Store --> RouteDB[("_omh_pg_bank_sharding.bank_storage_routes")]
+    RouteDB -->|"backend = 'shared' (legacy banks)"| Shared["shard_prefix_scope(None) -> {tenant_schema}.memory_units etc."]
+    RouteDB -->|"backend = 'sharded' (new banks)"| Sharded["shard_prefix_scope(prefix) -> {tenant_schema}.{prefix}_*"]
     Req --> Control["Control-Plane Queries -> {tenant_schema}.banks / async_operations / mental_models"]
 ```
 
 ### Key Hybrid-Router Contract
-- **Class attribute `store_owned = False`**: Follows upstream's per-bank router convention (`bank_utils.py`) so mixed schemas holding both shared and sharded banks keep `mental_models` vector/BM25 indexes intact during core `migrations.py` runs.
-- **Per-bank `store_owned_for(bank_id)`**:
-  - Returns `False` for `'shared'` banks → delegates to core `sql_memories()` (`PostgresMemories`), and core handles per-bank vector indexes according to `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS`.
-  - Returns `True` for `'sharded'` banks → skips creating empty partial vector indexes on the shared `memory_units` table and routes all `STORE_TABLES` reads/writes/recalls to `<prefix>_*`.
+- **`PostgresMemories` subclass (`store_owned = False`, `store_owned_for(bank_id) -> False`)**:
+  - Because `isinstance(get_memories(), PostgresMemories)` is `True`, `sql_memories()` returns the exact same `ShardedPostgresMemories` instance, and Hindsight executes 100% of its native PostgreSQL SQL pipelines (streaming & delta `orchestrator.py` retain, attachments, mental models & knowledge pages, 4-arm recall, consolidation, curation, and transfer) directly on its pooled `conn`!
+  - Mixed schemas keep `mental_models` vector and BM25 indexes intact during core `migrations.py` runs.
+- **Centralized runtime seam module (`_seams.py`)**:
+  - Scopes `fq_store_table` / `fq_store_table_explicit` via `ContextVar` (`shard_prefix_scope` / `shard_route_scope`) so `'shared'` banks resolve `{schema}.<table>` while `'sharded'` banks resolve `{schema}."<prefix>_<table>"` across `STORE_TABLES` (leaving all 21 control-plane tables untouched).
+  - Skips shared-table partial vector index builds (`create_bank_vector_indexes` and `plan_bank_vector_indexes`) on `'sharded'` banks while preserving `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` behavior for `'shared'` banks.
 
 ### Design Choice: In-Process Extension Routing vs. External DB Sharding Proxy
 From first principles, putting a generic SQL-rewriting database proxy in front of PostgreSQL is a poor fit for Hindsight's workload and `oh-my-hindsight`'s non-invasive rules:
@@ -107,7 +109,7 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
 *(Note: PostgreSQL allows multiple `NULL` values under a `UNIQUE` constraint, so `'shared'` rows with `table_prefix IS NULL` coexist freely while `'sharded'` rows in the same `tenant_schema` are guaranteed unique prefixes. Using the `_omh_` leading-underscore prefix avoids colliding with normal tenant schema names; custom `TenantExtension` implementations should also treat `_omh_*` as a reserved schema prefix alongside `public` and `pg_*`.)*
 
 ### 4.2 Immutable Routing Assignment (Preventing Split-Brain)
-1. **Composite key `(get_current_schema(), bank_id)`**: Because `MemoriesExtension.store_owned_for(bank_id)` does not accept a `schema` parameter, the router resolves the active tenant schema via `hindsight_api.schema_context.get_current_schema()`. Different tenants with identical `bank_id` values (e.g. `default`) remain strictly isolated.
+1. **Composite key `(get_current_schema(), bank_id)`**: The router resolves the active tenant schema via `hindsight_api.schema_context.get_current_schema()` (or explicit `schema` on admin methods). Different tenants with identical `bank_id` values (e.g. `default`) remain strictly isolated.
 2. **Legacy safety net**:
    - On rollout (or lazily when an unrouted bank is encountered), any `(tenant_schema, bank_id)` already present in `"<tenant_schema>".banks` is recorded as `backend = 'shared'` and never moved.
    - Policy flags (e.g., global enablement, tenant allowlist, or per-customer config) **only decide the assignment of newly created banks**. Changing a policy flag never re-routes an existing bank.
@@ -118,25 +120,20 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
      2. If `candidate` is returned, use it and proceed to table creation.
      3. If `None` is returned, run `SELECT table_prefix FROM ... WHERE tenant_schema = $1 AND bank_id = $2`: if a row exists, another concurrent request for the same bank just committed the route (adopt its `table_prefix`); if not, the `UNIQUE (tenant_schema, table_prefix)` constraint collided with another bank—simply continue the loop with a fresh `secrets.token_hex(4)`.
 4. **Cross-process routing consistency (API + Worker)**:
-   - See [Section 4.3](#43-cross-process-routing-lookup--upstream-7072-transition) for how Phase 1 handles cross-process caching under synchronous `store_owned_for` and how Phase 2 eliminates routing cache state via `#7072`.
+   - See [Section 4.3](#43-direct-async-routing-lookup--optional-high-rtt-cache) for direct async route resolution on the active `conn` (`TTL = 0.0` default).
 
-### 4.3 Cross-Process Routing Lookup & Upstream `#7072` Transition
+### 4.3 Direct Async Routing Lookup & Optional High-RTT Cache
 
-Because route assignments live in PostgreSQL (`_omh_pg_bank_sharding.bank_storage_routes`) while upstream currently routes via synchronous `MemoriesExtension.store_owned_for(bank_id) -> bool`, routing lookup evolves across two phases aligned with [Section 6](#6-sql-execution-layer--upstream-transition-path):
+Because `ShardedPostgresMemories` subclasses `PostgresMemories` with `store_owned_for(bank_id) -> False`, synchronous `store_owned_for` never needs to query PostgreSQL:
 
-- **Phase 1 (Before `#7072` — Bounded In-Process LRU + Configurable Short TTL)**:
-  - **Why caching is required in Phase 1**: Under Python `asyncio` + `asyncpg`, synchronous `store_owned_for(bank_id)` cannot `await` PostgreSQL, and upstream calls it across five separate entry points (HTTP, MCP, `hindsight-worker`, `maintenance.py`, and Admin CLI) as well as inside `list_banks`, `create_bank_vector_indexes`, and `delete_bank` *before* entering `MemoriesExtension` async methods. Injecting `ContextVar` state across all entry points without modifying `upstream/hindsight/` is fragile and incomplete.
-  - **Design**:
-    - Maintain a per-process `OrderedDict` LRU cache keyed on `(tenant_schema, bank_id)` (e.g. `max_entries = 4096`) with a configurable short TTL (`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`, default `30.0`, aligned with upstream `DEFAULT_BANK_INFO_CACHE_TTL_SECONDS`; `<= 0` disables retention and falls back on miss to a bounded thread-offloaded sync DB lookup for tests/emergencies).
-    - Do **not** run background polling loops or `LISTEN/NOTIFY` (note `asyncpg` pool release executes `UNLISTEN *`).
-    - Call `invalidate()` locally on `drop_bank_storage` and route writes, and mark deleted sharded routes with a `'deleted'` tombstone (`table_prefix = NULL`) so concurrent workers recreating a deleted sharded bank never mistake it for a pre-sharding legacy `'shared'` bank.
-  - **Operational constraint**: In Phase 1 (before `#7072`), committed `'shared'` routes remain immutable even after `delete_bank` so another pod holding a stale 30s `'shared'` cache entry can never permanently split writes across shared and sharded tables. Reusing an old deleted `'shared'` `bank_id` stays `'shared'` until Phase 2 removes the cross-process cache (prefer fresh/UUID-style `bank_id`s when migrating off shared storage).
-
-- **Phase 2 (Post Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072) — Direct Async Lookup on Active `conn`, Cache Removed)**:
-  - Once upstream exposes `async def table_resolver_for(bank_id, *, conn=None)` and decouples shared-table assumptions (per-bank vector indexes, `list_banks` aggregation, delete cleanup) from synchronous `store_owned_for(bank_id)`:
-    1. **Remove the cross-process LRU/TTL routing cache by default** (`TTL = 0`), eliminating cross-process staleness windows, silent split-brain on delete/recreate, and operational naming constraints.
-    2. **Reuse the active `conn` with per-connection/request deduplication**: `table_resolver_for` runs a single primary-key lookup (`PRIMARY KEY (tenant_schema, bank_id)`) on the already-acquired `conn` (zero extra pool `acquire`) and reuses the resolved route within that connection/operation (using batched `WHERE tenant_schema = $1 AND bank_id = ANY($2)` for `list_banks`). Compared to Hindsight's LLM/embedding/4-arm recall latency, one sub-millisecond same-AZ PK lookup is negligible.
-    3. **Optional high-RTT opt-in**: Only re-enable `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0` if deployments over high-RTT WAN/cross-AZ PostgreSQL links measure the single per-request PK lookup as a real bottleneck.
+1. **Zero cross-process cache by default (`DEFAULT_ROUTE_CACHE_TTL_SECONDS = 0.0`)**:
+   - Eliminates cross-process staleness windows, sync `psycopg2` fallback thread pools, and deleted `'shared'` bank reuse restrictions.
+   - Deleting a `'sharded'` bank writes a `'deleted'` tombstone (`table_prefix = NULL`) so concurrent workers inserting into `banks` cannot mistake a recreated bank for a pre-sharding legacy `'shared'` bank; deleting a `'shared'` bank under `TTL <= 0` removes its `'shared'` route row so recreating that `bank_id` follows current policy cleanly.
+2. **Active-`conn` reuse, per-checkout memoization & `to_regclass` open-tx safety**:
+   - Each async `PostgresMemories` call resolves `(tenant_schema, bank_id)` directly on the caller's checked-out `DatabaseConnection` (zero extra pool `acquire`), memoizing the resolved `BankRoute` on that `DatabaseConnection` checkout and across nested same-bank calls (`shard_route_scope`) so an entire multi-step retain transaction pays only a single sub-millisecond PK lookup (`list_bank_rows` / `bank_page_rows` / `bank_fact_counts` use batched `WHERE tenant_schema = $1 AND bank_id = ANY($2)`).
+   - Before `_omh_pg_bank_sharding.bank_storage_routes` is observed ready (e.g., standalone worker booting ahead of API migrations), `RouteStore` probes `SELECT to_regclass('_omh_pg_bank_sharding.bank_storage_routes') IS NOT NULL` first so missing-table checks never raise `UndefinedTableError` or abort an open caller transaction.
+3. **Optional high-RTT opt-in (`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`)**:
+   - Deployments over high-RTT cross-region links may opt into bounded in-process LRU/TTL caching (`OrderedDict`, `max_entries = 4096`). When `TTL > 0` is enabled, deleted `'shared'` routes remain immutable to prevent cross-replica split-brain.
 
 ## 5. Per-Bank Table Lifecycle (`<prefix>_*`)
 
@@ -191,27 +188,28 @@ When deleting a sharded bank, `drop_bank_storage(bank_id)`:
 1. Drops the 8 `<prefix>_*` tables in reverse dependency order (`DROP TABLE IF EXISTS "<schema>"."<prefix>_<table>" CASCADE`), reclaiming disk space immediately without dead-tuple bloat or `VACUUM` overhead.
 2. Marks the corresponding row in `_omh_pg_bank_sharding.bank_storage_routes` with `backend = 'deleted'` (`table_prefix = NULL`, `synced_core_revision = NULL`) and clears the in-process cache entry so subsequent recreation re-shards cleanly.
 
-## 6. SQL Execution Layer & Upstream Transition Path
+## 6. SQL Execution Layer & Centralized Runtime Seams (`_seams.py`)
 
-`PostgresMemories` (`hindsight_api/engine/memories/postgres.py`) and `engine/memories/pg/` already structure most SQL helpers around an injected `fq_table: Callable[[str], str]` parameter, except for a small set of holdouts:
-- **12 `pg/` modules already accepting `fq_table`**: `banks.py`, `consolidation.py`, `counts.py`, `curation.py`, `documents.py`, `engine_curation.py`, `expand.py`, `graph.py`, `reads.py`, `retain.py`, `transfer.py`, `writes.py` (plus `admin.py` accepting `fq_table_explicit`).
-- **4 `pg/` holdout modules importing `fq_store_table` directly**: `recall.py`, `links.py`, `link_expansion.py`, `entity_resolver.py`.
-- **2 `DataAccessOps` methods resolving `memory_units` via `fq_store_table`**: `DataAccessOps._get_mu_table()` (`engine/db/ops.py`, called by `insert_facts_batch`) and `PostgreSQLOps.bulk_insert_links()` (`engine/db/ops_postgresql.py`).
+`PostgresMemories` (`hindsight_api/engine/memories/postgres.py`) and `engine/memories/pg/` resolve all 8 `STORE_TABLES` through `hindsight_api.engine.schema.fq_store_table` / `fq_store_table_explicit`:
+- `postgres.py` + 4 `pg/` modules (`recall.py`, `links.py`, `link_expansion.py`, `entity_resolver.py`) import `fq_store_table` at module scope;
+- `DataAccessOps._get_mu_table()` (`engine/db/ops.py`) and `PostgreSQLOps.bulk_insert_links()` (`engine/db/ops_postgresql.py`) import `from ..schema import fq_store_table` dynamically at call time.
 
-Because `upstream/hindsight/` must remain unmodified:
-- **Phase 1 (Current — Full `store_owned` Adapter over PG Shards)**:
-  - Delegate `backend = 'shared'` (`store_owned_for(bank_id) == False`) directly to `hindsight_api.engine.memories.sql_memories()`.
-  - For `backend = 'sharded'`, because `store_owned_for(bank_id) == True` routes the engine down the store-owned branches (not the SQL `orchestrator.py` path), the adapter (`pg_bank_sharding._pg_sharded`) must implement **both** the SQL table mapping (`resolve_table`) **and** the store-owned contract methods that `PostgresMemories` leaves unimplemented:
-    1. **Self-managed `asyncpg` pool & lazy init**: When `store_owned_for == True`, `memory_engine.py` passes `conn=None` into store methods (`yield None`), `create_memories()` passes `context=None` (`self._context` is `None`), and `init_memories()` runs in parallel with `start_pg0()`. Therefore `ShardedPostgresMemories` must **not** connect to PostgreSQL inside `initialize()` and must **lazily initialize** its own `asyncpg` pool on first DB access (resolving `EXT_PG_BANK_SHARDING_DATABASE_URL` or `get_config().database_url` via `resolve_database_url`).
-    2. **Store-owned retain & document lifecycle**: Implement `begin_retain()` / `RetainSession` (`add(RetainDocumentPart)`, `commit()`, `abort()`), `retain()`, `put_document()`, `put_documents()`, `get_document_record()`, `get_document_records()`, `document_content_hash()`, `delete_document_record()`, `set_document_*()`, and `get_chunk_text()` / `get_chunk_texts()` / `list_chunk_texts()`, writing documents, chunks, entity resolution (`EntityResolver`), facts, and links transactionally into `<prefix>_*` tables using the extension's pool.
-    3. **Store-owned mutation & export methods**: Implement `delete_where(bank_id, DeletePredicate)`, `delete_facts()`, `update_memories()`, `apply_edit()` (resolving raw entity names into `<prefix>_entities`), and `scan_memories()` (returning inline `entity_ids` as expected by `export_bank`).
-    4. **Mental model & knowledge page search (`index_pages` / `search_pages*`)**: When `store_owned_for == True`, core skips PG page vector/text indexing and delegates page search to `index_pages`, `delete_pages`, `search_pages`, `search_pages_semantic` (and `*_knowledge_pages`). Because `mental_models` and `knowledge_pages` remain in `<tenant_schema>` in PostgreSQL, implement these methods by updating/querying `<tenant_schema>.mental_models` and `<tenant_schema>.knowledge_pages` directly—requiring zero extra page-index tables.
-    5. **Control-plane vs. `STORE_TABLES` distinction**: Mixed helpers (`writes.delete_stale_observations`, `engine_curation.purge_bank_rows`) touch both `STORE_TABLES` and control-plane tables (`observation_history`, `attachments`, queues) in one call. `resolve_table` rewrites **only** `table_name in STORE_TABLES` to `"<schema>"."<prefix>_<table>"` and passes all other table names through as `"<schema>"."<table>"`.
-- **Phase 2 (Post Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072))**:
-  - Once upstream exposes an `async table_resolver_for(bank_id, *, conn=conn)` hook on `PostgresMemories` and decouples shared-table assumptions from synchronous `store_owned_for`:
-    1. Remove `_pg_sharded` and subclass `PostgresMemories` directly by overriding `table_resolver_for`.
-    2. Eliminate the Phase-1 cross-process LRU/TTL routing cache (`TTL = 0` by default) and resolve `(tenant_schema, bank_id)` directly on the active `conn` with per-connection/request deduplication (see [Section 4.3](#43-cross-process-routing-lookup--upstream-7072-transition)).
-    3. Remove `RetainSession`, `index_pages` / `search_pages*`, `delete_where`, and self-managed pool plumbing once shared-table checks are decoupled from `store_owned_for`.
+Without modifying `upstream/hindsight/` (and without copying upstream SQL modules), `pg-bank-sharding` subclasses `PostgresMemories` directly and isolates pre-[#7072](https://github.com/vectorize-io/hindsight/issues/7072) runtime seams inside `_seams.py` with fail-fast startup contract verification (`verify_seam_contracts()`):
+
+1. **`ContextVar`-scoped `fq_store_table` / `fq_store_table_explicit` (`_seams.py`)**:
+   - Rewrites `table_name in STORE_TABLES` to `"<schema>"."<prefix>_<table>"` whenever `_active_shard_prefix` is set, leaving all 21 control-plane tables untouched.
+   - Automatically discovers and rebinds `postgres` and every `hindsight_api.engine.memories.pg.*` submodule via `pkgutil.iter_modules`.
+2. **Automatic `PostgresMemories` method wrapping (`memories.py`)**:
+   - Wraps inherited `PostgresMemories` coroutine and async-generator methods accepting `bank_id` so each call resolves `(schema, bank_id)` on `conn` / `backend` and enters `shard_route_scope` (with async generators scoping each `__anext__()` step so interleaved iteration never leaks `ContextVar` state across `yield`).
+   - Provides `ShardedEntityResolver(EntityResolver)` isolating `_pending_stats` and `_pending_cooccurrences` per `(task_id, schema, prefix)` bucket.
+   - Overrides `list_bank_rows`, `bank_page_rows`, `bank_fact_counts`, `count_consolidation_backlog`, `count_consolidation_failed`, `create_bank_vector_indexes`, `capped_memory_counts`, and nullable-`bank_id` lookups (`locate_memory`, `locate_memories`, `get_chunk_row`, `delete_memory`).
+3. **Targeted non-SQL-table lifecycle seams (`_seams.py`)**:
+   - `bm25_term_selection`: routes `pg_stats` document-frequency lookups for `"memory_units"` to `"<prefix>_memory_units"`.
+   - `vector_index_health.plan_bank_vector_indexes`: returns an empty `BankIndexPlan` for sharded banks so neither write-time checks nor `repair-bank` create partial vector indexes on shared `memory_units`.
+   - `MemoryEngine.delete_bank`: invokes `drop_bank_storage(bank_id)` post-commit on full bank deletion (`delete_bank_profile=True` and `fact_type is None`) so all 8 `<prefix>_*` tables are dropped immediately.
+   - `MaintenanceLoop._run_reconcile`: schedules background consolidation for sharded banks with unconsolidated facts.
+4. **Post-[#7072](https://github.com/vectorize-io/hindsight/issues/7072) convergence**:
+   - Once upstream lands native first-class hooks in `#7072`, `_seams.py` can be deleted directly while keeping `router.py`, `ddl.py`, `upgrade.py`, `cli.py`, and `ShardedPostgresMemories` intact.
 
 ## 7. Rolling Schema Upgrades (3-Stage Evolution & Template-Diff Auto-Sync)
 
@@ -238,10 +236,10 @@ Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_rou
 
 ## 8. Auxiliary Hooks & Operational Guidelines
 
-1. **Required `MemoriesExtension` interface & aggregations**:
-   - Implement/delegate the full `MemoriesExtension` contract defined in `hindsight_api/engine/memories/base.py` (including all 29 `@abstractmethod`s).
-   - Implement `count_memories_many`, `last_write_at_many`, and `last_document_at_many` for mixed-page `list_banks` rendering.
-   - Implement `count_consolidation_backlog` so `engine/maintenance.py` discovers unconsolidated facts across sharded banks.
+1. **Required `PostgresMemories` overrides & aggregations**:
+   - Subclass `hindsight_api.engine.memories.postgres.PostgresMemories` (`store_owned = False`, `store_owned_for(bank_id) == False`).
+   - Override `list_bank_rows`, `bank_page_rows`, and `bank_fact_counts` for mixed-page `list_banks` rendering across shared and sharded tables.
+   - Override `count_consolidation_backlog` / `count_consolidation_failed` and `reconcile_sharded_consolidation` so `engine/maintenance.py` discovers unconsolidated facts across sharded banks.
    - Implement `backend_name_for(bank_id)` (`"pg_bank_sharding:sharded"` for sharded banks, `"postgres"` for shared banks) for observability metrics.
 2. **Backup, Restore & `hindsight-admin` CLI Compatibility**:
    - **Backup & Restore (`backup` / `restore`)**: Both operate strictly on static `BACKUP_TABLES` (+ `bank_stats_cache`); `backup` omits `<prefix>_*` and `_omh_pg_bank_sharding.bank_storage_routes`, while `restore` breaks sharded schemas. Use PostgreSQL-native `pg_dump` or physical snapshots/PITR for production backups, and `export-bank` / `import-bank` (`bank_transfer` via `MemoriesExtension`) for portable per-bank transfers.
@@ -258,7 +256,7 @@ Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_rou
    - Proposed env vars:
      - `EXT_PG_BANK_SHARDING_MODE`: `none` | `all_new` | `allowlist` (controls routing policy for *newly created* banks only)
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated tenant schemas enabled for sharding when mode is `allowlist`
-     - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: in-process `(tenant_schema, bank_id)` route cache TTL in seconds (default `30.0` in Phase 1; `<= 0` disables cross-request caching; defaults to `0` in Phase 2 once `#7072` lands)
+     - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: optional in-process `(tenant_schema, bank_id)` route cache TTL in seconds (default `0.0` — direct async lookup on active `conn`; set `> 0` only for high-RTT links)
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`: optional override for routing metadata DB (defaults to Hindsight's PG URL)
 
 ## 9. `oh-my-hindsight` Packaging & Hygiene Contract
@@ -274,14 +272,13 @@ extensions/pg-bank-sharding/
 ├── src/pg_bank_sharding/
 │   ├── __init__.py          # Exports MANIFEST and ShardedPostgresMemories
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
-│   ├── router.py            # RouteStore, Phase 1 LRU/TTL cache -> Phase 2 async conn lookup, legacy detection
+│   ├── _seams.py            # Isolated pre-#7072 runtime seams + fail-fast contract checks
+│   ├── router.py            # RouteStore, TTL=0 async conn lookup (+ opt-in LRU/TTL cache), legacy detection
 │   ├── ddl.py               # LIKE template provisioning, intra-group FKs, vector index, drop
 │   ├── upgrade.py           # synced_core_revision check, shard steps, dim align, pg_catalog template-diff sync
 │   ├── shard_steps.py       # Linear versioned ShardStep registry & VERIFIED_UPSTREAM_ALEMBIC_HEADS audit baseline
 │   ├── cli.py               # Extension maintenance CLI (migrate, rename-bank, reembed, repair-vector-indexes)
-│   ├── retain_session.py    # Sharded RetainSession adapter
-│   ├── memories.py          # ShardedPostgresMemories(MemoriesExtension) hybrid dispatcher
-│   ├── _pg_sharded/         # Phase-1 PG SQL adapter (removed once upstream #7072 lands)
+│   ├── memories.py          # ShardedPostgresMemories(PostgresMemories) + ShardedEntityResolver
 │   └── migrations/
 │       └── versions/        # Alembic revisions creating _omh_pg_bank_sharding.bank_storage_routes
 └── tests/
@@ -307,27 +304,18 @@ extensions/pg-bank-sharding/
 Tests under `extensions/pg-bank-sharding/tests/` run against real PostgreSQL (`pg0-embedded` or `OMH_TEST_POSTGRES_URL`) using upstream's deterministic `mock` LLM provider (`memory_llm_provider="mock"`) and lightweight deterministic `FakeEmbeddings` / `FakeCrossEncoder` (requiring zero external LLM/embedding API keys or heavy ML downloads in slim CI), and cover:
 1. **Legacy preservation**: Pre-existing bank created before extension activation remains `backend = 'shared'` even under `EXT_PG_BANK_SHARDING_MODE=all_new`, and continues reading/writing shared tables.
 2. **Sharded provisioning & concurrency**: Concurrent `ensure_bank_storage` calls for the same new `bank_id` create the 8 `<prefix>_*` tables cleanly with intra-group `ON DELETE CASCADE` FKs, a full-table vector index, zero FK to `banks`, and zero partial indexes added to shared `memory_units`.
-3. **End-to-end memory lifecycle on sharded banks**: `begin_retain` / `RetainSession` → 4-arm `recall_unified` (semantic, BM25, graph, temporal) → `count_consolidation_backlog` & consolidation → `index_pages` / `search_pages_semantic` (`mental_models` / `reflect`) → `apply_edit` & `delete_where` → `delete_document` (cascades chunks/units) → single-unit delete (cascades `unit_entities`/`memory_links`) → `bank_transfer` (`scan_memories` with `entity_ids`) → `delete_bank` (`drop_bank_storage` drops all 8 tables and route row).
-4. **Non-default embedding dimensions**: Run provisioning and `migration_hook` with a non-default dimension (e.g. `FakeEmbeddings(dimension=768)`) with `store_owned = False` and per-bank `store_owned_for(bank_id)` to verify empty template `memory_units` and `<prefix>_memory_units` align to `vector(768)` and `mental_models` retains its vector index.
-5. **Mixed-tenant, multi-tenant, dual-process & ASGI lifecycle resilience**: Mixed `list_banks` (`shared` + `sharded` in one tenant) reports accurate `fact_count` / `last_write_at` / `last_document_at`; identical `bank_id` values in two tenant schemas resolve to independent routes and tables; dual independent `ShardedPostgresMemories` / `Router` instances verify cross-process cache refresh, `UndefinedTableError` fallback before API migrations, lazy pool init under `pg0://` (`initialize()` concurrent with `start_pg0()`), and ASGI HTTP lifecycle execution (`OmhLifecycleBridgeHttpExtension` / `migration_hook`).
+3. **End-to-end memory lifecycle on sharded banks**: Native SQL retain & delta-retain → 4-arm `recall_unified` (semantic, BM25, graph, temporal) → `count_consolidation_backlog` & consolidation → native PostgreSQL `mental_models` & `reflect` → `apply_edit`, `invalidate_memory`, `restore_memory` → single-unit delete & attachment sweep → `bank_transfer` (`stream_export_bank` / `import_bank_async`) → `delete_bank` (`drop_bank_storage` drops all 8 tables and marks route `'deleted'`).
+4. **Non-default embedding dimensions**: Run provisioning and `migration_hook` with a non-default dimension (e.g. `FakeEmbeddings(dimension=768)`) under `store_owned = False` to verify empty template `memory_units` and `<prefix>_memory_units` align to `vector(768)`, `mental_models` retains its vector index, and populated dimension mismatches return `StoreWriteUnavailable` (HTTP 503).
+5. **Mixed-tenant, multi-tenant, dual-process & ASGI lifecycle resilience**: Mixed `list_banks` (`shared` + `sharded` in one tenant) reports accurate `fact_count` / `last_write_at` / `last_document_at`; identical `bank_id` values in two tenant schemas resolve to independent routes and tables; dual independent `ShardedPostgresMemories` / `RouteStore` instances verify `TTL=0` cross-process routing, `to_regclass` open-transaction safety before API migrations, lazy pool init under `pg0://`, and ASGI HTTP lifecycle execution (`OmhLifecycleBridgeHttpExtension` / `migration_hook`).
 6. **Rolling schema upgrade**: Alter a core template table (e.g., add column + index + bump `alembic_version`), run template-diff sync, verify `<prefix>_*` receives the new column/index and subsequent runs short-circuit via `synced_core_revision`.
 7. **Repository CI gates pass**:
    - `uv run pytest` in `extensions/pg-bank-sharding`
    - `python3 scripts/check-extension-manifests.py`
    - `python3 scripts/check_extension_hygiene.py`
-   - `bash ci/audit-non-invasive.sh --cleanliness-only`
+   - `bash ci/audit-non-invasive.sh`
 
-## 11. Estimated Scope & Upstream Impact
+## 11. Scope & Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072) Convergence
 
-### Phase 1 (Without Modifying `upstream/hindsight/`)
-- **Vendored SQL adapter (`_pg_sharded/`)**: ~13,049 lines copied from upstream (`postgres.py` + `pg/*.py`), with ~200–300 lines of targeted edits to thread `resolve_table` through `postgres.py`, the 4 holdout `pg/` modules, and the 2 `DataAccessOps` methods (`insert_facts_batch`, `bulk_insert_links`).
-- **Original extension code (~1,400–2,000 lines)**:
-  - `manifest.py` + `migrations/` + `router.py`: ~250–350 lines
-  - `ddl.py` + `upgrade.py`: ~350–500 lines
-  - `memories.py` (`store_owned` contract: lazy pool, `RetainSession`, document CRUD, `delete_where`, `apply_edit`, `scan_memories`, `index_pages` / `search_pages*`, aggregations, `count_consolidation_backlog`): ~800–1,200 lines
-- **Test suite (~800–1,200 lines)**: Unit tests + `pg0-embedded` end-to-end behavioral integration tests.
-
-### Reduction After Upstream [#7072](https://github.com/vectorize-io/hindsight/issues/7072)
-- **Async table-resolver injection (`async table_resolver_for(..., *, conn=None)`)**: Eliminates the entire **~13,049-line `_pg_sharded/` copy** and its baseline-sync maintenance burden, while allowing route lookups to reuse the active `conn` instead of relying on cross-process TTL caches. (`memories.py` keeps the `store_owned` adapter layer of ~800–1,200 lines only if `store_owned_for` remains `True`.)
-- **Table-resolver injection + decoupling "shared-table checks" from "non-SQL `store_owned`"**: Also removes `RetainSession`, `index_pages` / `search_pages*`, `delete_where`, self-managed pool plumbing, and cross-process route caching—shrinking new extension code to **~500–800 lines** (`router.py` + `ddl.py` + `upgrade.py` + `table_resolver_for`) and tests to **~400–600 lines**.
+- **Zero vendored upstream SQL**: Subclassing `PostgresMemories` with `_seams.py` eliminates the entire vendored `_pg_sharded/` SQL copy, `ShardedRetainSession`, `store_owned` page/document shims, and `psycopg2` sync route threadpools while keeping `upstream/hindsight/` 100% untouched.
+- **After upstream `#7072` lands**: Once upstream exposes native async table-resolution and shared-table hooks directly on `PostgresMemories`, `_seams.py` (~200 lines) is removed in place with zero changes to routing metadata, shard DDL, or schema evolution.
 
