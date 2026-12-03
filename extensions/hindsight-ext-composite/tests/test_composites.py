@@ -3,58 +3,34 @@
 from __future__ import annotations
 
 import inspect
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from fastmcp import FastMCP
+from hindsight_api.api.http import HttpObservabilityMiddleware
+from hindsight_api.api.unknown_params import UnknownParamsRoute
 from hindsight_api.config import LLMMemberConfig
 from hindsight_api.extensions import (
-    BankListContext,
-    BankListResult,
-    BankListScope,
-    ConsolidationActionsContext,
-    DefenseAction,
-    DefenseDecision,
-    DefensePolicy,
-    ExtensionContext,
-    HttpExtension,
-    LLMRequestExtension,
-    LLMRequestOverrides,
-    LLMRequestRefused,
-    LLMRequestTarget,
-    MCPExtension,
-    MemoryDefenseExtension,
-    MemoryReview,
-    ModelCall,
-    ModelCallExtension,
-    OperationRun,
-    OperationValidatorExtension,
-    RecallContext,
-    ReflectContext,
-    RetainContext,
-    RetainFactsContext,
-    RetainResult,
-    ReviewedConsolidationAction,
-    ReviewedFact,
-    TagScopeContext,
-    ValidationResult,
+    BankListContext, BankListResult, BankListScope, BankWriteContext, BankWriteOperation, ConsolidationActionsContext,
+    DefenseAction, DefenseDecision, DefensePolicy, ExtensionContext, HttpExtension, KnowledgeBankListContext,
+    LLMRequestExtension, LLMRequestOverrides, LLMRequestRefused, LLMRequestTarget, MCPExtension, MemoryDefenseExtension,
+    MemoryReview, MemoryUpdateResult, ModelCall, ModelCallExtension, OperationRun, OperationValidatorExtension,
+    RecallContext, ReflectContext, RetainContext, RetainFactsContext, RetainResult, ReviewedConsolidationAction,
+    ReviewedFact, TagScopeContext, ValidationResult,
 )
 from hindsight_api.extensions.loader import collect_alembic_version_locations, load_extension
-from hindsight_api.extensions.validator_instrumentation import (
-    _HOOK_PREFIXES,
-    instrument_operation_validator,
-)
+from hindsight_api.extensions.validator_instrumentation import _HOOK_PREFIXES, instrument_operation_validator
 from hindsight_api.models import RequestContext
 
 from hindsight_ext_composite import (
-    CompositeHttpExtension,
-    CompositeLLMRequestExtension,
-    CompositeMCPExtension,
-    CompositeMemoryDefense,
-    CompositeModelCallExtension,
-    CompositeOperationValidator,
+    CompositeHttpExtension, CompositeLLMRequestExtension, CompositeMCPExtension,
+    CompositeMemoryDefense, CompositeModelCallExtension, CompositeOperationValidator,
 )
+from hindsight_ext_composite.composites import _extract_mcp_tool_names
 
 
 class _DummyContext(ExtensionContext):
@@ -69,249 +45,60 @@ def _req_ctx() -> RequestContext:
     return RequestContext(tenant_id="tenant-1", api_key_id="key-1")
 
 
-# ---------------------------------------------------------------------------
-# Http / target loading helpers
-# ---------------------------------------------------------------------------
+async def _coro(val: Any) -> Any:
+    return val
 
 
 class _HttpA(HttpExtension):
     def get_router(self, memory) -> APIRouter:
-        router = APIRouter(prefix="/a")
-
-        @router.get("/ping")
-        async def ping():
-            return {"ext": "a", "cfg": self.config.get("label")}
-
-        @router.post("/items")
-        async def create_item():
-            return {"created": True}
-
-        return router
+        r = APIRouter(prefix="/a")
+        r.add_api_route("/ping", lambda: {"ext": "a", "cfg": self.config.get("label")}, methods=["GET"])
+        r.add_api_route("/items", lambda: {"created": True}, methods=["POST"])
+        return r
 
     def get_root_router(self, memory) -> APIRouter | None:
-        router = APIRouter()
-
-        @router.get("/.well-known/a")
-        async def well_known():
-            return {"ok": "a"}
-
-        return router
+        r = APIRouter()
+        r.add_api_route("/.well-known/a", lambda: {"ok": "a"}, methods=["GET"])
+        return r
 
 
 class _HttpB(HttpExtension):
     def get_router(self, memory) -> APIRouter:
-        router = APIRouter(prefix="/b")
-
-        @router.get("/ping")
-        async def ping():
-            return {"ext": "b", "cfg": self.config.get("label")}
-
-        # Same path /a/items as _HttpA POST, but GET -> must NOT collide.
-        return router
+        r = APIRouter(prefix="/b")
+        r.add_api_route("/ping", lambda: {"ext": "b", "cfg": self.config.get("label")}, methods=["GET"])
+        return r
 
 
-class _HttpCollision(HttpExtension):
-    def get_router(self, memory) -> APIRouter:
-        router = APIRouter(prefix="/a")
-
-        @router.get("/ping")
-        async def ping():
-            return {"ext": "collision"}
-
-        return router
-
-
-class _HttpRootCollision(HttpExtension):
-    def get_router(self, memory) -> APIRouter:
-        return APIRouter()
-
-    def get_root_router(self, memory) -> APIRouter | None:
-        router = APIRouter()
-
-        @router.get("/.well-known/a")
-        async def dup():
-            return {"dup": True}
-
-        return router
-
-
-class _HttpNoRoot(HttpExtension):
-    def get_router(self, memory) -> APIRouter:
-        return APIRouter()
-
-
-def test_composite_http_sequential_and_subconfig(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fastapi import FastAPI
-
-    monkeypatch.setenv("HINDSIGHT_API_HTTP_EXTENSION", "hindsight_ext_composite:CompositeHttpExtension")
-    monkeypatch.setenv(
-        "HINDSIGHT_API_HTTP_TARGETS",
-        f"{__name__}:_HttpA, {__name__}:_HttpB",
-    )
-    monkeypatch.setenv("HINDSIGHT_API_HTTP_TARGET_0_LABEL", "alpha")
-    monkeypatch.setenv("HINDSIGHT_API_HTTP_TARGET_1_LABEL", "beta")
-
-    loaded = load_extension("HTTP", HttpExtension)
-    assert isinstance(loaded, CompositeHttpExtension)
-
-    app = FastAPI()
-    app.include_router(loaded.get_router(None), prefix="/ext")
-    root = loaded.get_root_router(None)
-    assert root is not None
-    app.include_router(root)
-
-    client = TestClient(app)
-    assert client.get("/ext/a/ping").json() == {"ext": "a", "cfg": "alpha"}
-    assert client.get("/ext/b/ping").json() == {"ext": "b", "cfg": "beta"}
-    assert client.get("/.well-known/a").json() == {"ok": "a"}
-
-
-def test_composite_http_empty_root_router_returns_none() -> None:
-    comp = CompositeHttpExtension(children=[_HttpNoRoot({}), _HttpNoRoot({})])
-    assert comp.get_root_router(None) is None
-
-
-def test_composite_http_allows_different_methods_same_path() -> None:
-    from fastapi import FastAPI
-
-    class _HttpGetSamePath(HttpExtension):
+def _http_ext(
+    *, prefix: str = "", routes: list[tuple[str, str, Any]] | None = None,
+    root_routes: list[tuple[str, str, Any]] | None = None, nested_routes: list[tuple[str, str, Any]] | None = None,
+) -> HttpExtension:
+    class _Ext(HttpExtension):
         def get_router(self, memory) -> APIRouter:
-            router = APIRouter(prefix="/a")
+            r = APIRouter(prefix=prefix)
+            for m, p, v in routes or []:
+                r.add_api_route(p, lambda val=v: val, methods=[m])
+            if nested_routes:
+                inner = APIRouter()
+                for m, p, v in nested_routes:
+                    inner.add_api_route(p, lambda val=v: val, methods=[m])
+                r.include_router(inner)
+            return r
 
-            @router.get("/items")
-            async def list_items():
-                return [{"ok": True}]
+        def get_root_router(self, memory) -> APIRouter | None:
+            if not root_routes:
+                return None
+            r = APIRouter()
+            for m, p, v in root_routes:
+                r.add_api_route(p, lambda val=v: val, methods=[m])
+            return r
 
-            return router
-
-    comp = CompositeHttpExtension(children=[_HttpA({}), _HttpGetSamePath({})])
-    app = FastAPI()
-    app.include_router(comp.get_router(None), prefix="/ext")
-    client = TestClient(app)
-    assert client.post("/ext/a/items").json() == {"created": True}
-    assert client.get("/ext/a/items").json() == [{"ok": True}]
-
-
-def test_composite_http_duplicate_route_fails_fast() -> None:
-    comp = CompositeHttpExtension(children=[_HttpA({}), _HttpCollision({})])
-    with pytest.raises(ValueError, match=r"Duplicate HTTP route \(GET, '/a/ping'\)"):
-        comp.get_router(None)
-
-    comp_root = CompositeHttpExtension(children=[_HttpA({}), _HttpRootCollision({})])
-    with pytest.raises(ValueError, match=r"Duplicate HTTP route \(GET, '/.well-known/a'\)"):
-        comp_root.get_root_router(None)
-
-    class _HttpNestedCollision(HttpExtension):
-        def get_router(self, memory) -> APIRouter:
-            outer = APIRouter(prefix="/a")
-            inner = APIRouter()
-
-            @inner.get("/ping")
-            async def nested_ping():
-                return {"nested": True}
-
-            outer.include_router(inner)
-            return outer
-
-    comp_nested = CompositeHttpExtension(children=[_HttpA({}), _HttpNestedCollision({})])
-    with pytest.raises(ValueError, match=r"Duplicate HTTP route \(GET, '/a/ping'\)"):
-        comp_nested.get_router(None)
-
-
-def test_composite_requires_non_empty_targets() -> None:
-    with pytest.raises(ValueError, match="non-empty 'targets'"):
-        CompositeHttpExtension({})
-
-
-def test_composite_http_preserves_unknown_params_route_and_captures_ext_ctx() -> None:
-    from fastapi import FastAPI
-    from hindsight_api.api.http import HttpObservabilityMiddleware
-    from hindsight_api.api.unknown_params import use_unknown_params_routes
-
-    class _HttpNested(HttpExtension):
-        def get_router(self, memory) -> APIRouter:
-            outer = APIRouter(prefix="/nested")
-            inner = APIRouter()
-
-            @inner.get("/check")
-            async def check():
-                return {"nested": True}
-
-            outer.include_router(inner)
-            return outer
-
-    ctx = _DummyContext()
-
-    class _FakeMemory:
-        _ext_ctx = ctx
-
-    comp = CompositeHttpExtension(children=[_HttpA({}), _HttpNested({})])
-    router = comp.get_router(_FakeMemory())
-    use_unknown_params_routes(router)
-
-    assert comp.context is ctx
-    assert comp.children[0].context is ctx
-
-    app = FastAPI()
-    app.include_router(router, prefix="/ext")
-    app.add_middleware(HttpObservabilityMiddleware)
-    client = TestClient(app)
-
-    r1 = client.get("/ext/a/ping?bogus=1")
-    assert r1.status_code == 200
-    assert r1.headers.get("x-ignored-params") == "bogus"
-
-    r2 = client.get("/ext/nested/check?extra=2")
-    assert r2.status_code == 200
-    assert r2.headers.get("x-ignored-params") == "extra"
-
-
-# ---------------------------------------------------------------------------
-# MCP composite tests
-# ---------------------------------------------------------------------------
-
-
-class _MCPA(MCPExtension):
-    def register_tools(self, mcp: FastMCP, memory) -> None:
-        @mcp.tool(output_schema=None)
-        async def tool_a(x: str) -> str:
-            return f"a:{x}"
-
-
-class _MCPB(MCPExtension):
-    def register_tools(self, mcp: FastMCP, memory) -> None:
-        @mcp.tool
-        async def tool_b(y: str) -> str:
-            return f"b:{y}"
-
-
-class _MCPDup(MCPExtension):
-    def register_tools(self, mcp: FastMCP, memory) -> None:
-        @mcp.tool(name="tool_a")
-        async def colliding(z: str) -> str:
-            return z
-
-
-def test_composite_mcp_registers_tools_and_fails_on_collision() -> None:
-    mcp = FastMCP("test-ok")
-    comp = CompositeMCPExtension(children=[_MCPA({}), _MCPB({})])
-    comp.register_tools(mcp, None)
-
-    dup_mcp = FastMCP("test-dup")
-    dup_comp = CompositeMCPExtension(children=[_MCPA({}), _MCPDup({})])
-    with pytest.raises(ValueError, match="Duplicate MCP tool 'tool_a'"):
-        dup_comp.register_tools(dup_mcp, None)
-
-
-# ---------------------------------------------------------------------------
-# OperationValidator composite tests
-# ---------------------------------------------------------------------------
+    return _Ext({})
 
 
 class _AcceptAllValidator(OperationValidatorExtension):
     def __init__(self, config: dict[str, str] | None = None) -> None:
         super().__init__(config or {})
-        self.events: list[str] = []
 
     async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
         return ValidationResult.accept()
@@ -323,456 +110,294 @@ class _AcceptAllValidator(OperationValidatorExtension):
         return ValidationResult.accept()
 
 
-def test_composite_operation_validator_covers_all_upstream_hooks_and_instrumentation() -> None:
+def _validator(**hooks: Any) -> OperationValidatorExtension:
+    def _wrap(fn: Any):
+        async def _method(_self: Any, *args: Any, **kwargs: Any) -> Any:
+            res = fn(*args, **kwargs)
+            return await res if inspect.isawaitable(res) else res
+
+        return _method
+
+    return type("_V", (_AcceptAllValidator,), {k: _wrap(v) for k, v in hooks.items()})()
+
+
+def test_composite_http_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HINDSIGHT_API_HTTP_EXTENSION", "hindsight_ext_composite:CompositeHttpExtension")
+    monkeypatch.setenv("HINDSIGHT_API_HTTP_TARGETS", f"{__name__}:_HttpA, {__name__}:_HttpB")
+    monkeypatch.setenv("HINDSIGHT_API_HTTP_TARGET_0_LABEL", "alpha")
+    monkeypatch.setenv("HINDSIGHT_API_HTTP_TARGET_1_LABEL", "beta")
+
+    loaded = load_extension("HTTP", HttpExtension)
+    assert isinstance(loaded, CompositeHttpExtension)
+    app = FastAPI()
+    app.include_router(loaded.get_router(None), prefix="/ext")
+    root = loaded.get_root_router(None)
+    assert root is not None
+    app.include_router(root)
+    client = TestClient(app)
+    assert client.get("/ext/a/ping").json() == {"ext": "a", "cfg": "alpha"}
+    assert client.get("/ext/b/ping").json() == {"ext": "b", "cfg": "beta"}
+    assert client.get("/.well-known/a").json() == {"ok": "a"}
+
+    with pytest.raises(ValueError, match="non-empty 'targets'"):
+        CompositeHttpExtension({})
+    assert CompositeHttpExtension(children=[_http_ext(), _http_ext()]).get_root_router(None) is None
+
+    app_m = FastAPI()
+    app_m.include_router(
+        CompositeHttpExtension(children=[_HttpA({}), _http_ext(prefix="/a", routes=[("GET", "/items", [{"ok": True}])])]).get_router(None),
+        prefix="/ext",
+    )
+    client_m = TestClient(app_m)
+    assert client_m.post("/ext/a/items").json() == {"created": True} and client_m.get("/ext/a/items").json() == [{"ok": True}]
+
+    for comp, getter, pat in (
+        (CompositeHttpExtension(children=[_HttpA({}), _http_ext(prefix="/a", routes=[("GET", "/ping", {"dup": 1})])]), "get_router", r"Duplicate HTTP route \(GET, '/a/ping'\)"),
+        (CompositeHttpExtension(children=[_HttpA({}), _http_ext(root_routes=[("GET", "/.well-known/a", {"dup": 1})])]), "get_root_router", r"Duplicate HTTP route \(GET, '/.well-known/a'\)"),
+        (CompositeHttpExtension(children=[_HttpA({}), _http_ext(prefix="/a", nested_routes=[("GET", "/ping", {"nested": True})])]), "get_router", r"Duplicate HTTP route \(GET, '/a/ping'\)"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            getattr(comp, getter)(None)
+
+    ctx = _DummyContext()
+    comp_nested = CompositeHttpExtension(children=[_HttpA({}), _http_ext(prefix="/nested", nested_routes=[("GET", "/check", {"nested": True})])])
+    router = comp_nested.get_router(SimpleNamespace(_ext_ctx=ctx))  # type: ignore[arg-type]
+    root_multi = CompositeHttpExtension(children=[_HttpA({}), _http_ext(root_routes=[("GET", "/.well-known/b", {"ok": "b"})])]).get_root_router(None)
+    assert root_multi is not None and router.route_class is UnknownParamsRoute and root_multi.route_class is UnknownParamsRoute
+    assert all(r.original_router.route_class is UnknownParamsRoute for r in router.routes if hasattr(r, "original_router"))
+    assert comp_nested.context is ctx and comp_nested.children[0].context is ctx
+
+    app_obs = FastAPI()
+    app_obs.include_router(router, prefix="/ext")
+    app_obs.include_router(root_multi)
+    app_obs.add_middleware(HttpObservabilityMiddleware)
+    obs_client = TestClient(app_obs)
+    assert obs_client.get("/.well-known/a").json() == {"ok": "a"}
+    for url, ignored in (("/ext/a/ping?bogus=1", "bogus"), ("/ext/nested/check?extra=2", "extra"), ("/.well-known/b?root_q=1", "root_q")):
+        resp = obs_client.get(url)
+        assert resp.status_code == 200 and resp.headers.get("x-ignored-params") == ignored
+
+    class _MCPA(MCPExtension):
+        def register_tools(self, mcp: FastMCP, memory) -> None:
+            @mcp.tool(output_schema=None)
+            async def tool_a(x: str) -> str:
+                return f"a:{x}"
+
+    class _MCPB(MCPExtension):
+        def register_tools(self, mcp: FastMCP, memory) -> None:
+            @mcp.tool
+            async def tool_b(y: str) -> str:
+                return f"b:{y}"
+
+            @mcp.tool(name="custom_alias")
+            async def impl_b(w: str) -> str:
+                return f"alias:{w}"
+
+    class _MCPDup(MCPExtension):
+        def register_tools(self, mcp: FastMCP, memory) -> None:
+            @mcp.tool(name="tool_a")
+            async def colliding(z: str) -> str:
+                return z
+
+    class _MCPBareDup(MCPExtension):
+        def register_tools(self, mcp: FastMCP, memory) -> None:
+            @mcp.tool
+            async def custom_alias(z: str) -> str:
+                return z
+
+    mcp_ok = FastMCP("test-ok")
+    CompositeMCPExtension(children=[_MCPA({}), _MCPB({})]).register_tools(mcp_ok, None)
+    assert {"tool_a", "tool_b", "custom_alias"} <= _extract_mcp_tool_names(mcp_ok)
+    with pytest.raises(ValueError, match="Duplicate MCP tool 'tool_a'"):
+        CompositeMCPExtension(children=[_MCPA({}), _MCPDup({})]).register_tools(FastMCP("test-dup"), None)
+    with pytest.raises(ValueError, match="Duplicate MCP tool 'custom_alias'"):
+        CompositeMCPExtension(children=[_MCPB({}), _MCPBareDup({})]).register_tools(FastMCP("test-bare-dup"), None)
+
+
+async def test_composite_operation_validator_hooks_enrichment_broadcast_and_scopes() -> None:
     upstream_hooks = {
-        name
-        for name in dir(OperationValidatorExtension)
-        if not name.startswith("_")
-        and any(name == p or name.startswith(p) for p in _HOOK_PREFIXES)
-        and inspect.iscoroutinefunction(getattr(OperationValidatorExtension, name))
+        n for n in dir(OperationValidatorExtension)
+        if not n.startswith("_") and any(n == p or n.startswith(p) for p in _HOOK_PREFIXES)
+        and inspect.iscoroutinefunction(getattr(OperationValidatorExtension, n))
     }
-    overridden_hooks = {
-        name
-        for name in upstream_hooks
-        if getattr(CompositeOperationValidator, name) is not getattr(OperationValidatorExtension, name)
-        and inspect.iscoroutinefunction(getattr(CompositeOperationValidator, name))
+    overridden = {
+        n for n in upstream_hooks
+        if getattr(CompositeOperationValidator, n) is not getattr(OperationValidatorExtension, n)
+        and inspect.iscoroutinefunction(getattr(CompositeOperationValidator, n))
     }
-    assert overridden_hooks == upstream_hooks
+    assert overridden == upstream_hooks
+    comp_inst = CompositeOperationValidator(children=[_AcceptAllValidator()])
+    assert instrument_operation_validator(comp_inst) is comp_inst
+    assert hasattr(comp_inst.validate_retain, "__wrapped__") and hasattr(comp_inst.filter_retain_facts, "__wrapped__")
 
-    comp = CompositeOperationValidator(children=[_AcceptAllValidator()])
-    instrumented = instrument_operation_validator(comp)
-    assert instrumented is comp
-    assert hasattr(comp.validate_retain, "__wrapped__")
-    assert hasattr(comp.filter_retain_facts, "__wrapped__")
-
-
-async def test_composite_operation_validator_short_circuits_on_reject() -> None:
     calls: list[str] = []
+    comp_rej = CompositeOperationValidator(
+        children=[
+            _validator(validate_retain=lambda _c: calls.append("v1") or ValidationResult.reject("quota exceeded", status_code=402, retry=True)),
+            _validator(validate_retain=lambda _c: calls.append("v2") or ValidationResult.accept()),
+        ]
+    )
+    res = await comp_rej.validate_retain(RetainContext(bank_id="b1", contents=[{"content": "hi"}], request_context=_req_ctx()))
+    assert calls == ["v1"] and (res.allowed, res.reason, res.status_code, res.retry) == (False, "quota exceeded", 402, True)
 
-    class _V1(_AcceptAllValidator):
-        async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
-            calls.append("v1")
-            return ValidationResult.reject("quota exceeded", status_code=402, retry=True)
-
-    class _V2(_AcceptAllValidator):
-        async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
-            calls.append("v2")
-            return ValidationResult.accept()
-
-    comp = CompositeOperationValidator(children=[_V1(), _V2()])
-    ctx = RetainContext(bank_id="b1", contents=[{"content": "hi"}], request_context=_req_ctx())
-    res = await comp.validate_retain(ctx)
-
-    assert calls == ["v1"]
-    assert res.allowed is False
-    assert res.reason == "quota exceeded"
-    assert res.status_code == 402
-    assert res.retry is True
-
-
-async def test_composite_operation_validator_enrichment_propagation() -> None:
-    seen_contents_in_v2: list[dict] = []
-    seen_tags_in_v2: list[str] | None = None
-
-    class _V1(_AcceptAllValidator):
-        async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
-            enriched = [{**item, "tags": [*item.get("tags", []), "t1"]} for item in ctx.contents]
-            return ValidationResult.accept_with(contents=enriched)
-
-        async def validate_recall(self, ctx: RecallContext) -> ValidationResult:
-            return ValidationResult.accept_with(tags=["user:a"], tags_match="all")
-
-    class _V2(_AcceptAllValidator):
-        async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
-            seen_contents_in_v2.extend(ctx.contents)
-            enriched = [{**item, "tags": [*item.get("tags", []), "t2"]} for item in ctx.contents]
-            return ValidationResult.accept_with(contents=enriched)
-
-        async def validate_recall(self, ctx: RecallContext) -> ValidationResult:
-            nonlocal seen_tags_in_v2
-            seen_tags_in_v2 = ctx.tags
-            return ValidationResult.accept_with(tag_groups=[{"tags": ["user:a"], "match": "all"}])
-
-    comp = CompositeOperationValidator(children=[_V1(), _V2()])
-
+    seen_contents, seen_tags = [], []
+    comp_enr = CompositeOperationValidator(
+        children=[
+            _validator(
+                validate_retain=lambda c: ValidationResult.accept_with(contents=[{**i, "tags": [*i.get("tags", []), "t1"]} for i in c.contents]),
+                validate_recall=lambda _c: ValidationResult.accept_with(tags=["user:a"], tags_match="all"),
+            ),
+            _validator(
+                validate_retain=lambda c: seen_contents.extend(c.contents) or ValidationResult.accept_with(contents=[{**i, "tags": [*i.get("tags", []), "t2"]} for i in c.contents]),
+                validate_recall=lambda c: seen_tags.extend(c.tags or []) or ValidationResult.accept_with(tag_groups=[{"tags": ["user:a"], "match": "all"}]),
+            ),
+        ]
+    )
     retain_ctx = RetainContext(bank_id="b1", contents=[{"content": "hello"}], request_context=_req_ctx())
-    retain_res = await comp.validate_retain(retain_ctx)
-    assert retain_ctx.contents == [{"content": "hello"}]  # caller context stays untouched
-    assert seen_contents_in_v2 == [{"content": "hello", "tags": ["t1"]}]
-    assert retain_res.allowed is True
-    assert retain_res.contents == [{"content": "hello", "tags": ["t1", "t2"]}]
+    retain_res = await comp_enr.validate_retain(retain_ctx)
+    assert retain_ctx.contents == [{"content": "hello"}] and seen_contents == [{"content": "hello", "tags": ["t1"]}]
+    assert retain_res.allowed and retain_res.contents == [{"content": "hello", "tags": ["t1", "t2"]}]
 
-    recall_ctx = RecallContext(bank_id="b1", query="q", request_context=_req_ctx())
-    recall_res = await comp.validate_recall(recall_ctx)
-    assert seen_tags_in_v2 == ["user:a"]
-    assert recall_res.tags == ["user:a"]
-    assert recall_res.tags_match == "all"
-    assert recall_res.tag_groups == [{"tags": ["user:a"], "match": "all"}]
+    recall_res = await comp_enr.validate_recall(RecallContext(bank_id="b1", query="q", request_context=_req_ctx()))
+    assert seen_tags == ["user:a"] and (recall_res.tags, recall_res.tags_match, recall_res.tag_groups) == (["user:a"], "all", [{"tags": ["user:a"], "match": "all"}])
 
-
-async def test_composite_operation_validator_broadcasts_on_complete_even_on_error() -> None:
     delivered: list[str] = []
 
-    class _C1(_AcceptAllValidator):
-        async def on_retain_complete(self, result: RetainResult) -> None:
-            delivered.append("c1")
-            raise RuntimeError("boom in c1")
+    def _boom_c1(_r: RetainResult) -> None:
+        delivered.append("c1")
+        raise RuntimeError("boom in c1")
 
-    class _C2(_AcceptAllValidator):
-        async def on_retain_complete(self, result: RetainResult) -> None:
-            delivered.append("c2")
-
-    comp = CompositeOperationValidator(children=[_C1(), _C2()])
-    res = RetainResult(
-        bank_id="b1",
-        contents=[],
-        request_context=_req_ctx(),
-        document_id=None,
-        fact_type_override=None,
-        unit_ids=[],
-    )
+    comp_bc = CompositeOperationValidator(children=[_validator(on_retain_complete=_boom_c1), _validator(on_retain_complete=lambda _r: delivered.append("c2"))])
     with pytest.raises(RuntimeError, match="boom in c1"):
-        await comp.on_retain_complete(res)
+        await comp_bc.on_retain_complete(RetainResult(bank_id="b1", contents=[], request_context=_req_ctx(), document_id=None, fact_type_override=None, unit_ids=[]))
     assert delivered == ["c1", "c2"]
 
+    bw_ops, mu_actions = [], []
+    comp_bw = CompositeOperationValidator(
+        children=[
+            _validator(validate_bank_write=lambda c: bw_ops.append(c.operation) or ValidationResult.accept(), on_memory_update_complete=lambda r: mu_actions.append(f"c1:{r.action}")),
+            _validator(validate_bank_write=lambda _c: ValidationResult.reject("config locked", status_code=403), on_memory_update_complete=lambda r: mu_actions.append(f"c2:{r.action}")),
+        ]
+    )
+    bw_res = await comp_bw.validate_bank_write(BankWriteContext(bank_id="b1", operation=BankWriteOperation.UPDATE_BANK_CONFIG, request_context=_req_ctx()))
+    await comp_bw.on_memory_update_complete(MemoryUpdateResult(bank_id="b1", memory_id="m1", request_context=_req_ctx(), action="edit"))
+    assert bw_ops == [BankWriteOperation.UPDATE_BANK_CONFIG] and (bw_res.allowed, bw_res.reason) == (False, "config locked") and mu_actions == ["c1:edit", "c2:edit"]
 
-async def test_composite_operation_validator_filter_and_scope_pipelines() -> None:
     saw_facts_in_v2: list[tuple[str, list[str]]] = []
-
-    class _F1(_AcceptAllValidator):
-        async def filter_bank_list(self, ctx: BankListContext) -> BankListResult:
-            return BankListResult(banks=[b for b in ctx.banks if b["bank_id"] != "hidden"])
-
-        async def filter_mcp_tools(self, bank_id, request_context, tools: frozenset[str]) -> frozenset[str]:
-            return tools - {"delete_bank"}
-
-        async def filter_retain_facts(self, ctx: RetainFactsContext) -> list[MemoryReview]:
-            return [
-                MemoryReview(keep=True),
-                MemoryReview(keep=False),
-                MemoryReview(keep=True, tags=["from-v1"]),
-            ]
-
-        async def bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return BankListScope(bank_ids=["b1", "b2", "b3"])
-
-        async def resolve_tag_scope(self, ctx: TagScopeContext):
-            return [{"tags": ["org:1"]}]
-
-        async def resolve_write_tag_scope(self, ctx: TagScopeContext) -> list[str] | None:
-            return ["user:*"]
-
-    class _F2(_AcceptAllValidator):
-        async def filter_bank_list(self, ctx: BankListContext) -> BankListResult:
-            return BankListResult(banks=[b for b in ctx.banks if b["bank_id"].startswith("b")])
-
-        async def filter_mcp_tools(self, bank_id, request_context, tools: frozenset[str]) -> frozenset[str]:
-            return tools - {"recall"}
-
-        async def filter_retain_facts(self, ctx: RetainFactsContext) -> list[MemoryReview]:
-            saw_facts_in_v2.extend((f.text, list(f.tags)) for f in ctx.facts)
-            return [MemoryReview(keep=True), MemoryReview(keep=True, tags=[*ctx.facts[1].tags, "from-v2"])]
-
-        async def bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return BankListScope(bank_ids=["b2", "b3", "b9"])
-
-        async def resolve_tag_scope(self, ctx: TagScopeContext):
-            return [{"tags": ["user:a"]}]
-
-        async def resolve_write_tag_scope(self, ctx: TagScopeContext) -> list[str] | None:
-            return ["user:alice"]
-
-    comp = CompositeOperationValidator(children=[_F1(), _F2()])
+    f1 = _validator(
+        filter_bank_list=lambda ctx: BankListResult(banks=[b for b in ctx.banks if b["bank_id"] != "hidden"]),
+        filter_mcp_tools=lambda _b, _rc, tools: tools - {"delete_bank"},
+        filter_retain_facts=lambda _ctx: [MemoryReview(keep=True), MemoryReview(keep=False), MemoryReview(keep=True, tags=["from-v1"])],
+        bank_list_scope=lambda _rc: BankListScope(bank_ids=["b1", "b2", "b3"]),
+        resolve_tag_scope=lambda _ctx: [{"tags": ["org:1"]}],
+        resolve_write_tag_scope=lambda _ctx: ["user:*"],
+    )
+    f2 = _validator(
+        filter_bank_list=lambda ctx: BankListResult(banks=[b for b in ctx.banks if b["bank_id"].startswith("b")]),
+        filter_mcp_tools=lambda _b, _rc, tools: tools - {"recall"},
+        filter_retain_facts=lambda ctx: saw_facts_in_v2.extend((f.text, list(f.tags)) for f in ctx.facts)
+        or [MemoryReview(keep=True), MemoryReview(keep=True, tags=[*ctx.facts[1].tags, "from-v2"])],
+        bank_list_scope=lambda _rc: BankListScope(bank_ids=["b2", "b3", "b9"]),
+        resolve_tag_scope=lambda _ctx: [{"tags": ["user:a"]}],
+        resolve_write_tag_scope=lambda _ctx: ["user:alice"],
+    )
+    comp = CompositeOperationValidator(children=[f1, f2])
     rc = _req_ctx()
 
-    banks = await comp.filter_bank_list(
-        BankListContext(
-            banks=[{"bank_id": "hidden"}, {"bank_id": "b1"}, {"bank_id": "b2"}, {"bank_id": "x1"}],
-            request_context=rc,
+    assert (await comp.filter_bank_list(BankListContext(banks=[{"bank_id": "hidden"}, {"bank_id": "b1"}, {"bank_id": "b2"}, {"bank_id": "x1"}], request_context=rc))).banks == [{"bank_id": "b2"}]
+    assert await comp.filter_mcp_tools("b1", rc, frozenset({"retain", "recall", "delete_bank"})) == frozenset({"retain"})
+
+    reviews = await comp.filter_retain_facts(
+        RetainFactsContext(
+            bank_id="b1", document_id=None, request_context=rc,
+            facts=[ReviewedFact(text="f0", fact_type="world", tags=[], entities=[]), ReviewedFact(text="f1", fact_type="world", tags=[], entities=[]), ReviewedFact(text="f2", fact_type="world", tags=["orig"], entities=[])],
         )
     )
-    assert banks.banks == [{"bank_id": "b2"}]
-
-    tools = await comp.filter_mcp_tools("b1", rc, frozenset({"retain", "recall", "delete_bank"}))
-    assert tools == frozenset({"retain"})
-
-    facts_ctx = RetainFactsContext(
-        bank_id="b1",
-        document_id=None,
-        request_context=rc,
-        facts=[
-            ReviewedFact(text="f0", fact_type="world", tags=[], entities=[]),
-            ReviewedFact(text="f1", fact_type="world", tags=[], entities=[]),
-            ReviewedFact(text="f2", fact_type="world", tags=["orig"], entities=[]),
-        ],
-    )
-    reviews = await comp.filter_retain_facts(facts_ctx)
     assert saw_facts_in_v2 == [("f0", []), ("f2", ["from-v1"])]
-    assert reviews == [
-        MemoryReview(keep=True, tags=None),
-        MemoryReview(keep=False, tags=None),
-        MemoryReview(keep=True, tags=["from-v1", "from-v2"]),
-    ]
+    assert reviews == [MemoryReview(keep=True, tags=None), MemoryReview(keep=False, tags=None), MemoryReview(keep=True, tags=["from-v1", "from-v2"])]
+    assert await comp.filter_consolidation_actions(
+        ConsolidationActionsContext(bank_id="b1", request_context=rc, actions=[ReviewedConsolidationAction(kind="create", text="obs", tags=[], source_memory_ids=["1"])])
+    ) is None
+    assert await comp.bank_list_scope(rc) == BankListScope(bank_ids=["b2", "b3"])
 
-    # When no child implements filter_consolidation_actions, composite returns None.
-    cons_ctx = ConsolidationActionsContext(
-        bank_id="b1",
-        request_context=rc,
-        actions=[ReviewedConsolidationAction(kind="create", text="obs", tags=[], source_memory_ids=["1"])],
-    )
-    assert await comp.filter_consolidation_actions(cons_ctx) is None
-
-    scope = await comp.bank_list_scope(rc)
-    assert scope == BankListScope(bank_ids=["b2", "b3"])
-
-    class _ScopeOnly(_AcceptAllValidator):
-        async def bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return BankListScope(bank_ids=["b1", "b2"])
-
-    class _NoBankPolicy(_AcceptAllValidator):
-        """Sibling (e.g. billing) inheriting default bank_list_scope -> None and no filter_bank_list."""
-
-    # No-op sibling must NOT sabotage RBAC's fast SQL BankListScope!
-    comp_scoped = CompositeOperationValidator(children=[_ScopeOnly(), _NoBankPolicy()])
-    assert await comp_scoped.bank_list_scope(rc) == BankListScope(bank_ids=["b1", "b2"])
-
-    class _FilterSibling(_AcceptAllValidator):
-        async def bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return None
-
-        async def filter_bank_list(self, ctx: BankListContext) -> BankListResult:
-            return BankListResult(banks=[b for b in ctx.banks if b["bank_id"] != "b2"])
-
-    # When a sibling legitimately falls back to filter_bank_list, composite's filter_bank_list
-    # MUST still enforce _ScopeOnly's bank_list_scope (preventing authorization bypass!).
-    comp_mixed = CompositeOperationValidator(children=[_ScopeOnly(), _FilterSibling()])
+    scope_only = _validator(bank_list_scope=lambda _rc: BankListScope(bank_ids=["b1", "b2"]))
+    no_policy = _validator()
+    filter_sibling = _validator(bank_list_scope=lambda _rc: None, filter_bank_list=lambda ctx: BankListResult(banks=[b for b in ctx.banks if b["bank_id"] != "b2"]))
+    assert await CompositeOperationValidator(children=[scope_only, no_policy]).bank_list_scope(rc) == BankListScope(bank_ids=["b1", "b2"])
+    comp_mixed = CompositeOperationValidator(children=[scope_only, filter_sibling])
     assert await comp_mixed.bank_list_scope(rc) is None
-    filtered_mixed = await comp_mixed.filter_bank_list(
-        BankListContext(
-            banks=[{"bank_id": "b1"}, {"bank_id": "b2"}, {"bank_id": "b3"}, {"bank_id": "secret"}],
-            request_context=rc,
-        )
-    )
-    assert filtered_mixed.banks == [{"bank_id": "b1"}]
+    assert (await comp_mixed.filter_bank_list(BankListContext(banks=[{"bank_id": "b1"}, {"bank_id": "b2"}, {"bank_id": "b3"}, {"bank_id": "secret"}], request_context=rc))).banks == [{"bank_id": "b1"}]
 
-    class _KBScopeOnly(_AcceptAllValidator):
-        async def knowledge_bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return BankListScope(bank_ids=["kb1", "kb2"])
-
-    class _KBFilter(_AcceptAllValidator):
-        async def knowledge_bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return None
-
-        async def filter_knowledge_bank_list(self, ctx: KnowledgeBankListContext) -> BankListResult:
-            return BankListResult(banks=[b for b in ctx.banks if b["bank_id"] != "kb2"])
-
-    from hindsight_api.extensions import KnowledgeBankListContext
-
-    assert await CompositeOperationValidator(children=[_KBScopeOnly(), _NoBankPolicy()]).knowledge_bank_list_scope(
-        rc
-    ) == BankListScope(bank_ids=["kb1", "kb2"])
-    kb_mixed = CompositeOperationValidator(children=[_KBScopeOnly(), _KBFilter()])
+    kb_scope = _validator(knowledge_bank_list_scope=lambda _rc: BankListScope(bank_ids=["kb1", "kb2"]))
+    kb_filter = _validator(knowledge_bank_list_scope=lambda _rc: None, filter_knowledge_bank_list=lambda ctx: BankListResult(banks=[b for b in ctx.banks if b["bank_id"] != "kb2"]))
+    assert await CompositeOperationValidator(children=[kb_scope, no_policy]).knowledge_bank_list_scope(rc) == BankListScope(bank_ids=["kb1", "kb2"])
+    kb_mixed = CompositeOperationValidator(children=[kb_scope, kb_filter])
     assert await kb_mixed.knowledge_bank_list_scope(rc) is None
-    assert (
-        await kb_mixed.filter_knowledge_bank_list(
-            KnowledgeBankListContext(
-                banks=[{"bank_id": "kb1"}, {"bank_id": "kb2"}, {"bank_id": "kb3"}],
-                request_context=rc,
-            )
-        )
-    ).banks == [{"bank_id": "kb1"}]
+    assert (await kb_mixed.filter_knowledge_bank_list(KnowledgeBankListContext(banks=[{"bank_id": "kb1"}, {"bank_id": "kb2"}, {"bank_id": "kb3"}], request_context=rc))).banks == [{"bank_id": "kb1"}]
 
-    # Alias resolution across intersecting BankListScope children and mixed filter fallback
-    class _FakeConn:
-        def __init__(self, alias_map: dict[str, str]) -> None:
-            self.alias_map = alias_map
-
-        async def fetch(self, _sql, ids):
-            return [{"alias": aid, "bank_id": self.alias_map[aid]} for aid in ids if aid in self.alias_map]
-
-    class _FakePool:
-        def __init__(self, alias_map: dict[str, str]) -> None:
-            self._conn = _FakeConn(alias_map)
-
-        async def acquire(self):
-            return self._conn
-
-        async def release(self, _conn) -> None:
-            return None
-
-    class _FakeMemoryEngine:
-        def __init__(self, backend) -> None:
-            self._backend = backend
-
-        async def _get_backend(self):
-            return self._backend
-
-    class _AliasScopeChild(_AcceptAllValidator):
-        async def bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return BankListScope(bank_ids=["alias-b1", "alias-b2"])
-
-    class _CanonicalScopeChild(_AcceptAllValidator):
-        async def bank_list_scope(self, request_context: RequestContext) -> BankListScope | None:
-            return BankListScope(bank_ids=["b1"])
-
+    alias_map = {"alias-b1": "b1", "alias-b2": "b2"}
+    conn_stub = SimpleNamespace(fetch=lambda _sql, ids: _coro([{"alias": aid, "bank_id": alias_map[aid]} for aid in ids if aid in alias_map]))
+    pool_stub = SimpleNamespace(acquire=lambda: _coro(conn_stub), release=lambda _c: _coro(None))
     alias_ctx = _DummyContext()
-    alias_backend = _FakePool({"alias-b1": "b1", "alias-b2": "b2"})
-    alias_ctx.get_memory_engine = lambda: _FakeMemoryEngine(alias_backend)  # type: ignore[method-assign]
+    alias_ctx.get_memory_engine = lambda: SimpleNamespace(_get_backend=lambda: _coro(pool_stub))  # type: ignore[method-assign]
+    alias_child = _validator(bank_list_scope=lambda _rc: BankListScope(bank_ids=["alias-b1", "alias-b2"]))
+    canon_child = _validator(bank_list_scope=lambda _rc: BankListScope(bank_ids=["b1"]))
 
-    comp_alias_merge = CompositeOperationValidator(children=[_AliasScopeChild(), _CanonicalScopeChild()])
+    comp_alias_merge = CompositeOperationValidator(children=[alias_child, canon_child])
     comp_alias_merge.set_context(alias_ctx)
     assert await comp_alias_merge.bank_list_scope(rc) == BankListScope(bank_ids=["b1"])
 
-    comp_alias_filter = CompositeOperationValidator(children=[_AliasScopeChild(), _FilterSibling()])
+    comp_alias_filter = CompositeOperationValidator(children=[alias_child, filter_sibling])
     comp_alias_filter.set_context(alias_ctx)
-    alias_filtered = await comp_alias_filter.filter_bank_list(
-        BankListContext(banks=[{"bank_id": "b1"}, {"bank_id": "b2"}, {"bank_id": "b3"}], request_context=rc)
-    )
-    assert alias_filtered.banks == [{"bank_id": "b1"}]
+    assert (await comp_alias_filter.filter_bank_list(BankListContext(banks=[{"bank_id": "b1"}, {"bank_id": "b2"}, {"bank_id": "b3"}], request_context=rc))).banks == [{"bank_id": "b1"}]
 
-    class _NegatedGlob(_AcceptAllValidator):
-        async def resolve_write_tag_scope(self, ctx: TagScopeContext) -> list[str] | None:
-            return ["user:[!0-9]*"]
-
-    comp_neg = CompositeOperationValidator(children=[_F1(), _NegatedGlob()])
-    assert await comp_neg.resolve_write_tag_scope(TagScopeContext(bank_id="b1", request_context=rc)) == []
-
-    class _PrefixBroad(_AcceptAllValidator):
-        async def resolve_write_tag_scope(self, ctx: TagScopeContext) -> list[str] | None:
-            return ["org:*"]
-
-    class _PrefixNarrow(_AcceptAllValidator):
-        async def resolve_write_tag_scope(self, ctx: TagScopeContext) -> list[str] | None:
-            return ["org:acme:*"]
-
-    comp_prefix = CompositeOperationValidator(children=[_PrefixBroad(), _PrefixNarrow()])
-    assert await comp_prefix.resolve_write_tag_scope(TagScopeContext(bank_id="b1", request_context=rc)) == [
-        "org:acme:*"
-    ]
-
-    tag_scope = await comp.resolve_tag_scope(TagScopeContext(bank_id="b1", request_context=rc))
-    assert tag_scope == [{"tags": ["org:1"]}, {"tags": ["user:a"]}]
-
-    write_scope = await comp.resolve_write_tag_scope(TagScopeContext(bank_id="b1", request_context=rc))
-    assert write_scope == ["user:alice"]
+    tag_ctx = TagScopeContext(bank_id="b1", request_context=rc)
+    assert await CompositeOperationValidator(children=[f1, _validator(resolve_write_tag_scope=lambda _c: ["user:[!0-9]*"])]).resolve_write_tag_scope(tag_ctx) == []
+    assert await CompositeOperationValidator(children=[_validator(resolve_write_tag_scope=lambda _c: ["org:*"]), _validator(resolve_write_tag_scope=lambda _c: ["org:acme:*"])]).resolve_write_tag_scope(tag_ctx) == ["org:acme:*"]
+    assert await comp.resolve_tag_scope(tag_ctx) == [{"tags": ["org:1"]}, {"tags": ["user:a"]}]
+    assert await comp.resolve_write_tag_scope(tag_ctx) == ["user:alice"]
 
 
-# ---------------------------------------------------------------------------
-# MemoryDefense / LLMRequest / ModelCall composites
-# ---------------------------------------------------------------------------
-
-
-class _DefenseExt(MemoryDefenseExtension):
-    def __init__(self, handler) -> None:
-        super().__init__({})
-        self._handler = handler
-
-    async def screen(self, *, policy, bank_id, document_id, content, tags) -> DefenseDecision:
-        return self._handler(content)
-
-
-async def test_composite_memory_defense_redact_chaining_and_block_short_circuit() -> None:
+async def test_composite_defense_llm_request_model_call_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
-
-    d1 = _DefenseExt(
-        lambda c: calls.append("d1")
-        or DefenseDecision(
-            action=DefenseAction.REDACT,
-            detector="d1",
-            message="scrubbed a",
-            redacted_content=c.replace("SECRET1", "[R1]"),
-            matched_types=["secret1"],
-            hits=[{"detector": "d1", "preview": "SEC...1"}],
-        )
-    )
-    d2 = _DefenseExt(
-        lambda c: calls.append("d2")
-        or DefenseDecision(
-            action=DefenseAction.REDACT,
-            detector="d2",
-            message="scrubbed b",
-            redacted_content=c.replace("SECRET2", "[R2]"),
-            matched_types=["secret2"],
-            hits=[{"detector": "d2", "preview": "SEC...2"}],
-        )
-    )
-    comp = CompositeMemoryDefense(children=[d1, d2])
-    dec = await comp.screen(
-        policy=DefensePolicy(enabled=True),
-        bank_id="b1",
-        document_id=None,
-        content="SECRET1 and SECRET2",
-        tags=[],
-    )
-    assert calls == ["d1", "d2"]
-    assert dec.action is DefenseAction.REDACT
-    assert dec.redacted_content == "[R1] and [R2]"
-    assert dec.matched_types == ["secret1", "secret2"]
-    assert len(dec.hits) == 2
+    mk_def = lambda fn: type("_D", (MemoryDefenseExtension,), {"screen": lambda _s, *, policy, bank_id, document_id, content, tags: _coro(fn(content))})({})  # noqa: E731
+    d1 = mk_def(lambda c: calls.append("d1") or DefenseDecision(action=DefenseAction.REDACT, detector="d1", message="scrubbed a", redacted_content=c.replace("SECRET1", "[R1]"), matched_types=["secret1"], hits=[{"detector": "d1", "preview": "SEC...1"}]))
+    d2 = mk_def(lambda c: calls.append("d2") or DefenseDecision(action=DefenseAction.REDACT, detector="d2", message="scrubbed b", redacted_content=c.replace("SECRET2", "[R2]"), matched_types=["secret2"], hits=[{"detector": "d2", "preview": "SEC...2"}]))
+    dec = await CompositeMemoryDefense(children=[d1, d2]).screen(policy=DefensePolicy(enabled=True), bank_id="b1", document_id=None, content="SECRET1 and SECRET2", tags=[])
+    assert calls == ["d1", "d2"] and dec.action is DefenseAction.REDACT and dec.redacted_content == "[R1] and [R2]"
+    assert dec.matched_types == ["secret1", "secret2"] and len(dec.hits) == 2
 
     calls.clear()
-    blocker = _DefenseExt(
-        lambda c: calls.append("blocker")
-        or DefenseDecision(action=DefenseAction.BLOCK, detector="blocker", message="blocked", matched_types=["pii"])
-    )
-    after = _DefenseExt(lambda c: calls.append("after") or DefenseDecision(action=DefenseAction.ALLOW))
-    comp_block = CompositeMemoryDefense(children=[d1, blocker, after])
-    dec_block = await comp_block.screen(
-        policy=DefensePolicy(enabled=True),
-        bank_id="b1",
-        document_id=None,
-        content="SECRET1",
-        tags=[],
-    )
-    assert calls == ["d1", "blocker"]
-    assert dec_block.action is DefenseAction.BLOCK
-    assert dec_block.matched_types == ["secret1", "pii"]
+    blocker = mk_def(lambda _c: calls.append("blocker") or DefenseDecision(action=DefenseAction.BLOCK, detector="blocker", message="blocked", matched_types=["pii"]))
+    after = mk_def(lambda _c: calls.append("after") or DefenseDecision(action=DefenseAction.ALLOW))
+    dec_block = await CompositeMemoryDefense(children=[d1, blocker, after]).screen(policy=DefensePolicy(enabled=True), bank_id="b1", document_id=None, content="SECRET1", tags=[])
+    assert calls == ["d1", "blocker"] and dec_block.action is DefenseAction.BLOCK and dec_block.matched_types == ["secret1", "pii"]
 
-
-async def test_composite_llm_request_merges_and_propagates_refusal() -> None:
-    class _LLMExt(LLMRequestExtension):
-        def __init__(self, fn) -> None:
-            super().__init__({})
-            self._fn = fn
-
-        async def resolve(self, target: LLMRequestTarget) -> LLMRequestOverrides | None:
-            return self._fn(target)
-
+    mk_llm = lambda fn: type("_L", (LLMRequestExtension,), {"resolve": lambda _s, t: _coro(fn(t))})({})  # noqa: E731
     target = LLMRequestTarget(schema="public", bank_id="b1", operation="recall", provider="openai", model="gpt-4o")
-
-    none_comp = CompositeLLMRequestExtension(children=[_LLMExt(lambda _t: None), _LLMExt(lambda _t: None)])
-    assert await none_comp.resolve(target) is None
+    assert await CompositeLLMRequestExtension(children=[]).resolve(target) is None
+    with pytest.raises(ValueError, match="non-empty 'targets'"):
+        CompositeLLMRequestExtension({})
+    assert await CompositeLLMRequestExtension(children=[mk_llm(lambda _t: None), mk_llm(lambda _t: None)]).resolve(target) is None
 
     member = LLMMemberConfig(provider="anthropic", model="claude-3-5-sonnet", api_key=None)
-    merged_comp = CompositeLLMRequestExtension(
-        children=[
-            _LLMExt(lambda _t: LLMRequestOverrides(llm=member, headers={"x-org": "acme"})),
-            _LLMExt(lambda _t: LLMRequestOverrides(api_key="sk-tenant", headers={"x-trace": "123"})),
-        ]
-    )
-    res = await merged_comp.resolve(target)
-    assert res is not None
-    assert res.llm == member
-    assert res.api_key == "sk-tenant"
-    assert dict(res.headers) == {"x-org": "acme", "x-trace": "123"}
+    res = await CompositeLLMRequestExtension(
+        children=[mk_llm(lambda _t: LLMRequestOverrides(llm=member, headers={"x-org": "acme"})), mk_llm(lambda _t: LLMRequestOverrides(api_key="sk-tenant", headers={"x-trace": "123"}))]
+    ).resolve(target)
+    assert res is not None and res.llm == member and res.api_key == "sk-tenant" and dict(res.headers) == {"x-org": "acme", "x-trace": "123"}
 
     def _refuse(_t):
         raise LLMRequestRefused("budget spent")
 
-    refuse_comp = CompositeLLMRequestExtension(children=[_LLMExt(_refuse), _LLMExt(lambda _t: None)])
     with pytest.raises(LLMRequestRefused, match="budget spent"):
-        await refuse_comp.resolve(target)
+        await CompositeLLMRequestExtension(children=[mk_llm(_refuse), mk_llm(lambda _t: None)]).resolve(target)
 
-
-def test_composite_model_call_fans_out_and_isolates_errors() -> None:
-    recorded_calls: list[str] = []
-    recorded_ops: list[str] = []
+    recorded_calls, recorded_ops = [], []
 
     class _MC(ModelCallExtension):
         def __init__(self, label: str, fail: bool = False) -> None:
             super().__init__({})
-            self.label = label
-            self.fail = fail
+            self.label, self.fail = label, fail
 
         def record(self, call: ModelCall) -> None:
             recorded_calls.append(self.label)
@@ -784,72 +409,23 @@ def test_composite_model_call_fans_out_and_isolates_errors() -> None:
             if self.fail:
                 raise RuntimeError("op telemetry error")
 
-    from datetime import datetime, timezone
-
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     call = ModelCall(
-        id="c1",
-        started_at=now,
-        ended_at=now,
-        duration_ms=10,
-        tenant="public",
-        bank_id="b1",
-        operation="recall",
-        trace_id=None,
-        scope="chat",
-        call_type="chat",
-        provider="openai",
-        model="gpt-4o",
-        served_by=None,
-        success=True,
-        error=None,
-        input_tokens=1,
-        cached_input_tokens=0,
-        output_tokens=1,
-        thoughts_tokens=0,
-        input_count=None,
-        finish_reason="stop",
-        request_params={},
-        metadata={},
-        input=[],
-        output="ok",
-        tool_calls=None,
+        id="c1", started_at=now, ended_at=now, duration_ms=10, tenant="public", bank_id="b1", operation="recall",
+        trace_id=None, scope="chat", call_type="chat", provider="openai", model="gpt-4o", served_by=None, success=True,
+        error=None, input_tokens=1, cached_input_tokens=0, output_tokens=1, thoughts_tokens=0, input_count=None,
+        finish_reason="stop", request_params={}, metadata={}, input=[], output="ok", tool_calls=None,
     )
     op = OperationRun(
-        id="op1",
-        parent_id=None,
-        operation="recall",
-        tenant="public",
-        bank_id="b1",
-        task_id=None,
-        queued_at=None,
-        started_at=now,
-        ended_at=now,
-        duration_ms=10,
-        success=True,
-        error=None,
-        model_calls=1,
-        model_ms=10,
-        input_tokens=1,
-        output_tokens=1,
-        store_calls=0,
-        store_ms=0,
-        phases_ms={},
+        id="op1", parent_id=None, operation="recall", tenant="public", bank_id="b1", task_id=None, queued_at=None,
+        started_at=now, ended_at=now, duration_ms=10, success=True, error=None, model_calls=1, model_ms=10,
+        input_tokens=1, output_tokens=1, store_calls=0, store_ms=0, phases_ms={},
     )
+    comp_mc = CompositeModelCallExtension(children=[_MC("a", fail=True), _MC("b")])
+    comp_mc.record(call)
+    comp_mc.record_operation(op)
+    assert recorded_calls == ["a", "b"] and recorded_ops == ["a", "b"]
 
-    comp = CompositeModelCallExtension(children=[_MC("a", fail=True), _MC("b")])
-    comp.record(call)
-    comp.record_operation(op)
-    assert recorded_calls == ["a", "b"]
-    assert recorded_ops == ["a", "b"]
-
-
-# ---------------------------------------------------------------------------
-# Lifecycle forwarding & empty alembic_version_locations across all 6
-# ---------------------------------------------------------------------------
-
-
-async def test_lifecycle_forwarding_and_empty_alembic_locations(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
 
     class _TrackedHttp(HttpExtension):
@@ -873,38 +449,24 @@ async def test_lifecycle_forwarding_and_empty_alembic_locations(monkeypatch: pyt
                 raise RuntimeError("shutdown boom")
 
     c1, c2 = _TrackedHttp("c1"), _TrackedHttp("c2")
-    comp = CompositeHttpExtension(children=[c1, c2])
-
+    comp_http = CompositeHttpExtension(children=[c1, c2])
     ctx = _DummyContext()
-    comp.set_context(ctx)
-    assert comp.context is ctx
-    assert c1.context is ctx
-    assert c2.context is ctx
-
-    await comp.on_startup()
+    comp_http.set_context(ctx)
+    assert comp_http.context is ctx and c1.context is ctx and c2.context is ctx
+    await comp_http.on_startup()
     assert events == ["up:c1", "up:c2"]
-
     with pytest.raises(RuntimeError, match="shutdown boom"):
-        await comp.on_shutdown()
+        await comp_http.on_shutdown()
     assert events == ["up:c1", "up:c2", "down:c1", "down:c2"]
 
-    for cls in (
-        CompositeHttpExtension,
-        CompositeMCPExtension,
-        CompositeOperationValidator,
-        CompositeMemoryDefense,
-        CompositeLLMRequestExtension,
-        CompositeModelCallExtension,
+    for env_key, cls in (
+        ("HINDSIGHT_API_HTTP_EXTENSION", CompositeHttpExtension),
+        ("HINDSIGHT_API_MCP_EXTENSION", CompositeMCPExtension),
+        ("HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION", CompositeOperationValidator),
+        ("HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION", CompositeMemoryDefense),
+        ("HINDSIGHT_API_LLM_REQUEST_EXTENSION", CompositeLLMRequestExtension),
+        ("HINDSIGHT_API_MODEL_CALL_EXTENSION", CompositeModelCallExtension),
     ):
         assert cls.alembic_version_locations() == []
-
-    monkeypatch.setenv("HINDSIGHT_API_HTTP_EXTENSION", "hindsight_ext_composite:CompositeHttpExtension")
-    monkeypatch.setenv("HINDSIGHT_API_MCP_EXTENSION", "hindsight_ext_composite:CompositeMCPExtension")
-    monkeypatch.setenv(
-        "HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION",
-        "hindsight_ext_composite:CompositeOperationValidator",
-    )
-    monkeypatch.setenv("HINDSIGHT_API_MEMORY_DEFENSE_EXTENSION", "hindsight_ext_composite:CompositeMemoryDefense")
-    monkeypatch.setenv("HINDSIGHT_API_LLM_REQUEST_EXTENSION", "hindsight_ext_composite:CompositeLLMRequestExtension")
-    monkeypatch.setenv("HINDSIGHT_API_MODEL_CALL_EXTENSION", "hindsight_ext_composite:CompositeModelCallExtension")
+        monkeypatch.setenv(env_key, f"hindsight_ext_composite:{cls.__name__}")
     assert collect_alembic_version_locations() == []
