@@ -12,6 +12,10 @@ Integration extends `hindsight-ext-composite` (`ExtensionPackageManifest.file_pa
 voice-memory/
   README.md
   README.zh-CN.md
+  DEPLOYMENT.md
+  DEPLOYMENT.zh-CN.md
+  USAGE.md
+  USAGE.zh-CN.md
   DESIGN.md
   DESIGN.zh-CN.md
   pyproject.toml
@@ -37,5 +41,6 @@ Phase 1 includes a standalone Grafana dashboard (`monitoring/grafana/dashboards/
 
 ## Documentation
 
-- [Backend design (English)](DESIGN.md)
-- [后端设计（简体中文）](DESIGN.zh-CN.md)
+- [Deployment & Operations Guide (English)](DEPLOYMENT.md) | [部署与运维指南 (简体中文)](DEPLOYMENT.zh-CN.md)
+- [User & Integration Guide (English)](USAGE.md) | [用户与接入使用指南 (简体中文)](USAGE.zh-CN.md)
+- [Backend design (English)](DESIGN.md) | [后端设计（简体中文）](DESIGN.zh-CN.md)

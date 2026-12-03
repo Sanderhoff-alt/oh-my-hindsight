@@ -28,5 +28,6 @@ Maintenance CLI (also bridged automatically by `docker/omh-bin/hindsight-admin` 
 
 ## Documentation
 
-- [Design Document (English)](DESIGN.md)
-- [设计文档 (简体中文)](DESIGN.zh-CN.md)
+- [Deployment & Operations Guide (English)](DEPLOYMENT.md) | [部署与运维指南 (简体中文)](DEPLOYMENT.zh-CN.md)
+- [User & Integration Guide (English)](USAGE.md) | [用户与接入使用指南 (简体中文)](USAGE.zh-CN.md)
+- [Design Document (English)](DESIGN.md) | [设计文档 (简体中文)](DESIGN.zh-CN.md)
