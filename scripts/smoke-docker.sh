@@ -4,8 +4,12 @@
 #
 # Verifies built Docker images end-to-end without requiring external LLM/ML deps:
 #   1. Standalone image: PATH wrapper precedence, omh-bootstrap pre-flight checks,
-#      live dual-process startup (hindsight-api + pg0 + Control Plane),
-#      Control Plane BFF -> API -> pg0 bank roundtrip, and closed-by-default /api/ext.
+#      live dual-process zero-extension baseline (hindsight-api + pg0 + Control Plane,
+#      Control Plane BFF -> API -> pg0 bank roundtrip, closed-by-default /api/ext),
+#      and live active-extension backend smoke (OMH_ENABLED_EXTENSIONS="pg_bank_sharding,voice_memory":
+#      manifest composition, omh-worker parity, pg0 self-managed migrations,
+#      ShardedPostgresMemories bank creation, CompositeHttpExtension /ext/voice route,
+#      and /files/retain parser="qianfan_asr" enqueue without Qianfan API key).
 #   2. cp-only Alpine image: runtime OMH_ENABLED_EXTENSIONS gating via /api/ext.
 # =============================================================================
 set -euo pipefail
@@ -82,10 +86,13 @@ if [[ -z "${STANDALONE_IMAGE}" && -z "${CP_IMAGE}" ]]; then
 fi
 
 STANDALONE_CONTAINER="omh-standalone-smoke-$$"
+ACTIVE_STANDALONE_CONTAINER="omh-standalone-active-smoke-$$"
 CP_CONTAINER="omh-cp-only-smoke-$$"
+TMP_WAV=""
 
 cleanup() {
-  docker rm -f "${STANDALONE_CONTAINER}" "${CP_CONTAINER}" >/dev/null 2>&1 || true
+  docker rm -f "${STANDALONE_CONTAINER}" "${ACTIVE_STANDALONE_CONTAINER}" "${CP_CONTAINER}" >/dev/null 2>&1 || true
+  [[ -n "${TMP_WAV}" ]] && rm -f "${TMP_WAV}" || true
   if [[ "${CLEANUP_IMAGES}" == "true" ]]; then
     local to_remove=()
     [[ -n "${STANDALONE_IMAGE}" ]] && to_remove+=("${STANDALONE_IMAGE}")
@@ -122,6 +129,10 @@ wait_for_container() {
 check_standalone_ready() {
   curl -sf --connect-timeout 2 --max-time 5 "http://127.0.0.1:${API_PORT}/health" >/dev/null &&
     curl -sf --connect-timeout 2 --max-time 5 "http://127.0.0.1:${CP_PORT}/api/version" >/dev/null
+}
+
+check_api_ready() {
+  curl -sf --connect-timeout 2 --max-time 5 "http://127.0.0.1:${API_PORT}/health" >/dev/null
 }
 
 check_cp_only_ready() {
@@ -182,7 +193,99 @@ verify_standalone() {
   ext_status="$(curl -s --connect-timeout 2 --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CP_PORT}/api/ext/billing/status")"
   test "${ext_status}" = "403"
 
-  echo "[PASS] Standalone image smoke checks passed."
+  echo "[PASS] Standalone zero-extension baseline checks passed."
+
+  # Stop baseline container to free API_PORT and runner memory before active-extension smoke.
+  docker rm -f "${STANDALONE_CONTAINER}" >/dev/null 2>&1 || true
+
+  verify_standalone_active_extensions "${image}"
+}
+
+verify_standalone_active_extensions() {
+  local image="$1"
+  local active_exts="pg_bank_sharding,voice_memory"
+  local bank_id="ci-active-smoke-bank"
+  echo "[smoke-docker] Verifying standalone active-extension backend: OMH_ENABLED_EXTENSIONS=${active_exts}"
+
+  # 1. Verify omh-bootstrap manifest resolution & composition AND omh-worker entrypoint parity
+  #    without requiring EXT_VOICE_MEMORY_QIANFAN_API_KEY on the API/bootstrap container.
+  local bootstrap_env
+  bootstrap_env="$(docker run --rm \
+    -e OMH_ENABLED_EXTENSIONS="${active_exts}" \
+    --entrypoint /bin/bash "${image}" -c '
+      omh-bootstrap --print-env &&
+      /app/omh-bin/hindsight-worker --help >/dev/null
+    ')"
+  grep -qx 'HINDSIGHT_API_MEMORIES_EXTENSION=pg_bank_sharding:ShardedPostgresMemories' <<<"${bootstrap_env}"
+  grep -qx 'HINDSIGHT_API_HTTP_EXTENSION=hindsight_ext_composite:CompositeHttpExtension' <<<"${bootstrap_env}"
+  grep -qx 'HINDSIGHT_API_HTTP_TARGETS=hindsight_ext_composite:OmhLifecycleBridgeHttpExtension,voice_memory\.http_extension:VoiceMemoryHttpExtension' <<<"${bootstrap_env}"
+
+  # 2. Boot live standalone container with active backend extensions on pg0 (API-only; CP proxy tracked in #38).
+  docker run -d --name "${ACTIVE_STANDALONE_CONTAINER}" -p "${API_PORT}:8888" \
+    -e HINDSIGHT_ENABLE_API=true \
+    -e HINDSIGHT_ENABLE_CP=false \
+    -e HINDSIGHT_API_LLM_PROVIDER=mock \
+    -e HINDSIGHT_API_SKIP_LLM_VERIFICATION=true \
+    -e HINDSIGHT_API_EMBEDDINGS_PROVIDER=openai \
+    -e HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY=dummy \
+    -e HINDSIGHT_API_RERANKER_PROVIDER=rrf \
+    -e OMH_ENABLED_EXTENSIONS="${active_exts}" \
+    "${image}" >/dev/null
+
+  wait_for_container "${ACTIVE_STANDALONE_CONTAINER}" 120 check_api_ready
+
+  # 3. Verify self-managed Alembic migrations ran cleanly on pg0 for both extensions.
+  docker exec "${ACTIVE_STANDALONE_CONTAINER}" /app/api/.venv/bin/python -c '
+import pg0
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
+
+uri = pg0.Pg0(
+    name="hindsight",
+    username="hindsight",
+    password="hindsight",
+    database="hindsight",
+).info().uri
+assert uri, "pg0 instance URI not found"
+engine = create_engine(uri, poolclass=NullPool)
+try:
+    with engine.connect() as conn:
+        for table in (
+            "_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding",
+            "_omh_voice_memory.alembic_version_ext_voice_memory",
+        ):
+            ver = conn.execute(text(f"SELECT version_num FROM {table}")).scalar()
+            assert ver, f"Missing migration version in {table}"
+        assert conn.execute(text("SELECT to_regclass(\x27_omh_pg_bank_sharding.bank_storage_routes\x27)")).scalar()
+        assert conn.execute(text("SELECT to_regclass(\x27_omh_voice_memory.asr_usage\x27)")).scalar()
+finally:
+    engine.dispose()
+'
+
+  # 4. Verify live backend endpoints & hooks:
+  #    - Bank creation routes cleanly through ShardedPostgresMemories.
+  #    - GET /ext/voice/v1/banks/{bank_id}/asr-usage returns HTTP 200 via CompositeHttpExtension.
+  #    - POST /v1/default/banks/{bank_id}/files/retain with parser="qianfan_asr" enqueues cleanly.
+  local bank_resp usage_resp retain_resp
+  bank_resp="$(curl -sf --connect-timeout 2 --max-time 10 -X PUT -H 'Content-Type: application/json' \
+    -d '{"name":"CI Active Smoke Bank"}' \
+    "http://127.0.0.1:${API_PORT}/v1/default/banks/${bank_id}")"
+  grep -Eq "\"bank_id\"[[:space:]]*:[[:space:]]*\"${bank_id}\"" <<<"${bank_resp}"
+
+  usage_resp="$(curl -sf --connect-timeout 2 --max-time 10 \
+    "http://127.0.0.1:${API_PORT}/ext/voice/v1/banks/${bank_id}/asr-usage")"
+  grep -Eq "\"bank_id\"[[:space:]]*:[[:space:]]*\"${bank_id}\"" <<<"${usage_resp}"
+  grep -Eq '"total"[[:space:]]*:[[:space:]]*0' <<<"${usage_resp}"
+
+  TMP_WAV="$(mktemp /tmp/omh-smoke-XXXXXX.wav)"
+  printf 'RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x01\x00' > "${TMP_WAV}"
+  retain_resp="$(curl -sf --connect-timeout 2 --max-time 15 -X POST \
+    -F "files=@${TMP_WAV};type=audio/wav;filename=smoke.wav" \
+    -F 'request={"parser":"qianfan_asr"}' \
+    "http://127.0.0.1:${API_PORT}/v1/default/banks/${bank_id}/files/retain")"
+  grep -q '"operation_ids"' <<<"${retain_resp}"
+
+  echo "[PASS] Standalone active-extension backend smoke checks passed."
 }
 
 verify_cp_only() {
