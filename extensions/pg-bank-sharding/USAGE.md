@@ -21,10 +21,9 @@ All existing `/v1/default/banks/{bank_id}/*` endpoints (`PUT`, `DELETE`, `retain
 
 ### Operational Caveats Visible to API Callers
 
-1. **Deleting & Immediately Recreating the Exact Same `bank_id` (Multi-Replica Deployments)**:
-   - Because Phase 1 caches `(tenant_schema, bank_id)` route decisions per API/worker process for `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` (`30.0s` default):
-     - Deleting a legacy **`shared`** bank and recreating the same `bank_id` keeps that `bank_id` pinned to `'shared'` so stale caches cannot split writes.
-     - After deleting a **`sharded`** bank, either wait longer than the configured cache TTL before recreating the exact same `bank_id`, or allocate a fresh `bank_id` (for example, with a UUID suffix).
+1. **Deleting & Recreating the Same `bank_id`**:
+   - Under the default `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0`, route state is read directly on the active PostgreSQL connection with zero cross-replica staleness, so deleting any bank (`shared` or `sharded`) and recreating the same `bank_id` immediately follows the current sharding policy cleanly.
+   - Only if an operator explicitly sets `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0` (opt-in route caching for high-RTT links), deleted `'shared'` `bank_id`s stay pinned to `'shared'` and deleted `'sharded'` `bank_id`s should wait past the TTL window before reuse.
 2. **Renaming a Bank (`rename-bank`)**:
    - Do **not** rename banks via raw SQL edits to core tables. Use the sharding-aware admin CLI (`hindsight-admin rename-bank --from <old> --to <new>`) so `<prefix>_*` rows and `_omh_pg_bank_sharding.bank_storage_routes` update together.
 

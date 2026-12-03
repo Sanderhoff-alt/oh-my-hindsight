@@ -32,7 +32,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `all_new` | 仅控制**新建** Bank 的分流策略：`all_new`（所有新建 Bank 全部分表）、`none`（新建也留在共享表）、`allowlist`（仅白名单租户的新建 Bank 分表）。修改该配置**不会**迁移存量 Bank。 |
 | `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | `allowlist` 模式下逗号分隔的租户 PostgreSQL Schema 列表（例如 `tenant_acme,tenant_beta`）。 |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `30.0` | 进程内 `(tenant_schema, bank_id)` 路由缓存 TTL（秒）；设为 `<= 0` 关闭跨请求缓存，缓存未命中时回落为同步查库。 |
+| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0.0` | 可选进程内 `(tenant_schema, bank_id)` 路由缓存 TTL（秒）；默认 `0.0` 关闭跨请求缓存，直接复用活跃异步连接点查并在单次连接检出周期内去重（仅跨地域高 RTT 链路按需设为 `> 0`）。 |
 | `EXT_PG_BANK_SHARDING_DATABASE_URL` | 未配置（复用主库） | 可选：将 `_omh_pg_bank_sharding.bank_storage_routes` 放到单独指定的 PostgreSQL 实例/库中。 |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | 未配置 | 可选：执行 `_omh_pg_bank_sharding` 迁移时的高权限/直连 PostgreSQL URL（取值顺序：`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`）。 |
 
@@ -49,9 +49,10 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
    - 裸机部署请通过 `omh-bootstrap hindsight-api` / `omh-bootstrap omh-worker` 启动，确保 `OMH_ENABLED_EXTENSIONS` 生效。
 2. **迁移执行顺序（API 与 Worker）**：
    - API 进程内的 `OmhLifecycleBridgeHttpExtension` 会在 `MemoryEngine.initialize()` 阶段执行 `pg_bank_sharding.upgrade:run_migrations_and_sync`（建路由表、校准非默认 `384` 维的空模板 `memory_units` 与 `mental_models` 索引，并对已有 `<prefix>_*` 分表做 `pg_catalog` 模板差分同步）。
-   - 独立 `hindsight-worker` 不加载 `HttpExtension`。生产建议先跑预迁移 Job 或先于 Worker 启动 API；若 Worker 在建表前先启动，遇到 `UndefinedTableError` 会优雅按 `'shared'` 处理而不会崩溃。
-3. **多副本缓存窗口运维约束**：
-   - Phase 1 下各副本有默认 `30s` 的路由缓存：已存在的 `'shared'` Bank 即便删除后再用同一 `bank_id` 重建仍会保留 `'shared'`（防脑裂）；若删除一个 `'sharded'` Bank 后马上要在多副本环境复用同一个 `bank_id`，建议等待超过 TTL 窗口，或尽量分配新 `bank_id`。
+   - 独立 `hindsight-worker` 不加载 `HttpExtension`。生产建议先跑预迁移 Job 或先于 Worker 启动 API；若 Worker 在建表前先启动，`RouteStore` 会通过事务安全的 `to_regclass` 探针检测并优雅按 `'shared'` 处理，不会中断事务或崩溃。
+3. **多副本路由一致性说明**：
+   - 默认 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0` 下，路由直接在当前异步连接上查询（单次连接检出内去重），**不存在跨副本缓存滞后窗口**，删除后的 `'shared'` 或 `'sharded'` `bank_id` 均可按当前分片策略立即重建复用。
+   - 若因高 RTT 链路显式开启了 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`：已提交的 `'shared'` Bank 删除重建仍会保持 `'shared'`（防脑裂），且删除 `'sharded'` Bank 后如需复用原 `bank_id` 建议等待超过 TTL 窗口。
 
 ## 4. 升级、备份与运维 CLI（`hindsight-admin` / `pg-bank-sharding-admin`）
 

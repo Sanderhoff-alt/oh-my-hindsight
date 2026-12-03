@@ -14,18 +14,18 @@ import asyncpg
 import httpx
 import pytest
 from hindsight_api.api.http import create_app
-from hindsight_api.engine.chunk_ids import build_chunk_id
 from hindsight_api.engine.cross_encoder import CrossEncoderModel
 from hindsight_api.engine.embeddings import Embeddings
-from hindsight_api.engine.memories import PageEntry, get_memories, set_memories
-from hindsight_api.engine.memories.base import DeletePredicate, MemoryPatch
+from hindsight_api.engine.maintenance import MaintenanceLoop
+from hindsight_api.engine.memories import get_memories, set_memories, sql_memories
+from hindsight_api.engine.memories.postgres import PostgresMemories
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
-from hindsight_api.engine.retain.types import ProcessedFact
 from hindsight_api.engine.search.retrieval import set_default_graph_retriever
 from hindsight_api.engine.task_backend import SyncTaskBackend
 from hindsight_api.engine.transfer import stream_export_bank
-from hindsight_api.extensions import DefaultExtensionContext
+from hindsight_api.engine import vector_index_health
+from hindsight_api.extensions import DefaultExtensionContext, OperationValidationError
 from hindsight_api.migrations import run_migrations_for_schemas
 from hindsight_api.models import RequestContext
 from hindsight_ext_composite.lifecycle import OmhLifecycleBridgeHttpExtension
@@ -123,7 +123,10 @@ class _DeterministicEmbeddings(Embeddings):
                 vec[0] = 1.0
             else:
                 for tok in tokens:
-                    bucket = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little") % self._dim
+                    bucket = (
+                        int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little")
+                        % self._dim
+                    )
                     vec[bucket] += 1.0
                 norm = sum(v * v for v in vec) ** 0.5
                 if norm > 0:
@@ -155,7 +158,7 @@ async def _make_engine(
     *,
     dim: int = 384,
     mode: str = "all_new",
-    ttl: float = 30.0,
+    ttl: float = 0.0,
     run_migrations: bool = False,
     tenant_extension: Any = None,
 ) -> MemoryEngine:
@@ -205,7 +208,9 @@ async def _cleanup_engine(mem: MemoryEngine) -> None:
     clear_config_cache()
 
 
-def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_legacy_shared_preservation_and_mixed_list_banks(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Legacy pre-extension banks remain shared while new banks shard; mixed list_banks & backlog accurate."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "none")
@@ -233,7 +238,7 @@ def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, mon
         finally:
             await _cleanup_engine(mem)
 
-        # Phase B: Enable sharding (all_new) on a fresh process/engine; create a new sharded bank
+        # Phase B: Enable sharding (all_new, default TTL=0) on a fresh process/engine; create a new sharded bank
         mem2 = await _make_engine(pg_db_url, mode="all_new")
         try:
             await mem2.retain_batch_async(
@@ -244,12 +249,14 @@ def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, mon
             )
 
             store = get_memories()
+            assert isinstance(store, PostgresMemories)
+            assert isinstance(store, ShardedPostgresMemories)
+            assert sql_memories() is store
+            assert store.store_owned is False
             assert store.store_owned_for("legacy-bank") is False
-            assert store.store_owned_for("sharded-bank-1") is True
-            assert store.backend_name_for("legacy-bank") == "postgres"
-            assert store.backend_name_for("sharded-bank-1") == "pg_bank_sharding:sharded"
+            assert store.store_owned_for("sharded-bank-1") is False
 
-            # Check mixed list_banks aggregates counts and timestamps cleanly
+            # Check mixed list_banks aggregates counts and timestamps cleanly (via overridden list_bank_rows & bank_fact_counts)
             listed = await mem2.list_banks(request_context=rc)
             by_id = {b["bank_id"]: b for b in listed["banks"]}
             assert "legacy-bank" in by_id and "sharded-bank-1" in by_id
@@ -257,6 +264,9 @@ def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, mon
             assert by_id["sharded-bank-1"]["fact_count"] >= 1
             assert by_id["legacy-bank"]["last_write_at"] is not None
             assert by_id["sharded-bank-1"]["last_write_at"] is not None
+            assert by_id["sharded-bank-1"]["last_document_at"] is not None
+            assert store.backend_name_for("legacy-bank") == "postgres"
+            assert store.backend_name_for("sharded-bank-1") == "pg_bank_sharding:sharded"
 
             # Recall on both banks returns only each bank's facts
             rec_legacy = await mem2.recall_async("legacy-bank", "Zurich", request_context=rc)
@@ -264,9 +274,9 @@ def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, mon
             rec_sharded = await mem2.recall_async("sharded-bank-1", "Berlin Kepler", request_context=rc)
             assert any("Berlin" in r.text for r in rec_sharded.results)
 
-            # Backlog gauge counts unconsolidated facts across BOTH shared and sharded tables
             backend = await mem2._get_backend()
             async with backend.acquire() as conn:
+                # Backlog gauge counts unconsolidated facts across BOTH shared and sharded tables
                 backlog = await store.count_consolidation_backlog(conn=conn, schema="public", per_bank=True)
                 assert backlog.get("legacy-bank", 0) >= 1
                 assert backlog.get("sharded-bank-1", 0) >= 1
@@ -277,13 +287,26 @@ def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, mon
                 )
                 assert leaked == 0
 
-                # list_banks_by_write returns empty on mixed tenants so list_banks(limit=...) preserves mixed ordering
-                write_page = await store.list_banks_by_write(limit=10)
-                assert write_page.banks == []
+                # Vector index health seam skips partial indexes on shared memory_units for sharded banks
+                sharded_plan = await vector_index_health.plan_bank_vector_indexes(
+                    conn, "public", "sharded-bank-1"
+                )
+                assert sharded_plan.to_build == [] and sharded_plan.to_drop == []
+                repair_res = await vector_index_health.reconcile_bank_vector_indexes(
+                    conn, "public", "sharded-bank-1", "USING hnsw (embedding vector_cosine_ops)"
+                )
+                assert repair_res.created == 0
+                leaked_partials = await conn.fetchval(
+                    "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' "
+                    "AND tablename = 'memory_units' AND indexdef LIKE '%sharded-bank-1%'"
+                )
+                assert int(leaked_partials or 0) == 0
+
+                # list_banks(limit=...) preserves mixed ordering via overridden list_bank_rows & bank_fact_counts
                 mixed_page = await mem2.list_banks(limit=10, offset=0, request_context=rc)
                 mixed_ids = [b["bank_id"] for b in mixed_page["banks"]]
                 assert mixed_ids[0] == "sharded-bank-1" and "legacy-bank" in mixed_ids
-                # idx_mental_models_text_search stays intact because store_owned = False at class level
+                # idx_mental_models_text_search stays intact because store_owned = False
                 mm_idx = await conn.fetchval(
                     "SELECT to_regclass('public.idx_mental_models_text_search')::text"
                 )
@@ -294,12 +317,13 @@ def test_e2e_legacy_shared_preservation_and_mixed_list_banks(pg_db_url: str, mon
     asyncio.run(_run())
 
 
-def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_drop(
+def test_e2e_sharded_full_lifecycle_delta_retain_consolidation_pages_export_import_drop(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Exercise retain -> 4-arm recall -> consolidation -> pages -> edit/delete -> export/import -> drop."""
+    """Exercise native SQL retain/delta-retain -> 4-arm recall -> consolidation -> mental models -> edit/delete -> export/import -> drop."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
+    monkeypatch.setenv("HINDSIGHT_API_RETAIN_CHUNK_SIZE", "120")
 
     async def _run() -> None:
         await asyncio.to_thread(
@@ -316,10 +340,11 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
         mem = await _make_engine(pg_db_url, mode="all_new")
         try:
             store = get_memories()
+            assert isinstance(store, ShardedPostgresMemories)
             bank_id = "sharded-lifecycle-bank"
             now = datetime.now(UTC)
 
-            # 1. Retain (RetainSession) + Document/Chunk API
+            # 1. Native SQL Retain + Document/Chunk API
             unit_batches = await mem.retain_batch_async(
                 bank_id,
                 [
@@ -341,12 +366,10 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
             flat_ids = [uid for batch in unit_batches for uid in batch]
             assert len(flat_ids) >= 2
 
-            doc_rec = await store.get_document_record(bank_id=bank_id, document_id="doc-propulsion", include_text=True)
+            doc_rec = await mem.get_document(document_id="doc-propulsion", bank_id=bank_id, request_context=rc)
             assert doc_rec is not None
             assert "Munich" in (doc_rec.get("original_text") or "")
-            chunks = await store.list_chunk_texts(bank_id=bank_id, document_id="doc-propulsion")
-            assert chunks is not None and len(chunks) >= 1
-            listed_docs = await store.list_documents(bank_id=bank_id, limit=10)
+            listed_docs = await mem.list_documents(bank_id, limit=10, offset=0, request_context=rc)
             assert listed_docs["total"] == 1
 
             # 2. 4-arm recall (including temporal window)
@@ -358,7 +381,7 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
             )
             assert len(recalled.results) >= 1
 
-            # 3. Consolidation (creates observations when consolidated, and keeps public.memory_units empty)
+            # 3. Consolidation (creates observations in shard table and keeps public.memory_units empty)
             cons = await mem.run_consolidation(bank_id, request_context=rc)
             assert cons is not None
             backend = await mem._get_backend()
@@ -371,8 +394,10 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
                 counts_after_cons = await store.count_memories(conn=conn, fq_table=None, bank_id=bank_id)
                 assert counts_after_cons.get("observation", 0) >= 1
 
-            # 3b. set_document_file, tag-clearing re-retain, chunk shrinking, and delta retain (replace_chunk_ids)
-            updated_doc = await store.set_document_file(
+            # 3b. record_document_file, native delta retain (unchanged chunk 0 + updated chunk 1), and chunk shrink!
+            updated_doc = await store.record_document_file(
+                backend=backend,
+                fq_table=None,
                 bank_id=bank_id,
                 document_id="doc-propulsion",
                 storage_key=f"tenants/{bank_id}/doc-propulsion.pdf",
@@ -380,128 +405,80 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
                 content_type="application/pdf",
             )
             assert updated_doc is True
-            file_rec = await store.get_document_record(bank_id=bank_id, document_id="doc-propulsion")
-            assert file_rec is not None
-            assert file_rec["metadata"].get("file_storage_key") == f"tenants/{bank_id}/doc-propulsion.pdf"
-
-            # Re-retain with RetainSession shrinking 2 chunks -> 1 chunk and clearing tags=[]
-            from hindsight_api.config import get_config
-            from hindsight_api.engine.memories.base import FactRecord, RetainDocumentPart
-
-            sess1 = await store.begin_retain(bank_id=bank_id, config=get_config())
-            emb_chunk = (await mem.embeddings.encode(["Chunk zero rocket fact", "Chunk one thruster fact"]))
-            u_c0 = str(uuid.uuid4())
-            u_c1 = str(uuid.uuid4())
-            await sess1.add(
-                RetainDocumentPart(
-                    document_id="doc-shrink",
-                    document_body="Chunk zero.\n\nChunk one.",
-                    content_hash="hash-2chunks",
-                    chunk_offset=0,
-                    chunk_texts=["Chunk zero.", "Chunk one."],
-                    tags=["tag-a", "tag-b"],
-                    facts=[
-                        FactRecord(
-                            unit_id=u_c0,
-                            text="Chunk zero rocket fact",
-                            fact_type="world",
-                            embedding=emb_chunk[0],
-                            chunk_id=f"{bank_id}_doc-shrink_0",
-                        ),
-                        FactRecord(
-                            unit_id=u_c1,
-                            text="Chunk one thruster fact",
-                            fact_type="world",
-                            embedding=emb_chunk[1],
-                            chunk_id=f"{bank_id}_doc-shrink_1",
-                        ),
-                    ],
-                    replace_chunk_ids=[],
-                )
-            )
-            await sess1.commit()
-            assert len(await store.list_chunk_texts(bank_id=bank_id, document_id="doc-shrink") or []) == 2
-
-            # Delta retain targeting only chunk 1 while passing both replace_document_id and replace_chunk_ids
-            u_c1_new = str(uuid.uuid4())
-            await store.retain(
-                bank_id,
-                [u_c1_new],
-                [
-                    FactRecord(
-                        unit_id=u_c1_new,
-                        text="Chunk one updated thruster fact",
-                        fact_type="world",
-                        embedding=emb_chunk[1],
-                        chunk_id=f"{bank_id}_doc-shrink_1",
-                    )
-                ],
-                document_id="doc-shrink",
-                replace_document_id="doc-shrink",
-                replace_chunk_ids=[f"{bank_id}_doc-shrink_1"],
-            )
-            locs_after_delta = await store.locate_memories(
-                conn=None, fq_table=None, bank_id=None, unit_ids=[u_c0, u_c1, u_c1_new]
-            )
-            located_ids = {loc.unit_id for loc in locs_after_delta}
-            assert u_c0 in located_ids and u_c1_new in located_ids and u_c1 not in located_ids
-
-            # Full shrink (2 chunks -> 1 chunk) + tags=[] clears tags and drops chunk 1
-            sess2 = await store.begin_retain(bank_id=bank_id, config=get_config())
-            u_c0_v2 = str(uuid.uuid4())
-            await sess2.add(
-                RetainDocumentPart(
-                    document_id="doc-shrink",
-                    document_body="Chunk zero only.",
-                    content_hash="hash-1chunk",
-                    chunk_offset=0,
-                    chunk_texts=["Chunk zero only."],
-                    tags=[],
-                    facts=[
-                        FactRecord(
-                            unit_id=u_c0_v2,
-                            text="Chunk zero shrunk fact",
-                            fact_type="world",
-                            embedding=emb_chunk[0],
-                            chunk_id=f"{bank_id}_doc-shrink_0",
-                        )
-                    ],
-                    replace_chunk_ids=[],
-                )
-            )
-            await sess2.commit()
-            assert len(await store.list_chunk_texts(bank_id=bank_id, document_id="doc-shrink") or []) == 1
-            shrink_doc = await store.get_document_record(bank_id=bank_id, document_id="doc-shrink")
-            assert shrink_doc is not None and shrink_doc["tags"] == []
-
-            # 4. Pages indexing + search_pages + search_pages_semantic + list_pages
-            mm_id = str(uuid.uuid4())
-            mm_emb = (await mem.embeddings.encode(["Propulsion overview Munich"]))[0]
             async with backend.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO public.mental_models (id, bank_id, name, source_query, content, tags)
-                    VALUES ($1, $2, 'Propulsion Model', 'propulsion overview', 'Alice leads propulsion in Munich.', $3)
-                    """,
-                    mm_id,
-                    bank_id,
-                    ["team:propulsion"],
+                doc_base = await store.read_document_base(
+                    conn=conn, fq_table=None, bank_id=bank_id, document_id="doc-propulsion"
                 )
-            await store.index_pages(
-                bank_id,
-                [PageEntry(page_id=mm_id, index_text="Propulsion overview Munich", embedding=mm_emb, tags=["team:propulsion"])],
-            )
-            hybrid_hits = await store.search_pages(bank_id, embedding=mm_emb, text="Propulsion Munich", limit=5)
-            assert any(h.page_id == mm_id for h in hybrid_hits)
-            sem_hits = await store.search_pages_semantic(bank_id, embedding=mm_emb, limit=5)
-            assert any(h.page_id == mm_id for h in sem_hits)
-            assert any(p.page_id == mm_id for p in await store.list_pages(bank_id))
+                assert doc_base is not None and "Munich" in (doc_base.original_text or "")
+                file_keys = await store.admin_bank_file_keys(
+                    conn=conn, schema="public", bank_id=bank_id, prefix=f"tenants/{bank_id}/"
+                )
+                assert [(r["table_name"], r["key"]) for r in file_keys] == [
+                    ("documents", f"tenants/{bank_id}/doc-propulsion.pdf")
+                ]
+                doc_with_counts = await store.get_document_with_counts(
+                    conn=conn, ops=backend.ops, fq_table=None, bank_id=bank_id, document_id="doc-propulsion"
+                )
+                assert doc_with_counts is not None and doc_with_counts["unit_count"] >= 2
 
-            # 5. Update, Edit (entity_names precedence & exact stats), Invalidate + Restore, bank_id=None lookups
-            await store.update_memories(
+            para_0 = "Paragraph zero covers stable orbital telemetry calibration in Munich for stage one rockets."
+            para_1 = "Paragraph one covers initial thruster gimbal actuators tested in Stuttgart."
+            para_1_v2 = "Paragraph one covers upgraded thruster gimbal actuators flight-qualified in Bremen."
+            await mem.retain_batch_async(
                 bank_id,
-                [MemoryPatch(unit_id=flat_ids[0], metadata={"reviewed": "yes"}, proof_count_delta=1)],
+                [{"content": f"{para_0}\n\n{para_1}"}],
+                document_id="doc-delta",
+                document_tags=["tag-a", "tag-b"],
+                request_context=rc,
             )
+            chunks_before = await store.list_document_chunks(
+                backend=backend, fq_table=None, bank_id=bank_id, document_id="doc-delta", limit=20, offset=0
+            )
+            assert chunks_before is not None and chunks_before["total"] >= 2
+
+            # Delta re-retain: paragraph 0 unchanged, paragraph 1 edited
+            await mem.retain_batch_async(
+                bank_id,
+                [{"content": f"{para_0}\n\n{para_1_v2}"}],
+                document_id="doc-delta",
+                document_tags=["tag-a"],
+                request_context=rc,
+            )
+            # Shrink document to single brief line + clear tags=[]
+            shrunk_batches = await mem.retain_batch_async(
+                bank_id,
+                [{"content": "Single brief line after shrink."}],
+                document_id="doc-delta",
+                document_tags=[],
+                request_context=rc,
+            )
+            shrunk_uid = shrunk_batches[0][0]
+            chunks_after = await store.list_document_chunks(
+                backend=backend, fq_table=None, bank_id=bank_id, document_id="doc-delta", limit=20, offset=0
+            )
+            assert chunks_after is not None and chunks_after["total"] == 1
+            shrunk_doc = await mem.get_document(document_id="doc-delta", bank_id=bank_id, request_context=rc)
+            assert shrunk_doc is not None and shrunk_doc["tags"] == []
+
+            # 4. Native PostgreSQL Mental Models & Reflect on sharded bank (no custom search_pages needed!)
+            mm = await mem.create_mental_model(
+                bank_id,
+                name="Propulsion Model",
+                source_query="propulsion overview",
+                content="Alice leads propulsion manifold engineering in Munich.",
+                tags=["team:propulsion"],
+                request_context=rc,
+            )
+            assert mm["id"]
+            listed_mms = await mem.list_mental_models(bank_id, request_context=rc)
+            assert any(
+                (item["id"] if isinstance(item, dict) else item.id) == mm["id"]
+                for item in listed_mms.items
+            )
+            reflected = await mem.reflect_async(bank_id, "Who leads propulsion in Munich?", request_context=rc)
+            assert reflected.text is not None
+
+            # 5. Native SQL Edit, Invalidate + Restore, and bank_id=None lookups
             await store.apply_edit(
                 conn=None,
                 fq_table=None,
@@ -514,27 +491,32 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
                 occurred_end=None,
                 event_date=now,
                 mentioned_at=now,
-                entity_ids=["00000000-0000-0000-0000-000000000999"],
-                entity_names=["ExactTurbine"],
-                exact_entity_names=True,
+                entity_ids=None,
             )
-            scanned = await store.scan_memories(conn=None, fq_table=None, bank_id=bank_id, include_edges=True)
+            scanned = await store.scan_memories(conn=None, fq_table=None, bank_id=bank_id, include_edges=False)
             target_mem = next(m for m in scanned.memories if m.unit_id == flat_ids[0])
-            assert target_mem.metadata and target_mem.metadata.get("reviewed") == "yes"
             assert target_mem.text == "Alice redesigned the Munich propulsion manifold."
-            assert len(target_mem.entity_ids) == 1  # ExactTurbine superseded bogus entity_ids
 
-            # Invalidate + restore round-trip + bank_id=None locate/chunk/delete checks
-            assert await store.invalidate_memory(conn=None, fq_table=None, bank_id=bank_id, unit_id=u_c0_v2, reason="stale")
-            assert await store.restore_memory(conn=None, fq_table=None, bank_id=bank_id, unit_id=u_c0_v2) is not None
-            chunk_hit = await store.get_chunk_row(
-                conn=None, fq_table=None, bank_id=None, chunk_id=f"{bank_id}_doc-shrink_0"
+            assert await store.invalidate_memory(
+                conn=None, fq_table=None, bank_id=bank_id, unit_id=shrunk_uid, reason="stale"
             )
+            assert (
+                await store.restore_memory(conn=None, fq_table=None, bank_id=bank_id, unit_id=shrunk_uid)
+                is not None
+            )
+            chunk_id_0 = chunks_after["items"][0]["chunk_id"]
+            chunk_hit = await store.get_chunk_row(conn=None, fq_table=None, bank_id=None, chunk_id=chunk_id_0)
             assert chunk_hit is not None
-            loc_hit = await store.locate_memory(conn=None, fq_table=None, bank_id=None, unit_id=u_c0_v2)
+            loc_hit = await store.locate_memory(conn=None, fq_table=None, bank_id=None, unit_id=shrunk_uid)
             assert loc_hit is not None and loc_hit.bank_id == bank_id
-            deleted_owner = await store.delete_memory(conn=None, ops=None, fq_table=None, bank_id=None, unit_id=u_c0_v2)
-            assert deleted_owner == u_c0_v2
+            locs_many = await store.locate_memories(
+                conn=None, fq_table=None, bank_id=None, unit_ids=[shrunk_uid, flat_ids[0]]
+            )
+            assert {loc.unit_id for loc in locs_many} == {shrunk_uid, flat_ids[0]}
+            deleted_owner = await store.delete_memory(
+                conn=None, ops=None, fq_table=None, bank_id=None, unit_id=shrunk_uid
+            )
+            assert deleted_owner == shrunk_uid
 
             # 6. Export -> Import into a second sharded bank!
             chunks_out = bytearray()
@@ -547,36 +529,48 @@ def test_e2e_sharded_full_lifecycle_recall_consolidation_pages_export_import_dro
                 target_bank_id="sharded-imported-bank",
             )
             assert imported.bank_id == "sharded-imported-bank"
-            imported_rec = await mem.recall_async("sharded-imported-bank", "Munich propulsion", request_context=rc)
+            imported_rec = await mem.recall_async(
+                "sharded-imported-bank", "Munich propulsion", request_context=rc
+            )
             assert len(imported_rec.results) >= 1
 
-            # 7. Delete bank -> drops all 8 shard tables & removes route row!
+            # 7. Clear memories (delete_bank_profile=False) keeps bank & shard tables; full delete drops all 8 shard tables!
             async with backend.acquire() as conn:
                 prefix_before = await conn.fetchval(
                     "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
                     "WHERE tenant_schema = 'public' AND bank_id = $1",
                     bank_id,
                 )
-                assert prefix_before is not None
+                imported_prefix = await conn.fetchval(
+                    "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'public' AND bank_id = 'sharded-imported-bank'"
+                )
+                assert prefix_before is not None and imported_prefix is not None
+
+            await mem.delete_bank("sharded-imported-bank", delete_bank_profile=False, request_context=rc)
+            async with backend.acquire() as conn:
+                counts_cleared = await store.count_memories(
+                    conn=conn, fq_table=None, bank_id="sharded-imported-bank"
+                )
+                assert sum(counts_cleared.values()) == 0
+                still_exists = await conn.fetchval(
+                    "SELECT to_regclass($1)", f'"public"."{imported_prefix}_memory_units"'
+                )
+                assert still_exists is not None
 
             await mem.delete_bank(bank_id, delete_bank_profile=True, request_context=rc)
-
             async with backend.acquire() as conn:
-                route_after = await conn.fetchval(
-                    "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                route_after = await conn.fetchrow(
+                    "SELECT backend, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
                     "WHERE tenant_schema = 'public' AND bank_id = $1",
                     bank_id,
                 )
-                assert route_after is None
-                mu_exists = await conn.fetchval("SELECT to_regclass($1)", f'"public"."{prefix_before}_memory_units"')
+                assert route_after is not None
+                assert route_after["backend"] == "deleted" and route_after["table_prefix"] is None
+                mu_exists = await conn.fetchval(
+                    "SELECT to_regclass($1)", f'"public"."{prefix_before}_memory_units"'
+                )
                 assert mu_exists is None
-                # Verify targeted delete_where(delete_all=True) deletes ONLY memories and leaves documents intact
-                deleted_cnt = await store.delete_where("sharded-imported-bank", DeletePredicate(delete_all=True))
-                assert deleted_cnt >= 1
-                counts_after = await store.count_memories(conn=conn, fq_table=None, bank_id="sharded-imported-bank")
-                assert sum(counts_after.values()) == 0
-                docs_after = await store.list_documents(bank_id="sharded-imported-bank", limit=10)
-                assert docs_after["total"] >= 1
         finally:
             await _cleanup_engine(mem)
 
@@ -594,11 +588,9 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "0")
 
     async def _run() -> None:
-        # Migrate public with default 384-dim + store_owned=False, then test OmhLifecycleBridgeHttpExtension startup
         await asyncio.to_thread(
             run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384, store_owned_memories=False
         )
-        # Provision secondary tenant schema too
         raw = await asyncpg.connect(pg_db_url)
         try:
             await raw.execute('CREATE SCHEMA IF NOT EXISTS "tenant_b"')
@@ -608,8 +600,6 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
             run_migrations_for_schemas, pg_db_url, ["tenant_b"], embedding_dimension=384, store_owned_memories=False
         )
 
-        # Boot MemoryEngine with 768-dim FakeEmbeddings + ASGI app with OmhLifecycleBridgeHttpExtension
-        # so startup hook runs run_migrations_and_sync and reconciles template dimensions.
         from hindsight_api.extensions.tenant import Tenant, TenantContext, TenantExtension
         from hindsight_api.schema_context import _current_schema, get_current_schema
 
@@ -631,7 +621,6 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
             ttl=0.0,
             tenant_extension=_TwoTenantExtension({}),
         )
-        # Allow OmhLifecycleBridgeHttpExtension startup hook to run extension migration & dimension sync.
         mem._run_migrations = True
         try:
             ext = OmhLifecycleBridgeHttpExtension({}, manifests={"pg-bank-sharding": MANIFEST})
@@ -643,7 +632,6 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
                     resp = await client.get("/health")
                     assert resp.status_code == 200
 
-                # Verify multi-tenant same bank_id ("acme-bank") in public and tenant_b via two independent stores!
                 rc = RequestContext(internal=True)
                 t1 = _current_schema.set("public")
                 try:
@@ -672,16 +660,40 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
                 try:
                     t_pub_read = _current_schema.set("public")
                     try:
-                        assert peer_store.store_owned_for("acme-bank") is True
-                        docs_pub = await peer_store.list_documents(bank_id="acme-bank", limit=10)
+                        docs_pub = await peer_store.list_documents_page(
+                            backend=None,
+                            fq_table=None,
+                            bank_id="acme-bank",
+                            search_query=None,
+                            tags=None,
+                            tags_match="any_strict",
+                            tag_groups=None,
+                            time_field=None,
+                            start_date=None,
+                            end_date=None,
+                            limit=10,
+                            offset=0,
+                        )
                         assert docs_pub["total"] == 1 and docs_pub["items"][0]["id"] == "doc-pub"
                     finally:
                         _current_schema.reset(t_pub_read)
 
                     t_read = _current_schema.set("tenant_b")
                     try:
-                        assert peer_store.store_owned_for("acme-bank") is True
-                        docs_b = await peer_store.list_documents(bank_id="acme-bank", limit=10)
+                        docs_b = await peer_store.list_documents_page(
+                            backend=None,
+                            fq_table=None,
+                            bank_id="acme-bank",
+                            search_query=None,
+                            tags=None,
+                            tags_match="any_strict",
+                            tag_groups=None,
+                            time_field=None,
+                            start_date=None,
+                            end_date=None,
+                            limit=10,
+                            offset=0,
+                        )
                         assert docs_b["total"] == 1 and docs_b["items"][0]["id"] == "doc-tb"
                     finally:
                         _current_schema.reset(t_read)
@@ -693,13 +705,14 @@ def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
     asyncio.run(_run())
 
 
-def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
-    pg_db_url: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolidation_reconcile(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cover chunk-preserve upsert, replace_keep_chunk_ids, engine dim precedence, ensure cache, list_banks_by_write, and ANN log."""
+    """Cover engine dim precedence, opt-in ensure cache, all-sharded list_banks_by_write paging, and MaintenanceRunner reconcile."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "30")
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
 
     async def _run() -> None:
         # Shared public.memory_units starts at 384, while running engine uses 768!
@@ -726,7 +739,6 @@ def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
             await mem.ensure_bank_profile(unwritten_bank, request_context=rc)
 
             # 1) ensure_bank_storage honored engine.embeddings.dimension (768), NOT shared table 384!
-            #    Also verify config fallback when _context is None (e.g. worker without HttpExtension).
             from hindsight_api.config import clear_config_cache
 
             monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "openai")
@@ -740,9 +752,10 @@ def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
                 monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", raising=False)
                 monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS", raising=False)
                 clear_config_cache()
+
             backend = await mem._get_backend()
             async with backend.acquire() as conn:
-                fq, route = await store._fq_and_route(bank_id, conn=conn)
+                route = await store._resolve_route(bank_id, conn_or_pool=conn)
                 assert route is not None and route.is_sharded
                 shard_dim = await conn.fetchval(
                     """
@@ -755,7 +768,7 @@ def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
                 )
                 assert shard_dim == 768
 
-            # 2) ensure_bank_storage per-bank cache short-circuits repeat calls AND cold shard check skips provision_bank_tables
+            # 2) Opt-in TTL=30 ensure_bank_storage cache short-circuits repeat calls AND cold shard check skips provision_bank_tables
             provision_calls = 0
             import pg_bank_sharding.memories as mem_mod
 
@@ -773,167 +786,136 @@ def test_e2e_regression_put_document_replace_keep_dim_cache_and_list_banks(
             assert provision_calls == 0
             monkeypatch.undo()
 
-            # 3) put_document must preserve existing memory_units on append/update and clean trailing shrunk chunks
-            doc_id = "doc-upsert"
-            c0 = build_chunk_id(bank_id, doc_id, 0)
-            c1 = build_chunk_id(bank_id, doc_id, 1)
-            await store.put_document(
-                bank_id=bank_id,
-                document_id=doc_id,
-                content_hash="h1",
-                original_text="chunk0\nchunk1",
-                chunk_texts=["chunk0 text", "chunk1 text"],
-            )
-            e0 = (await mem.embeddings.encode(["Fact in chunk zero"]))[0]
-            e1 = (await mem.embeddings.encode(["Fact in chunk one"]))[0]
-            res = await store.retain(
+            # 3) Write a memory to reg-bank-written and verify list_banks(limit=...) + list_banks_among ordering & counts
+            await mem.retain_batch_async(
                 bank_id,
-                [str(uuid.uuid4()), str(uuid.uuid4())],
-                [
-                    ProcessedFact(
-                        fact_text="Fact in chunk zero",
-                        fact_type="world",
-                        embedding=e0,
-                        occurred_start=None,
-                        occurred_end=None,
-                        mentioned_at=None,
-                        context="",
-                        metadata={},
-                        chunk_id=c0,
-                    ),
-                    ProcessedFact(
-                        fact_text="Fact in chunk one",
-                        fact_type="world",
-                        embedding=e1,
-                        occurred_start=None,
-                        occurred_end=None,
-                        mentioned_at=None,
-                        context="",
-                        metadata={},
-                        chunk_id=c1,
-                    ),
-                ],
-                document_id=doc_id,
+                [{"content": "Fact written to sharded bank for write ordering and reconcile."}],
+                document_id="doc-written",
+                request_context=rc,
             )
-            assert len(res["unit_ids"]) == 2
+            paged = await mem.list_banks(limit=10, offset=0, request_context=rc)
+            paged_ids = [b["bank_id"] for b in paged["banks"]]
+            assert paged_ids[0] == bank_id and unwritten_bank in paged_ids
+            paged_by_id = {b["bank_id"]: b for b in paged["banks"]}
+            assert paged_by_id[bank_id]["fact_count"] >= 1
+            assert paged_by_id[unwritten_bank]["fact_count"] == 0
 
-            # Append a 3rd chunk via put_document -> c0/c1 memory_units MUST survive!
-            await store.put_document(
-                bank_id=bank_id,
-                document_id=doc_id,
-                content_hash="h2",
-                original_text="chunk0\nchunk1\nchunk2",
-                chunk_texts=["chunk0 text", "chunk1 text", "chunk2 text"],
+            from hindsight_api.engine.retain.bank_utils import _bank_rows
+
+            page_rows = await _bank_rows(backend, [bank_id, unwritten_bank])
+            assert len(page_rows) == 2 and page_rows[0]["last_write_at"] is not None
+
+            # 4) MaintenanceLoop._run_reconcile schedules sharded banks once auto-consolidation is enabled
+            await mem.update_bank_config(
+                bank_id, {"enable_auto_consolidation": True}, request_context=rc
             )
+            runner = MaintenanceLoop(mem)
+            await runner._run_reconcile()
             async with backend.acquire() as conn:
-                surviving = await conn.fetchval(
-                    f"SELECT COUNT(*) FROM {fq('memory_units')} WHERE bank_id = $1 AND document_id = $2",
-                    bank_id,
-                    doc_id,
-                )
-                assert int(surviving) == 2
+                counts_post_reconcile = await store.count_memories(conn=conn, fq_table=None, bank_id=bank_id)
+                assert counts_post_reconcile.get("observation", 0) >= 1
 
-            # 4) replace_keep_chunk_ids keeps c1's newly updated chunk row (`delete_chunks=False`)
-            await store.retain(
-                bank_id,
-                [str(uuid.uuid4())],
-                [
-                    ProcessedFact(
-                        fact_text="Updated fact in chunk one",
-                        fact_type="world",
-                        embedding=e1,
-                        occurred_start=None,
-                        occurred_end=None,
-                        mentioned_at=None,
-                        context="",
-                        metadata={},
-                        chunk_id=c1,
-                    )
-                ],
-                document_id=doc_id,
-                replace_keep_chunk_ids=[c0],
+            # 5) Cross-replica deleted sharded bank with warm bank_info_cache + TTL=30 surfaces 404, and idempotent/partial delete_bank succeeds
+            from pg_bank_sharding.ddl import drop_bank_tables
+
+            gone_bank = "gone-shard-bank"
+            await mem.retain_batch_async(
+                gone_bank,
+                [{"content": "Ephemeral sharded fact deleted by peer replica."}],
+                document_id="doc-gone",
+                request_context=rc,
             )
+            await mem.get_bank_profile(gone_bank, request_context=rc)  # warm bank_info_cache
+            gone_route = await store._resolve_route(gone_bank, schema="public")
+            assert gone_route is not None and gone_route.table_prefix is not None
+
+            peer_conn = await asyncpg.connect(pg_db_url)
+            try:
+                await drop_bank_tables(peer_conn, "public", gone_route.table_prefix)
+                await peer_conn.execute('DELETE FROM "public"."banks" WHERE bank_id = $1', gone_bank)
+                await peer_conn.execute(
+                    "UPDATE _omh_pg_bank_sharding.bank_storage_routes "
+                    "SET backend = 'deleted', table_prefix = NULL "
+                    "WHERE tenant_schema = 'public' AND bank_id = $1",
+                    gone_bank,
+                )
+                # Also seed a partially provisioned sharded bank (route exists, <prefix>_* tables absent)
+                await peer_conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1)', "partial-shard-bank")
+                await peer_conn.execute(
+                    "INSERT INTO _omh_pg_bank_sharding.bank_storage_routes "
+                    "(tenant_schema, bank_id, backend, table_prefix) "
+                    "VALUES ('public', 'partial-shard-bank', 'sharded', 'bank_deadbeef')"
+                )
+                await peer_conn.execute(
+                    "INSERT INTO public.attachments "
+                    "(bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind, filename) "
+                    "VALUES ('partial-shard-bank', 'doc-p', 'h1', 's1', 'text/plain', 4, 'tenants/partial-shard-bank/a.txt', 'file', 'a.txt')"
+                )
+            finally:
+                await peer_conn.close()
+
+            with pytest.raises(OperationValidationError) as gone_doc_exc:
+                await mem.list_documents(gone_bank, limit=10, offset=0, request_context=rc)
+            assert gone_doc_exc.value.status_code == 404
+            store._route_store.cache.put(gone_route)  # re-warm route cache to also test recall path
+            await mem.ensure_bank_profile(gone_bank, request_context=rc)  # re-warm then drop bank row again
+            peer_conn2 = await asyncpg.connect(pg_db_url)
+            try:
+                await drop_bank_tables(peer_conn2, "public", gone_route.table_prefix)
+                if (new_r := await store._resolve_route(gone_bank, schema="public", use_cache=False)) and new_r.table_prefix:
+                    await drop_bank_tables(peer_conn2, "public", new_r.table_prefix)
+                    store._route_store.cache.put(new_r)
+                await peer_conn2.execute('DELETE FROM "public"."banks" WHERE bank_id = $1', gone_bank)
+                await peer_conn2.execute(
+                    "UPDATE _omh_pg_bank_sharding.bank_storage_routes SET backend = 'deleted', table_prefix = NULL "
+                    "WHERE tenant_schema = 'public' AND bank_id = $1",
+                    gone_bank,
+                )
+            finally:
+                await peer_conn2.close()
+            with pytest.raises(OperationValidationError) as gone_rec_exc:
+                await mem.recall_async(gone_bank, "Ephemeral", request_context=rc)
+            assert gone_rec_exc.value.status_code == 404
+
+            # Repeating delete_bank on already-deleted bank (warm route cache) and partially provisioned bank succeeds cleanly
+            store._route_store.cache.put(gone_route)
+            await mem.delete_bank(gone_bank, delete_bank_profile=True, request_context=rc)
+
+            listed_with_partial = await mem.list_banks(limit=20, offset=0, request_context=rc)
+            assert any(b["bank_id"] == "partial-shard-bank" for b in listed_with_partial["banks"])
+            assert store.backend_name_for(unwritten_bank) == "pg_bank_sharding:sharded"
+            assert store.backend_name_for("partial-shard-bank") == "postgres"
+            assert await store.locate_memory(conn=None, fq_table=None, bank_id=None, unit_id=str(uuid.uuid4())) is None
+            assert await store.locate_memories(conn=None, fq_table=None, bank_id=None, unit_ids=[str(uuid.uuid4())]) == []
+            await mem.delete_bank("partial-shard-bank", fact_type="world", request_context=rc)
+            await mem.delete_bank("partial-shard-bank", delete_bank_profile=True, request_context=rc)
             async with backend.acquire() as conn:
-                texts = await conn.fetch(
-                    f"SELECT text, chunk_id FROM {fq('memory_units')} WHERE bank_id = $1 AND document_id = $2 ORDER BY text",
-                    bank_id,
-                    doc_id,
+                rem_att = await conn.fetchval(
+                    "SELECT COUNT(*) FROM public.attachments WHERE bank_id = 'partial-shard-bank'"
                 )
-                assert [(r["text"], r["chunk_id"]) for r in texts] == [
-                    ("Fact in chunk zero", c0),
-                    ("Updated fact in chunk one", c1),
-                ]
-
-            # Shrinking chunk_texts via put_document cleanly removes trailing chunks (>= len) and their units
-            await store.put_document(
-                bank_id=bank_id,
-                document_id=doc_id,
-                content_hash="h3",
-                original_text="chunk0",
-                chunk_texts=["chunk0 text"],
-            )
-            async with backend.acquire() as conn:
-                chunk_cnt = await conn.fetchval(
-                    f"SELECT COUNT(*) FROM {fq('chunks')} WHERE bank_id = $1 AND document_id = $2",
-                    bank_id,
-                    doc_id,
+                p_backend = await conn.fetchval(
+                    "SELECT backend FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'public' AND bank_id = 'partial-shard-bank'"
                 )
-                unit_cnt = await conn.fetchval(
-                    f"SELECT COUNT(*) FROM {fq('memory_units')} WHERE bank_id = $1 AND document_id = $2",
-                    bank_id,
-                    doc_id,
-                )
-                assert int(chunk_cnt) == 1 and int(unit_cnt) == 1
-
-            # 5) list_banks_by_write includes unwritten sharded banks and last_write_at_many returns written banks
-            page = await store.list_banks_by_write(limit=10)
-            listed_ids = {entry.bank_id for entry in page.banks}
-            assert {bank_id, unwritten_bank}.issubset(listed_ids)
-            write_times = await store.last_write_at_many(bank_ids=[bank_id, unwritten_bank])
-            assert bank_id in write_times and unwritten_bank not in write_times
-
-            # 6) Semantic ANN link computation failure logs warning instead of silently swallowing
-            from pg_bank_sharding import _pg_sharded
-
-            async def _boom(*args, **kwargs):
-                raise RuntimeError("simulated ann failure")
-
-            monkeypatch.setattr(_pg_sharded.links, "compute_semantic_links_ann", _boom)
-            with caplog.at_level("WARNING"):
-                await store.retain(
-                    bank_id,
-                    [str(uuid.uuid4())],
-                    [
-                        ProcessedFact(
-                            fact_text="Log check fact",
-                            fact_type="world",
-                            embedding=e0,
-                            occurred_start=None,
-                            occurred_end=None,
-                            mentioned_at=None,
-                            context="",
-                            metadata={},
-                            chunk_id=c0,
-                        )
-                    ],
-                    document_id=doc_id,
-                )
-            assert any("Failed to precompute sharded semantic ANN links" in rec.message for rec in caplog.records)
+                assert rem_att == 0 and p_backend == "deleted"
         finally:
             await _cleanup_engine(mem)
 
     asyncio.run(_run())
 
 
-def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Covers deleted shared-bank re-creation, dim mismatch 503, commit chunk shrink cleanup, and batched stats/listing."""
+def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_503(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers deleted shared-bank reuse (TTL=0 vs TTL>0), tombstone safety, attachments, and dim mismatch 503."""
     from hindsight_api.config import clear_config_cache
+    from hindsight_api.engine.embeddings import is_embedding_model_mismatch
     from hindsight_api.engine.memories.base import StoreWriteUnavailable
+    from hindsight_api.engine.retain.attachment_store import reclaim_unreferenced_attachments
+    from hindsight_api.engine.storage import create_file_storage
 
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
     monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_RETAIN_CHUNK_SIZE", "120")
-    monkeypatch.setenv("HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS", "500")
     clear_config_cache()
 
     async def _run() -> None:
@@ -946,39 +928,56 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
         )
         rc = RequestContext(internal=True)
 
-        # 0. Phase-1 Choice B: deleted 'shared' route stays 'shared' on same-id recreation (no cross-worker split-brain)
-        mem_none = await _make_engine(pg_db_url, mode="none", dim=384)
+        # 0a. Default TTL=0: deleting a 'shared' bank removes its route so recreating under mode=all_new shards it!
+        mem_none = await _make_engine(pg_db_url, mode="none", dim=384, ttl=0.0)
         get_memories().set_context(mem_none._ext_ctx)
         try:
-            await mem_none.ensure_bank_profile("recreate-shared-bank", request_context=rc)
-            assert get_memories().store_owned_for("recreate-shared-bank") is False
-            await mem_none.delete_bank("recreate-shared-bank", request_context=rc)
+            await mem_none.ensure_bank_profile("recreate-ttl0-bank", request_context=rc)
+            await mem_none.delete_bank("recreate-ttl0-bank", request_context=rc)
         finally:
             await _cleanup_engine(mem_none)
 
-        # 1. Deleted sharded bank leaves a 'deleted' tombstone so concurrent bank row creation cannot lock it to 'shared'
-        mem = await _make_engine(pg_db_url, mode="all_new", dim=384)
+        # 0b. Opt-in TTL=30: deleting a 'shared' bank keeps its 'shared' route to prevent cross-pod split-brain!
+        mem_none_ttl30 = await _make_engine(pg_db_url, mode="none", dim=384, ttl=30.0)
+        get_memories().set_context(mem_none_ttl30._ext_ctx)
+        try:
+            await mem_none_ttl30.ensure_bank_profile("recreate-ttl30-bank", request_context=rc)
+            await mem_none_ttl30.delete_bank("recreate-ttl30-bank", request_context=rc)
+        finally:
+            await _cleanup_engine(mem_none_ttl30)
+
+        mem = await _make_engine(pg_db_url, mode="all_new", dim=384, ttl=0.0)
         get_memories().set_context(mem._ext_ctx)
         try:
+            store = get_memories()
+            assert isinstance(store, ShardedPostgresMemories)
+
             await mem.retain_batch_async(
-                "recreate-shared-bank",
-                [{"content": "Deleted shared bank recreated in Phase 1 remains safely routed to shared."}],
-                document_id="doc-recreate-shared",
+                "recreate-ttl0-bank",
+                [{"content": "Deleted shared bank under TTL=0 re-shards cleanly on recreate."}],
+                document_id="doc-ttl0",
                 request_context=rc,
             )
-            assert get_memories().store_owned_for("recreate-shared-bank") is False
+            await mem.retain_batch_async(
+                "recreate-ttl30-bank",
+                [{"content": "Deleted shared bank under TTL=30 stays shared on recreate."}],
+                document_id="doc-ttl30",
+                request_context=rc,
+            )
+            backend = await mem._get_backend()
+            async with backend.acquire() as conn:
+                assert await store.is_sharded_on_conn(conn, "public", "recreate-ttl0-bank") is True
+                assert await store.is_sharded_on_conn(conn, "public", "recreate-ttl30-bank") is False
 
+            # 1. Deleted sharded bank leaves a 'deleted' tombstone so concurrent bank row creation cannot lock it to 'shared'
             await mem.retain_batch_async(
                 "tombstone-bank",
                 [{"content": "Initial sharded bank before deletion."}],
                 document_id="doc-before-del",
                 request_context=rc,
             )
-            store = get_memories()
-            assert store.store_owned_for("tombstone-bank") is True
             await mem.delete_bank("tombstone-bank", request_context=rc)
 
-            # Simulate a stale worker inserting into `public.banks` while cache hadn't noticed deletion yet
             conn = await asyncpg.connect(pg_db_url)
             try:
                 backend_val = await conn.fetchval(
@@ -994,154 +993,44 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
             finally:
                 await conn.close()
 
-            # Recreating/writing must allocate a fresh shard rather than pinning tombstone-bank to 'shared'
-            store._ensured_banks.clear()
             await mem.retain_batch_async(
                 "tombstone-bank",
                 [{"content": "Recreated sharded bank stays sharded despite pre-existing banks row."}],
                 document_id="doc-recreated",
                 request_context=rc,
             )
-            assert store.store_owned_for("tombstone-bank") is True
+            async with backend.acquire() as conn:
+                assert await store.is_sharded_on_conn(conn, "public", "tombstone-bank") is True
 
-            # Verify direct store.retain() succeeds on a 1-connection pool without self-deadlocking
-            from hindsight_api.engine.db.postgresql import PostgreSQLBackend
-            from hindsight_api.engine.retain.types import ProcessedFact
-
-            pool1 = PostgreSQLBackend()
-            await pool1.initialize(pg_db_url, min_size=1, max_size=1, statement_cache_size=0)
-            prev_backend = store._core_backend
-            prev_owns = store._owns_core_backend
-            store._core_backend = pool1
-            store._owns_core_backend = False
+            # 2. Unreferenced attachment sweep reads <prefix>_documents via read_document_base cleanly
+            pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
             try:
-                direct_res = await store.retain(
-                    "tombstone-bank",
-                    [str(uuid.uuid4())],
-                    [
-                        ProcessedFact(
-                            fact_text="Single-pool retain without nested ann_conn deadlock.",
-                            fact_type="world",
-                            embedding=[0.01] * 384,
-                            occurred_start=None,
-                            occurred_end=None,
-                            mentioned_at=None,
-                            context="",
-                            metadata={},
-                        )
-                    ],
-                    document_id="doc-recreated",
-                )
-                assert len(direct_res["unit_ids"]) == 1
+                file_storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
+                await file_storage.store(file_data=b"orphan-bytes", key="public/tombstone-bank/orphan.png")
+                async with backend.acquire() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO public.attachments
+                            (bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind, filename, created_at)
+                        VALUES ('tombstone-bank', 'doc-recreated', 'sha256-orph1', 'orph1', 'image/png', 12, 'public/tombstone-bank/orphan.png', 'image', 'orphan.png', '2020-01-01T00:00:00Z'::timestamptz)
+                        """
+                    )
+                    reclaimed = await reclaim_unreferenced_attachments(
+                        conn,
+                        file_storage,
+                        store,
+                        "tombstone-bank",
+                        created_after=datetime(1970, 1, 1, tzinfo=UTC),
+                        created_before=datetime(2025, 1, 1, tzinfo=UTC),
+                    )
+                    assert reclaimed == 1
             finally:
-                store._core_backend = prev_backend
-                store._owns_core_backend = prev_owns
-                await pool1.shutdown()
-
-            # 2. Shrinking chunk count on commit() deletes stale chunks via _delete_units_for_chunks cleanly
-            long_text = " ".join(f"Paragraph sentence number {i} discusses distinct orbital telemetry." for i in range(25))
-            await mem.retain_batch_async(
-                "shrink-bank",
-                [{"content": long_text}],
-                document_id="doc-shrink",
-                request_context=rc,
-            )
-            shrink_prefix = store._route_store.get_route_sync("public", "shrink-bank").table_prefix
-            assert shrink_prefix is not None
-            conn = await asyncpg.connect(pg_db_url)
-            try:
-                initial_chunks = await conn.fetchval(
-                    f'SELECT COUNT(*) FROM "public"."{shrink_prefix}_chunks" WHERE document_id = $1',
-                    "doc-shrink",
-                )
-                assert int(initial_chunks or 0) >= 2
-            finally:
-                await conn.close()
-
-            await mem.retain_batch_async(
-                "shrink-bank",
-                [{"content": "Single brief line after replace."}],
-                document_id="doc-shrink",
-                request_context=rc,
-            )
-            conn = await asyncpg.connect(pg_db_url)
-            try:
-                final_chunks = await conn.fetchval(
-                    f'SELECT COUNT(*) FROM "public"."{shrink_prefix}_chunks" WHERE document_id = $1',
-                    "doc-shrink",
-                )
-                orphan_units = await conn.fetchval(
-                    f'SELECT COUNT(*) FROM "public"."{shrink_prefix}_memory_units" u '
-                    f'WHERE u.document_id = $1 AND u.chunk_id IS NOT NULL '
-                    f'AND NOT EXISTS (SELECT 1 FROM "public"."{shrink_prefix}_chunks" c WHERE c.chunk_id = u.chunk_id)',
-                    "doc-shrink",
-                )
-                assert int(final_chunks or 0) == 1
-                assert int(orphan_units or 0) == 0
-            finally:
-                await conn.close()
-
-            # 2b. Re-ingesting/appending preserves file metadata AND attachment_filenames via put_document & RetainSession
-            from hindsight_api.engine.memories.base import (
-                RetainDocumentPart,
-                document_attachment_filenames,
-                document_record_metadata,
-            )
-
-            await store.put_document(
-                bank_id="tombstone-bank",
-                document_id="doc-file-meta",
-                content_hash="hash-file-1",
-                original_text="Initial upload body.",
-                chunk_texts=["Initial upload body."],
-                metadata={
-                    **document_record_metadata({"context": "upload-ctx"}, {"att1": "diagram.png"}),
-                    "file_storage_key": "files/upload.pdf",
-                },
-                file_original_name="report.pdf",
-                file_content_type="application/pdf",
-            )
-            await store.put_document(
-                bank_id="tombstone-bank",
-                document_id="doc-file-meta",
-                content_hash="hash-file-2",
-                original_text="Appended upload body.",
-                chunk_texts=["Appended upload body."],
-                metadata=document_record_metadata({"context": "upload-ctx"}, {"att1": "diagram.png"}),
-                file_original_name="",
-                file_content_type="",
-            )
-            preserved_doc = await store.get_document_record(bank_id="tombstone-bank", document_id="doc-file-meta")
-            assert preserved_doc is not None
-            assert preserved_doc["file_storage_key"] == "files/upload.pdf"
-            assert preserved_doc["file_original_name"] == "report.pdf"
-            assert preserved_doc["file_content_type"] == "application/pdf"
-            assert document_attachment_filenames(preserved_doc) == {"att1": "diagram.png"}
-            assert "__omh_attachment_filenames" not in str(preserved_doc.get("retain_params") or "")
-
-            from hindsight_api.config import get_config
-
-            sess = await store.begin_retain(bank_id="tombstone-bank", config=get_config())
-            await sess.add(
-                RetainDocumentPart(
-                    document_id="doc-sess-att",
-                    document_body="Session attachment doc.",
-                    content_hash="hash-sess-1",
-                    chunk_offset=0,
-                    chunk_texts=["Session attachment doc."],
-                    metadata=document_record_metadata(None, {"att2": "chart.webp"}),
-                )
-            )
-            await sess.commit()
-            sess_doc = await store.get_document_record(bank_id="tombstone-bank", document_id="doc-sess-att")
-            assert sess_doc is not None
-            assert sess_doc["retain_params"] is None
-            assert document_attachment_filenames(sess_doc) == {"att2": "chart.webp"}
+                await pool.close()
         finally:
             await _cleanup_engine(mem)
 
         # 3. Populated shard dimension mismatch raises StoreWriteUnavailable (HTTP 503), not raw RuntimeError (500)
-        mem_768 = await _make_engine(pg_db_url, mode="all_new", dim=768)
+        mem_768 = await _make_engine(pg_db_url, mode="all_new", dim=768, ttl=0.0)
         get_memories().set_context(mem_768._ext_ctx)
         try:
             with pytest.raises(StoreWriteUnavailable) as exc_info:
@@ -1152,6 +1041,8 @@ def test_e2e_review_round2_regressions(pg_db_url: str, monkeypatch: pytest.Monke
                     request_context=rc,
                 )
             assert exc_info.value.retry_after == 30
+            assert "Cannot resize" in str(exc_info.value)
+            assert is_embedding_model_mismatch(exc_info.value)
         finally:
             await _cleanup_engine(mem_768)
 

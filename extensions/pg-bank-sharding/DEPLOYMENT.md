@@ -32,7 +32,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `all_new` | Routing policy for **newly created** banks only: `all_new` (shard every new bank), `none` (keep all new banks on shared tables), or `allowlist` (shard only new banks in allowlisted tenant schemas). Changing this flag **never** moves existing banks. |
 | `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | Comma-separated PostgreSQL tenant schema names enabled for sharding when `EXT_PG_BANK_SHARDING_MODE=allowlist` (for example, `tenant_acme,tenant_beta`). |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `30.0` | In-process `(tenant_schema, bank_id)` route cache TTL in seconds (`<= 0` disables cross-request caching and falls back to synchronous lookup on miss). |
+| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0.0` | Optional in-process `(tenant_schema, bank_id)` route cache TTL in seconds (`0.0` disables cross-request caching and queries the active async connection directly with per-checkout deduplication; set `> 0` only on high-RTT WAN links). |
 | `EXT_PG_BANK_SHARDING_DATABASE_URL` | Unset (uses primary PG) | Optional PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes`. |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | Unset | Optional high-privilege/direct PostgreSQL URL used when running `_omh_pg_bank_sharding` Alembic migrations (`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`). |
 
@@ -49,11 +49,10 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
    - Outside Docker, prefix commands with `omh-bootstrap` (for example, `omh-bootstrap hindsight-api` or `omh-bootstrap omh-worker`).
 2. **Startup Migration Ordering**:
    - `OmhLifecycleBridgeHttpExtension` runs `pg_bank_sharding.upgrade:run_migrations_and_sync` during `hindsight-api` startup (creating `_omh_pg_bank_sharding.bank_storage_routes`, reconciling embedding dimensions on empty core templates / `mental_models` indexes, and template-diff syncing existing `<prefix>_*` shard tables).
-   - Standalone `hindsight-worker` does **not** load `HttpExtension`. In production, run a pre-deploy migration (`hindsight-admin run-db-migration`) or ensure `hindsight-api` initializes before workers process traffic. (If a worker briefly starts before `_omh_pg_bank_sharding.bank_storage_routes` exists, `RouteStore` catches `UndefinedTableError` and treats banks as `shared` until the table is created.)
-3. **Multi-Replica Cache Consistency Note**:
-   - Because Phase 1 caches `(tenant_schema, bank_id)` routes in memory for `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` (`30.0s` default):
-     - Committed `'shared'` banks remain `'shared'` even after deletion/recreation so sibling replicas with warm cache never split writes.
-     - After deleting a `'sharded'` bank, wait past the cache TTL before recreating the exact same `bank_id` across multi-pod deployments (or use fresh `bank_id`s).
+   - Standalone `hindsight-worker` does **not** load `HttpExtension`. In production, run a pre-deploy migration (`hindsight-admin run-db-migration`) or ensure `hindsight-api` initializes before workers process traffic. (If a worker briefly starts before `_omh_pg_bank_sharding.bank_storage_routes` exists, `RouteStore` probes `to_regclass` safely without aborting open transactions and treats banks as `shared` until the table is created.)
+3. **Multi-Replica Routing Consistency**:
+   - With the default `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0`, route lookups execute directly on the active PostgreSQL connection (memoized per checkout), so there is **no cross-replica route staleness window** and deleted `'shared'` or `'sharded'` `bank_id`s can be reused immediately according to the active sharding policy.
+   - If you explicitly opt into `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0` for high-RTT links: committed `'shared'` routes remain pinned across deletion/recreation to prevent cross-replica split-brain, and after deleting a `'sharded'` bank you should wait past the TTL window before recreating the same `bank_id`.
 
 ## 4. Database Upgrades, Backups & Admin CLI Operations
 

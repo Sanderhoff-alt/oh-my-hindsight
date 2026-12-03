@@ -237,18 +237,23 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
                 document_id="shard-doc",
                 request_context=rc,
             )
+            await mem_sharded.ensure_bank_profile("empty-shard-reembed", request_context=rc)
             async with (await mem_sharded._get_backend()).acquire() as conn:
                 prefix = await conn.fetchval(
                     "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
                     "WHERE tenant_schema = 'public' AND bank_id = 'shard-old-id'"
                 )
-            return str(prefix), "shard-old-id"
+                empty_prefix = await conn.fetchval(
+                    "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes "
+                    "WHERE tenant_schema = 'public' AND bank_id = 'empty-shard-reembed'"
+                )
+            return str(prefix), str(empty_prefix)
         finally:
             await get_memories().shutdown()
             await mem_sharded.close()
             set_memories(None)
 
-    shard_prefix, _ = asyncio.run(_seed_banks())
+    shard_prefix, empty_shard_prefix = asyncio.run(_seed_banks())
 
     # 5. Now that a sharded bank exists, backup AND restore via wrapper are blocked cleanly
     blocked_backup = subprocess.run(
@@ -329,6 +334,16 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
     )
     assert shared_rename.returncode == 0, shared_rename.stderr
 
+    # repair-bank --all via wrapper succeeds on mixed schema without adding partial indexes for sharded banks
+    repair_proc = subprocess.run(
+        [str(WRAPPER_PATH), "repair-bank", "--all", "--schema", "public"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert repair_proc.returncode == 0, repair_proc.stderr
+
     # 7. Online reembed from 384 -> 768 dims re-embeds BOTH core and sharded tables + --finish via wrapper
     monkeypatch.setattr("pg_bank_sharding.cli.create_embeddings_from_env", lambda: _HashEmbeddings(768))
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
@@ -338,6 +353,50 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
     assert len(res_swap) == 1
     assert res_swap[0].status == "swapped"
     assert res_swap[0].rows_embedded >= 2  # at least 1 shared + 1 sharded row re-embedded
+
+    # Active reembed guard on empty swapped shard: stale 384-dim store under TTL=0 must NOT revert
+    # embedding dimension, and re-running reembed repairs any manually mismatched empty shard.
+    async def _verify_active_reembed_empty_shard_guard() -> None:
+        from pg_bank_sharding.ddl import get_column_vector_dimension
+
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "0")
+        monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "openai")
+        monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS", "384")
+        clear_config_cache()
+        stale_store = ShardedPostgresMemories()
+        stale_store._core_dsn = pg_db_url
+        try:
+            await stale_store.ensure_bank_storage("empty-shard-reembed")
+        finally:
+            await stale_store.shutdown()
+            monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", raising=False)
+            monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS", raising=False)
+            clear_config_cache()
+
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            assert (
+                await get_column_vector_dimension(conn, "public", f"{empty_shard_prefix}_memory_units")
+                == 768
+            )
+            await conn.execute(
+                f'ALTER TABLE "public"."{empty_shard_prefix}_memory_units" '
+                "ALTER COLUMN embedding TYPE vector(384)"
+            )
+        finally:
+            await conn.close()
+
+        await run_sharded_reembed(pg_db_url, ["public"], finish=False)
+        conn = await asyncpg.connect(pg_db_url)
+        try:
+            assert (
+                await get_column_vector_dimension(conn, "public", f"{empty_shard_prefix}_memory_units")
+                == 768
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(_verify_active_reembed_empty_shard_guard())
 
     finish_proc = subprocess.run(
         [str(WRAPPER_PATH), "reembed", "--schema", "public", "--finish"],
@@ -352,7 +411,12 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
     async def _verify_reembed_768() -> None:
         conn = await asyncpg.connect(pg_db_url)
         try:
-            for tbl_name in ("memory_units", "mental_models", f"{shard_prefix}_memory_units"):
+            for tbl_name in (
+                "memory_units",
+                "mental_models",
+                f"{shard_prefix}_memory_units",
+                f"{empty_shard_prefix}_memory_units",
+            ):
                 dim_val = await conn.fetchval(
                     """
                     SELECT a.atttypmod FROM pg_attribute a
@@ -660,8 +724,9 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                 request_context=rc,
             )
             store = get_memories()
-            prefix = store._route_store.get_route_sync("public", "stray-shard-bank").table_prefix
-            assert prefix is not None
+            route = await store._resolve_route("stray-shard-bank", schema="public", use_cache=False)
+            assert route is not None and route.table_prefix is not None
+            prefix = route.table_prefix
         finally:
             await get_memories().shutdown()
             await mem.close()
@@ -761,5 +826,72 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                 await conn.close()
 
         asyncio.run(_verify_unrouted_rename_clears_tombstone())
+
+        # TTL > 0 negative-cache hit on target bank_id must NOT lose sharded stored files on rename,
+        # and repeated asyncio.run(run_sharded_rename_bank(...)) with EXT_PG_BANK_SHARDING_DATABASE_URL
+        # must cleanly close scoped _route_pool without "Event loop is closed".
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "30")
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", pg_db_url)
+        clear_config_cache()
+        live_store = ShardedPostgresMemories()
+        live_store._core_dsn = pg_db_url
+        set_memories(live_store)
+        try:
+            from hindsight_api.engine.storage import bank_storage_prefix, create_file_storage
+
+            async def _seed_file_and_prime_negative_cache() -> None:
+                pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
+                try:
+                    storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
+                    old_key = f"{bank_storage_prefix('stray-shard-bank', 'public')}spec.pdf"
+                    await storage.store(file_data=b"sharded-pdf-bytes", key=old_key)
+                finally:
+                    await pool.close()
+                conn = await asyncpg.connect(pg_db_url)
+                try:
+                    await conn.execute(
+                        f'UPDATE "public"."{prefix}_documents" SET file_storage_key = $1 WHERE id = $2 AND bank_id = $3',
+                        f"{bank_storage_prefix('stray-shard-bank', 'public')}spec.pdf",
+                        "doc-1",
+                        "stray-shard-bank",
+                    )
+                finally:
+                    await conn.close()
+                # Populate live_store's negative cache for 'renamed-with-files' on this loop, then close its pool cleanly
+                assert await live_store._resolve_route("renamed-with-files", schema="public", use_cache=True) is None
+                if live_store._route_pool is not None:
+                    await live_store._route_pool.close()
+                    live_store._route_pool = None
+
+            asyncio.run(_seed_file_and_prime_negative_cache())
+
+            asyncio.run(
+                run_sharded_rename_bank(pg_db_url, "public", "stray-shard-bank", "renamed-with-files", dry_run=False)
+            )
+            asyncio.run(
+                run_sharded_rename_bank(pg_db_url, "public", "renamed-with-files", "renamed-loop-2", dry_run=False)
+            )
+
+            async def _verify_surviving_file() -> None:
+                pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
+                try:
+                    storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
+                    expected_key = f"{bank_storage_prefix('renamed-loop-2', 'public')}spec.pdf"
+                    assert await storage.retrieve(expected_key) == b"sharded-pdf-bytes"
+                finally:
+                    await pool.close()
+                hit, cached = live_store._route_store.cache.get_entry("public", "renamed-with-files")
+                assert not hit or cached is None
+                resolved = await live_store._resolve_route("renamed-loop-2", schema="public", use_cache=True)
+                assert resolved is not None and resolved.is_sharded
+                await live_store.shutdown()
+
+            asyncio.run(_verify_surviving_file())
+        finally:
+            try:
+                asyncio.run(live_store.shutdown())
+            finally:
+                set_memories(None)
+                monkeypatch.delenv("EXT_PG_BANK_SHARDING_DATABASE_URL", raising=False)
     finally:
         clear_config_cache()

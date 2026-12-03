@@ -4,7 +4,7 @@
 
 Per-bank PostgreSQL table sharding extension for **oh-my-hindsight**. It keeps all tables inside the tenant's existing PostgreSQL schema, leaves existing banks untouched on shared core tables, and routes newly created banks (or newly onboarded customers) to dedicated per-bank `STORE_TABLES` via `MemoriesExtension`.
 
-> **Status**: Phase 1 implemented (`MemoriesExtension` per-bank PostgreSQL shard router + CLI + Docker wrapper).
+> **Status**: Implemented (`PostgresMemories` per-bank PostgreSQL shard router + `_seams.py` + CLI + Docker wrapper).
 
 ## Usage
 
@@ -18,7 +18,7 @@ EXT_PG_BANK_SHARDING_MODE=all_new   # none | all_new | allowlist
 Key environment variables:
 - `EXT_PG_BANK_SHARDING_MODE`: `all_new` (default), `none`, or `allowlist`
 - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated schemas for `allowlist` mode
-- `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: Phase-1 route cache TTL in seconds (default `30.0`, `<= 0` disables caching)
+- `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: optional in-process route cache TTL in seconds (default `0.0` — direct async lookup on active connection; set `> 0` only for high-RTT cross-region links)
 - `EXT_PG_BANK_SHARDING_DATABASE_URL`: optional separate PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes`
 
 Maintenance CLI (also bridged automatically by `docker/omh-bin/hindsight-admin` when `pg_bank_sharding` is enabled):

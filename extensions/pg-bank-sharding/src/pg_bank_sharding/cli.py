@@ -18,11 +18,13 @@ from hindsight_api.admin.cli import (
     _RIGID_BANK_ID_FKS_SQL,
     RenameBankError,
     _admin_connect,
+    _move_bank_files,
     _move_bank_rows,
     _resolve_schemas,
     _run_migration,
     _run_rename_bank,
     _set_fks_deferrable,
+    _vector_index_clause,
 )
 from hindsight_api.admin.reembed import (
     NEXT,
@@ -50,7 +52,6 @@ from hindsight_api.db_url import is_oracle_url, to_libpq_url
 from hindsight_api.engine.embeddings import Embeddings, create_embeddings_from_env, embedding_model_id
 from hindsight_api.engine.memories import get_memories, set_memories
 from hindsight_api.engine.retain import embedding_processing
-from hindsight_api.engine.storage import bank_storage_prefix, create_file_storage
 from hindsight_api.extensions import DefaultExtensionContext, TenantExtension, load_extension
 from hindsight_api.pg0 import resolve_database_url
 from hindsight_api.schema_context import _current_schema
@@ -118,12 +119,8 @@ async def _list_sharded_routes_safe(
 
 @asynccontextmanager
 async def _with_sharded_store(resolved_db_url: str):
-    """Ensure `get_memories()` resolves routes against `resolved_db_url` even without `omh-bootstrap` or with `pg0://`."""
+    """Ensure `get_memories()` uses a clean scoped store against `resolved_db_url` and closes pools on exit."""
     prev = get_memories()
-    prev_url = getattr(prev, "_resolve_core_db_url", lambda: None)() if isinstance(prev, ShardedPostgresMemories) else None
-    if isinstance(prev, ShardedPostgresMemories) and prev_url == resolved_db_url:
-        yield prev
-        return
     temp_store = ShardedPostgresMemories(context=DefaultExtensionContext(database_url=resolved_db_url))
     temp_store._core_dsn = resolved_db_url
     set_memories(temp_store)
@@ -286,69 +283,6 @@ def repair_vector_indexes(
 # ---------------------------------------------------------------------- rename-bank
 
 
-async def _move_sharded_bank_files(
-    conn: asyncpg.Connection,
-    db_url: str,
-    schema: str,
-    table_prefix: str,
-    old_id: str,
-    new_id: str,
-) -> int:
-    """Move stored object files from `<prefix>_documents` and `<schema>.attachments` on sharded rename."""
-    old_prefix = bank_storage_prefix(old_id, schema)
-    new_prefix = bank_storage_prefix(new_id, schema)
-    pool = await asyncpg.create_pool(await resolve_database_url(db_url), min_size=1, max_size=2)
-    try:
-        storage = create_file_storage(
-            storage_type=HindsightConfig.from_env().file_storage_type,
-            pool_getter=lambda: pool,
-            schema=schema,
-        )
-        rows = await conn.fetch(
-            f"SELECT 'attachments' AS table_name, storage_key AS key FROM {_table(schema, 'attachments')} "
-            f"WHERE bank_id = $1 AND starts_with(storage_key, $2) "
-            f"UNION ALL "
-            f"SELECT 'documents' AS table_name, file_storage_key AS key "
-            f"FROM {_table(schema, f'{table_prefix}_documents')} "
-            f"WHERE bank_id = $1 AND file_storage_key IS NOT NULL AND starts_with(file_storage_key, $2)",
-            new_id,
-            old_prefix,
-        )
-        moved = 0
-        for row in rows:
-            new_key = new_prefix + row["key"][len(old_prefix) :]
-            try:
-                data = await storage.retrieve(row["key"])
-            except FileNotFoundError:
-                typer.echo(f"Warning: {row['key']} has no stored bytes; its row keeps the old key.")
-                continue
-            await storage.store(file_data=data, key=new_key)
-            if row["table_name"] == "attachments":
-                await conn.execute(
-                    f"UPDATE {_table(schema, 'attachments')} SET storage_key = $1 "
-                    f"WHERE bank_id = $2 AND storage_key = $3",
-                    new_key,
-                    new_id,
-                    row["key"],
-                )
-            else:
-                await conn.execute(
-                    f"UPDATE {_table(schema, f'{table_prefix}_documents')} SET file_storage_key = $1 "
-                    f"WHERE bank_id = $2 AND file_storage_key = $3",
-                    new_key,
-                    new_id,
-                    row["key"],
-                )
-            moved += 1
-        try:
-            await storage.delete_prefix(old_prefix)
-        except Exception as exc:  # noqa: BLE001
-            typer.echo(f"Warning: could not clear the old prefix {old_prefix} ({exc}); its files are now orphans.")
-        return moved
-    finally:
-        await pool.close()
-
-
 async def _clear_deleted_tombstone(
     route_conn: asyncpg.Connection, schema: str, bank_id: str
 ) -> None:
@@ -399,6 +333,15 @@ async def _move_same_db_rows_with_route(
     return moved
 
 
+def _invalidate_renamed_routes(
+    stores: tuple[Any, ...], schema: str, old_bank_id: str, new_bank_id: str
+) -> None:
+    for st in stores:
+        if isinstance(st, ShardedPostgresMemories):
+            st._invalidate_bank_route_state(schema, old_bank_id)
+            st._invalidate_bank_route_state(schema, new_bank_id)
+
+
 async def run_sharded_rename_bank(
     db_url: str,
     schema: str,
@@ -409,10 +352,11 @@ async def run_sharded_rename_bank(
 ) -> dict[str, int]:
     """Rename a shared or sharded bank, keeping `_omh_pg_bank_sharding.bank_storage_routes` in sync."""
     resolved_url = to_libpq_url(await resolve_database_url(db_url))
+    prev_store = get_memories()
     conn = await _admin_connect(resolved_url)
     try:
         async with (
-            _with_sharded_store(resolved_url),
+            _with_sharded_store(resolved_url) as active_store,
             _with_schema_ctx(schema),
             _open_route_conn(conn, resolved_url) as (route_conn, same_db),
         ):
@@ -443,9 +387,9 @@ async def run_sharded_rename_bank(
                         except Exception:
                             pass
                     if not dry_run:
-                        from hindsight_api.admin.cli import _move_bank_files, _vector_index_clause
                         from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
 
+                        _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
                         files = await _move_bank_files(conn, resolved_url, schema, old_bank_id, new_bank_id)
                         typer.echo(f"Stored files: {files} re-keyed under the new bank id")
                         idx_clause = _vector_index_clause()
@@ -468,6 +412,7 @@ async def run_sharded_rename_bank(
                             moved[ROUTES_TABLE] = route_rows
                     else:
                         await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
+                    _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
                 return moved
 
             # Sharded bank rename: rewrite only bank_id FKs deferrable, move rows + route atomically when same_db.
@@ -498,11 +443,9 @@ async def run_sharded_rename_bank(
                     pass
 
             if not dry_run:
-                assert route.table_prefix is not None
+                _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
                 # Sharded banks carry a whole-table vector index keyed by table_prefix (not per-bank_id partial indexes).
-                files = await _move_sharded_bank_files(
-                    conn, resolved_url, schema, route.table_prefix, old_bank_id, new_bank_id
-                )
+                files = await _move_bank_files(conn, resolved_url, schema, old_bank_id, new_bank_id)
                 typer.echo(f"Stored files: {files} re-keyed under the new bank id")
             return moved
     finally:
@@ -715,7 +658,8 @@ async def _reembed_shard_table(
                 f"{schema}.{mu_table}: already swapped to {swapped_to}, but this run's model is {model_id}. "
                 "To move to this model, run `reembed --finish` first, then re-run."
             )
-        return 0
+        if await _column_dimension(conn, schema, mu_table, "embedding") == dim:
+            return 0
 
     next_dim = await _column_dimension(conn, schema, mu_table, NEXT)
     if next_dim is not None and (next_dim != dim or await _column_model(conn, schema, mu_table, NEXT) != model_id):
