@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 import functools
 import inspect
 import logging
@@ -67,6 +68,12 @@ from pg_bank_sharding.router import (
     run_ignoring_missing_table,
 )
 
+from pg_bank_sharding.coordination import (
+    FENCE, OWNER, Frame, Lease, active_lease, operation_frame, session_lock,
+    transaction_fence, database_identity,
+)
+from pg_bank_sharding.ddl import _advisory_key
+
 install_sharding_seams()
 
 logger = logging.getLogger(__name__)
@@ -126,6 +133,9 @@ class ShardedEntityResolver(EntityResolver):
     def __init__(self, store: "ShardedPostgresMemories", pool: Any, **kwargs: Any) -> None:
         super().__init__(pool, **kwargs)
         self._store = store
+        self._buffer_leases: dict[Any, tuple[Any, Lease]] = {}
+        self._release_tasks: set[asyncio.Task] = set()
+        self._flush_key: ContextVar[Any] = ContextVar("omh_resolver_flush_key", default=None)
 
     @staticmethod
     def _raw_task_id() -> int:
@@ -133,7 +143,41 @@ class ShardedEntityResolver(EntityResolver):
         return id(task) if task is not None else 0
 
     def _task_key(self) -> Any:  # type: ignore[override]
-        return (self._raw_task_id(), self._store._schema(), get_active_shard_prefix())
+        explicit = self._flush_key.get()
+        if explicit is not None:
+            return explicit
+        lease = active_lease.get()
+        if lease is None or not lease.live:
+            raise RuntimeError("Entity buffers require a live bank operation lease")
+        return (self._raw_task_id(), lease.schema, lease.bank, id(lease))
+
+    @asynccontextmanager
+    async def _buffer_scope(self, bank_id: str, conn: Any):
+        frame = operation_frame.get()
+        if frame and frame.store is self._store and frame.live:
+            async with self._store._scoped_bank_route(bank_id, conn_or_pool=conn):
+                yield
+            return
+        schema = self._store._schema()
+        bucket = (self._raw_task_id(), schema, bank_id)
+        found = next((v for k,v in self._buffer_leases.items() if k[:3]==bucket and v[1].live), None)
+        if found is None:
+            manager = self._store._new_lease(schema,bank_id,caller=conn)
+            lease = await manager.__aenter__()
+            self._buffer_leases[(*bucket,id(lease))] = (manager,lease)
+        else:
+            manager,lease = found
+        temporary = Frame(self._store, leases={(schema,bank_id):lease},owner=asyncio.current_task())
+        token = operation_frame.set(temporary)
+        try:
+            async with self._store._scoped_bank_route(bank_id,conn_or_pool=conn):
+                yield
+        except BaseException:
+            self.discard_pending_stats()
+            raise
+        finally:
+            temporary.live = False
+            operation_frame.reset(token)
 
     async def resolve_entities_batch(
         self,
@@ -144,21 +188,29 @@ class ShardedEntityResolver(EntityResolver):
         conn: Any = None,
         entity_labels: list | None = None,
     ) -> list:
-        async with self._store._scoped_bank_route(bank_id, conn_or_pool=conn or self.pool):
+        async with self._buffer_scope(bank_id, conn or self.pool):
             return await super().resolve_entities_batch(
                 bank_id, entities_data, context, unit_event_date, conn=conn, entity_labels=entity_labels
             )
 
     async def reassert_entities_batch(self, bank_id: str, resolved_entities: list, conn: Any) -> None:
-        async with self._store._scoped_bank_route(bank_id, conn_or_pool=conn or self.pool):
+        async with self._buffer_scope(bank_id, conn or self.pool):
             await super().reassert_entities_batch(bank_id, resolved_entities, conn)
 
     async def link_units_to_entities_batch(
         self, unit_entity_pairs: list, conn: Any = None, bank_id: str | None = None
     ) -> Any:
         if bank_id is None:
-            return await super().link_units_to_entities_batch(unit_entity_pairs, conn=conn, bank_id=None)
-        async with self._store._scoped_bank_route(bank_id, conn_or_pool=conn or self.pool):
+            groups: dict[str,list] = {}
+            for pair in unit_entity_pairs:
+                location = await self._store.locate_memory(conn=conn,fq_table=None,bank_id=None,unit_id=str(pair[0]))
+                if location is None:
+                    raise ValueError("Cannot attribute entity link to a live memory bank")
+                groups.setdefault(location.bank_id,[]).append(pair)
+            for bank in sorted(groups):
+                await self.link_units_to_entities_batch(groups[bank],conn=conn,bank_id=bank)
+            return None
+        async with self._buffer_scope(bank_id, conn or self.pool):
             return await super().link_units_to_entities_batch(unit_entity_pairs, conn=conn, bank_id=bank_id)
 
     def discard_pending_stats(self) -> None:
@@ -166,6 +218,11 @@ class ShardedEntityResolver(EntityResolver):
         for bucket in (self._pending_stats, self._pending_cooccurrences):
             for key in [k for k in bucket if k[0] == raw_id]:
                 bucket.pop(key, None)
+        for key in [k for k in self._buffer_leases if k[0]==raw_id]:
+            manager,_ = self._buffer_leases.pop(key)
+            task = asyncio.create_task(manager.__aexit__(None,None,None))
+            self._release_tasks.add(task)
+            task.add_done_callback(self._release_tasks.discard)
 
     def forget_pending_mentions(self, entity_ids: list[str]) -> None:
         if not entity_ids:
@@ -188,20 +245,31 @@ class ShardedEntityResolver(EntityResolver):
 
     async def flush_pending_stats(self, conn: Any | None = None) -> None:
         raw_id = self._raw_task_id()
-        keys = sorted(
-            {k for k in (*self._pending_stats, *self._pending_cooccurrences) if k[0] == raw_id},
-            key=lambda item: (item[1], item[2] or ""),
-        )
+        keys = sorted({k for k in (*self._pending_stats,*self._pending_cooccurrences) if k[0]==raw_id})
         try:
-            for _, schema, prefix in keys:
+            for key in keys:
+                _,schema,bank,lease_id = key
+                frame = operation_frame.get()
+                lease = frame.leases.get((schema,bank)) if frame and frame.live else None
+                if lease is None:
+                    entry = self._buffer_leases.get(key)
+                    lease = entry[1] if entry else None
+                if lease is None or not lease.live or id(lease)!=lease_id:
+                    raise RuntimeError("Buffered entity flush lost its owning operation lease")
                 token = _current_schema.set(schema)
+                key_token = self._flush_key.set(key)
                 try:
-                    with shard_prefix_scope(prefix):
+                    await transaction_fence(conn,schema,bank)
+                    prefix = lease.route.table_prefix if lease.route and lease.route.is_sharded else None
+                    with shard_route_scope(schema,bank,prefix):
                         await super().flush_pending_stats(conn=conn)
                 finally:
+                    self._flush_key.reset(key_token)
                     _current_schema.reset(token)
         finally:
             self.discard_pending_stats()
+            if self._release_tasks:
+                await asyncio.gather(*self._release_tasks,return_exceptions=True)
 
 
 class ShardedPostgresMemories(PostgresMemories):
@@ -220,6 +288,9 @@ class ShardedPostgresMemories(PostgresMemories):
         self._core_backend: Any = None
         self._owns_core_backend = False
         self._core_dsn: str | None = None
+        self._coord_pool: asyncpg.Pool | None = None
+        self._promotion_task: asyncio.Task | None = None
+        self._promotion_stopping = False
         self._route_pool: asyncpg.Pool | None = None
         self._init_lock: asyncio.Lock | None = None
         self._route_schema_ready = False
@@ -279,6 +350,16 @@ class ShardedPostgresMemories(PostgresMemories):
         return None
 
     async def _ensure_core_backend(self) -> Any:
+        if self._core_backend is not None and self._owns_core_backend:
+            pool = getattr(self._core_backend,"_pool",None)
+            loop = getattr(pool,"_loop",None)
+            if loop is not None and loop.is_closed():
+                try:
+                    pool.terminate()
+                except Exception:
+                    pass
+                self._core_backend = None
+                self._owns_core_backend = False
         if self._core_backend is not None:
             return self._core_backend
         if (adopted := self._adopt_engine_backend()) is not None:
@@ -302,6 +383,9 @@ class ShardedPostgresMemories(PostgresMemories):
     async def _ensure_route_pool(self) -> asyncpg.Pool | None:
         route_url = self._sharding_config.database_url
         if not route_url:
+            return None
+        core_url = self._resolve_core_db_url()
+        if core_url and not core_url.startswith("pg0") and database_identity(route_url) == database_identity(core_url):
             return None
         if self._route_pool is not None:
             pool_loop = getattr(self._route_pool, "_loop", None)
@@ -422,24 +506,123 @@ class ShardedPostgresMemories(PostgresMemories):
         if not _is_in_transaction(conn_or_pool):
             await raise_if_bank_gone(bank_id)
 
+    async def _ensure_coord_pool(self) -> Any:
+        if self._coord_pool is None:
+            await self._ensure_core_backend()
+            async with self._get_lock():
+                if self._coord_pool is None:
+                    self._coord_pool = await asyncpg.create_pool(
+                        self._core_dsn or self._resolve_core_db_url(), min_size=0, max_size=32,
+                        statement_cache_size=0)
+        return self._coord_pool
+
     @asynccontextmanager
-    async def _scoped_bank_route(
-        self,
-        bank_id: str,
-        *,
-        conn_or_pool: Any = None,
-        schema: str | None = None,
-    ) -> AsyncIterator[tuple[str, str | None]]:
-        resolved_schema, prefix = await self._resolve_schema_and_prefix(
-            bank_id, conn_or_pool=conn_or_pool, schema=schema
-        )
-        try:
-            with shard_route_scope(resolved_schema, bank_id, prefix):
-                yield resolved_schema, prefix
-        except asyncpg.UndefinedTableError:
-            if prefix:
-                await self._handle_missing_shard_table(resolved_schema, bank_id, conn_or_pool)
-            raise
+    async def operation(self):
+        current = operation_frame.get()
+        if current is not None and current.store is self and current.live:
+            task = asyncio.current_task()
+            if task is not current.owner:
+                current.tasks.add(task)
+            yield current
+            return
+        async with AsyncExitStack() as stack:
+            frame = Frame(self, stack=stack, owner=asyncio.current_task())
+            token = operation_frame.set(frame)
+            try:
+                yield frame
+            finally:
+                # Native gather may raise before its sibling tasks complete. Their
+                # inherited frame stays protected until every storage child finishes.
+                while pending := [t for t in frame.tasks if t is not None and not t.done()]:
+                    await asyncio.gather(*pending,return_exceptions=True)
+                frame.live = False
+                operation_frame.reset(token)
+
+    @asynccontextmanager
+    async def _coord_connection(self, supplied: Any = None):
+        if supplied is not None:
+            yield supplied
+            return
+        pool = await self._ensure_coord_pool()
+        async with pool.acquire(timeout=5) as conn:
+            yield conn
+
+    @asynccontextmanager
+    async def _new_lease(self, schema: str, bank: str, *, exclusive: bool = False, caller: Any = None, connection: Any = None):
+        async with self._coord_connection(connection) as conn:
+            async with session_lock(conn, FENCE, _advisory_key(schema, bank), shared=not exclusive):
+                lease = Lease(schema, bank, conn, exclusive=exclusive)
+                try:
+                    # Route selection follows BOTH boundaries for caller transactions.
+                    if not exclusive:
+                        await transaction_fence(caller,schema,bank)
+                    route_source = caller if callable(getattr(caller,"fetchrow",None)) else conn
+                    async with self._acquire_route_conn(route_source) as route_conn:
+                        lease.route = await self._route_store.get_route(route_conn, schema, bank, use_cache=False)
+                    yield lease
+                finally:
+                    lease.live = False
+
+    @asynccontextmanager
+    async def bank_lifecycle(self, bank_ids: Sequence[str], *, schema: str | None = None):
+        schema = schema or self._schema()
+        current = operation_frame.get()
+        if current and current.live and any((schema, b) in current.leases for b in bank_ids):
+            raise RuntimeError("Cannot upgrade a storage operation lease to lifecycle ownership")
+        async with self.operation() as frame:
+            async with AsyncExitStack() as stack:
+                pool = await self._ensure_coord_pool()
+                conn = await stack.enter_async_context(pool.acquire(timeout=5))
+                for bank in sorted(set(bank_ids)):
+                    await stack.enter_async_context(session_lock(conn, OWNER, _advisory_key(schema, bank)))
+                for bank in sorted(set(bank_ids)):
+                    lease = await stack.enter_async_context(self._new_lease(schema, bank, exclusive=True))
+                    frame.leases[(schema, bank)] = lease
+                try:
+                    yield
+                finally:
+                    for bank in bank_ids:
+                        frame.leases.pop((schema, bank), None)
+
+    @asynccontextmanager
+    async def _scoped_bank_route(self, bank_id: str, *, conn_or_pool: Any = None,
+                                 schema: str | None = None):
+        schema = schema or self._schema()
+        frame = operation_frame.get()
+        key = (schema, bank_id)
+        owned_frame = frame is not None and frame.store is self and frame.live
+        if owned_frame:
+            task = asyncio.current_task()
+            if task is not frame.owner:
+                frame.tasks.add(task)
+        async with AsyncExitStack() as stack:
+            lease = None
+            if owned_frame:
+                mutex = frame.locks.setdefault(key,asyncio.Lock())
+                async with mutex:
+                    lease = frame.leases.get(key)
+                    if lease is None or not lease.live or lease.conn.is_closed():
+                        async with frame.connection_lock:
+                            if frame.connection is None:
+                                pool = await self._ensure_coord_pool()
+                                frame.connection = await frame.stack.enter_async_context(pool.acquire(timeout=5))
+                            lease = await frame.stack.enter_async_context(self._new_lease(schema,bank_id,caller=conn_or_pool,connection=frame.connection))
+                            frame.leases[key] = lease
+            else:
+                lease = await stack.enter_async_context(self._new_lease(schema,bank_id,caller=conn_or_pool))
+            if not lease.exclusive:
+                await transaction_fence(conn_or_pool, schema, bank_id)
+            prefix = lease.route.table_prefix if lease.route and lease.route.is_sharded else None
+            token = active_lease.set(lease)
+            try:
+                with shard_route_scope(schema, bank_id, prefix):
+                    yield schema, prefix
+            except asyncpg.UndefinedTableError:
+                if prefix:
+                    await self._handle_missing_shard_table(schema, bank_id, conn_or_pool)
+                raise
+            finally:
+                active_lease.reset(token)
 
     @staticmethod
     async def _shard_tables_exist(conn: Any, schema: str, prefix: str | None, *tables: str) -> bool:
@@ -452,8 +635,8 @@ class ShardedPostgresMemories(PostgresMemories):
 
     async def is_sharded_on_conn(self, conn: Any, schema: str, bank_id: str) -> bool:
         """Return True when ``(schema, bank_id)`` is routed to per-bank shard tables."""
-        route = await self._resolve_route(bank_id, conn_or_pool=conn, schema=schema)
-        return bool(route and route.is_sharded)
+        async with self._scoped_bank_route(bank_id,conn_or_pool=conn,schema=schema) as (_,prefix):
+            return bool(prefix)
 
     async def _get_routes_many_on_conn(
         self, conn: Any, tenant_schema: str, bank_ids: Sequence[str]
@@ -464,6 +647,14 @@ class ShardedPostgresMemories(PostgresMemories):
     async def _list_sharded_routes_on_conn(self, conn: Any, tenant_schema: str) -> list[BankRoute]:
         async with self._acquire_route_conn(conn) as rconn:
             return await self._route_store.list_sharded_routes(rconn, tenant_schema=tenant_schema)
+
+    @asynccontextmanager
+    async def _coherent_banks(self, conn: Any, schema: str, banks: Sequence[str]):
+        async with self.operation():
+            for bank in sorted(set(banks)):
+                async with self._scoped_bank_route(bank,conn_or_pool=conn,schema=schema):
+                    pass
+            yield
 
     def store_owned_for(self, bank_id: str) -> bool:
         del bank_id
@@ -479,7 +670,10 @@ class ShardedPostgresMemories(PostgresMemories):
         return []
 
     async def initialize(self) -> None:
-        return None
+        if self._promotion_task is None:
+            from pg_bank_sharding.promotion import PromotionWorker
+            self._promotion_stopping = False
+            self._promotion_task = asyncio.create_task(PromotionWorker(self).run(), name="pg-bank-promotion")
 
     def _configured_embedding_dimension(self) -> int | None:
         embeddings = getattr(self._resolve_engine(), "embeddings", None)
@@ -516,6 +710,18 @@ class ShardedPostgresMemories(PostgresMemories):
             self._ensured_banks.popitem(last=False)
 
     async def shutdown(self) -> None:
+        self._promotion_stopping = True
+        if self._promotion_task is not None:
+            self._promotion_task.cancel()
+            await asyncio.gather(self._promotion_task, return_exceptions=True)
+            self._promotion_task = None
+        if self._coord_pool is not None:
+            try:
+                async with asyncio.timeout(5):
+                    await self._coord_pool.close()
+            except TimeoutError:
+                self._coord_pool.terminate()
+            self._coord_pool = None
         self._route_epoch += 1
         self._ensured_banks.clear()
         self._conn_route_memo.clear()
@@ -564,6 +770,11 @@ class ShardedPostgresMemories(PostgresMemories):
                         rconn, tenant_schema, bank_id, in_core_banks=in_core, core_conn=raw_core
                     )
                 self._route_epoch += 1
+                frame = operation_frame.get()
+                if frame and frame.store is self and frame.live:
+                    lease = frame.leases.get((tenant_schema,bank_id))
+                    if lease and lease.live:
+                        lease.route = route
 
             if not route.is_sharded:
                 self._mark_bank_ensured(tenant_schema, bank_id)
@@ -783,21 +994,17 @@ class ShardedPostgresMemories(PostgresMemories):
             if bank_id is not None:
                 async with self._scoped_bank_route(bank_id, conn_or_pool=c):
                     return await probe(c, bank_id)
-            with shard_prefix_scope(None):
-                hit = await probe(c, None)
-            if hit is not None:
-                return hit
             tenant_schema = self._schema()
-            for route in await self._list_sharded_routes_on_conn(c, tenant_schema):
-                target_tbl = make_table_resolver(tenant_schema, route.table_prefix)(table_hint)
-
-                async def _probe_shard(r: BankRoute = route) -> Any:
-                    with shard_route_scope(tenant_schema, r.bank_id, r.table_prefix):
-                        return await probe(c, r.bank_id)
-
-                hit = await run_ignoring_missing_table(c, _probe_shard, None, regclass_name=target_tbl)
-                if hit is not None:
-                    return hit
+            banks = await c.fetch(f"SELECT bank_id FROM {fq_ident(tenant_schema,'banks')} ORDER BY bank_id")
+            for row in banks:
+                async with self._scoped_bank_route(row['bank_id'],conn_or_pool=c) as (_,prefix):
+                    table = make_table_resolver(tenant_schema,prefix)(table_hint)
+                    hit = await run_ignoring_missing_table(c,lambda bank=row['bank_id']: probe(c,bank),None,regclass_name=table)
+                    hit_bank = getattr(hit,"bank_id",None)
+                    if isinstance(hit,Mapping):
+                        hit_bank = hit.get("bank_id",hit_bank)
+                    if hit is not None and (hit_bank is None or hit_bank==row['bank_id']):
+                        return hit
             return None
 
     async def get_chunk_row(
@@ -832,35 +1039,24 @@ class ShardedPostgresMemories(PostgresMemories):
             if bank_id is not None:
                 async with self._scoped_bank_route(bank_id, conn_or_pool=c):
                     return await super().locate_memories(conn=c, fq_table=fq_table, bank_id=bank_id, unit_ids=unit_ids)
-            with shard_prefix_scope(None):
-                results = list(await super().locate_memories(conn=c, fq_table=fq_table, bank_id=None, unit_ids=unit_ids))
-            seen = {loc.unit_id for loc in results}
-            remaining = [uid for uid in unit_ids if uid not in seen]
-            if not remaining:
-                return results
-            tenant_schema = self._schema()
-            for route in await self._list_sharded_routes_on_conn(c, tenant_schema):
-                if not remaining:
-                    break
-                mu_tbl = make_table_resolver(tenant_schema, route.table_prefix)("memory_units")
-
-                async def _locate_shard(r: BankRoute = route, rem: list[str] = remaining) -> list[MemoryLocation]:
-                    with shard_route_scope(tenant_schema, r.bank_id, r.table_prefix):
-                        return await super(ShardedPostgresMemories, self).locate_memories(
-                            conn=c, fq_table=fq_table, bank_id=r.bank_id, unit_ids=rem
-                        )
-
-                for hit in await run_ignoring_missing_table(c, _locate_shard, [], regclass_name=mu_tbl):
-                    if hit.unit_id not in seen:
-                        seen.add(hit.unit_id)
-                        results.append(hit)
-                remaining = [uid for uid in remaining if uid not in seen]
+            results = []
+            for uid in unit_ids:
+                hit = await self.locate_memory(conn=c,fq_table=fq_table,bank_id=None,unit_id=uid)
+                if hit is not None:
+                    results.append(hit)
             return results
 
     async def delete_memory(
         self, *, conn: Any, ops: Any, fq_table: Any, bank_id: str | None, unit_id: str
     ) -> str | None:
         active_ops = ops if ops is not None else PostgreSQLOps()
+        if bank_id is None:
+            async with self._with_conn(conn) as c:
+                location = await self.locate_memory(conn=c,fq_table=fq_table,bank_id=None,unit_id=unit_id)
+                if location is None:
+                    return None
+                async with self._scoped_bank_route(location.bank_id,conn_or_pool=c):
+                    return await super().delete_memory(conn=c,ops=active_ops,fq_table=fq_table,bank_id=location.bank_id,unit_id=unit_id)
         return await self._first_across_shards(
             conn,
             bank_id,
@@ -997,31 +1193,19 @@ class ShardedPostgresMemories(PostgresMemories):
         predicate: str,
         bank_ids: Callable[[], Awaitable[list[str]]] | None = None,
     ) -> dict[str | None, int]:
+        counts: dict[str | None,int] = {}
         async with self._with_conn(conn) as c:
-            with shard_prefix_scope(None):
-                counts = await shared_fn(
-                    conn=c,
-                    schema=schema,
-                    per_bank=per_bank,
-                    bank_ids=bank_ids or (lambda: asyncio.sleep(0, result=[])),
-                )
-            for route in await self._list_sharded_routes_on_conn(c, schema):
-                mu_tbl = make_table_resolver(schema, route.table_prefix)("memory_units")
-                cnt = int(
-                    await run_ignoring_missing_table(
-                        c,
-                        lambda tbl=mu_tbl, bid=route.bank_id: c.fetchval(
-                            f"SELECT COUNT(*) FROM {tbl} WHERE bank_id = $1 AND {predicate}", bid
-                        ),
-                        0,
-                        regclass_name=mu_tbl,
-                    )
-                    or 0
-                )
-                if cnt:
-                    key: str | None = route.bank_id if per_bank else None
-                    counts[key] = counts.get(key, 0) + cnt
-            return counts
+            rows = await c.fetch(f"SELECT bank_id FROM {fq_ident(schema,'banks')} ORDER BY bank_id")
+            async with self.operation():
+                for row in rows:
+                    bank = row['bank_id']
+                    async with self._scoped_bank_route(bank,conn_or_pool=c,schema=schema) as (_,prefix):
+                        table = make_table_resolver(schema,prefix)('memory_units')
+                        n = int(await c.fetchval(f'SELECT count(*) FROM {table} WHERE bank_id=$1 AND {predicate}',bank) or 0)
+                        if n:
+                            key = bank if per_bank else None
+                            counts[key] = counts.get(key,0)+n
+        return counts
 
     async def count_consolidation_backlog(
         self,
@@ -1122,12 +1306,6 @@ class ShardedPostgresMemories(PostgresMemories):
         return submitted
 
 
-def _extract_bank_id(sig: inspect.Signature, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
-    if "bank_id" in kwargs:
-        return kwargs["bank_id"]
-    return sig.bind_partial(None, *args, **kwargs).arguments.get("bank_id")
-
-
 def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..., Any]:
     sig = inspect.signature(orig_fn)
     params = sig.parameters
@@ -1138,69 +1316,114 @@ def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..
 
         @functools.wraps(orig_fn)
         async def _wrapped_asyncgen(self: ShardedPostgresMemories, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
-            call_kwargs = dict(kwargs)
-            if has_backend and call_kwargs.get("backend") is None:
-                call_kwargs["backend"] = await self._ensure_core_backend()
-            bank_id = _extract_bank_id(sig, args, call_kwargs)
-            conn_or_pool = call_kwargs.get("backend") if has_backend else call_kwargs.get("conn")
-            explicit_schema = call_kwargs.get("schema")
-            if bank_id is not None:
-                schema, prefix = await self._resolve_schema_and_prefix(
-                    bank_id, conn_or_pool=conn_or_pool, schema=explicit_schema
-                )
-            else:
-                schema, prefix = explicit_schema or self._schema(), get_active_shard_prefix()
-
-            agen = orig_fn(self, *args, **call_kwargs)
-            try:
-                while True:
-                    try:
-                        scope = shard_route_scope(schema, bank_id, prefix) if bank_id is not None else shard_prefix_scope(prefix)
-                        with scope:
-                            item = await agen.__anext__()
-                    except StopAsyncIteration:
-                        break
-                    except asyncpg.UndefinedTableError:
-                        if bank_id is not None and prefix:
-                            await self._handle_missing_shard_table(schema, bank_id, conn_or_pool)
-                        raise
-                    yield item
-            finally:
-                with shard_prefix_scope(prefix):
-                    await agen.aclose()
+            bound = sig.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            if has_backend and bound.arguments.get("backend") is None:
+                bound.arguments["backend"] = await self._ensure_core_backend()
+            bank_id = bound.arguments.get("bank_id")
+            conn_or_pool = bound.arguments.get("backend") if has_backend else bound.arguments.get("conn")
+            explicit_schema = bound.arguments.get("schema")
+            async with AsyncExitStack() as stack:
+                if bank_id is not None:
+                    lease = await stack.enter_async_context(self._new_lease(explicit_schema or self._schema(), bank_id,caller=conn_or_pool))
+                    schema, prefix = lease.schema, lease.route.table_prefix if lease.route and lease.route.is_sharded else None
+                    await transaction_fence(conn_or_pool, schema, bank_id)
+                else:
+                    schema, prefix = explicit_schema or self._schema(), get_active_shard_prefix()
+                agen = orig_fn(*bound.args, **bound.kwargs)
+                try:
+                    while True:
+                        try:
+                            scope = shard_route_scope(schema, bank_id, prefix) if bank_id is not None else shard_prefix_scope(prefix)
+                            with scope:
+                                item = await agen.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        yield item
+                finally:
+                    with shard_prefix_scope(prefix):
+                        await agen.aclose()
 
         return _wrapped_asyncgen
 
     @functools.wraps(orig_fn)
     async def _wrapped_coro(self: ShardedPostgresMemories, *args: Any, **kwargs: Any) -> Any:
-        call_kwargs = dict(kwargs)
-        if has_ops and "ops" in call_kwargs and call_kwargs["ops"] is None:
-            call_kwargs["ops"] = PostgreSQLOps()
-        if has_backend and "backend" in call_kwargs and call_kwargs["backend"] is None:
-            call_kwargs["backend"] = await self._ensure_core_backend()
-        if is_pool_conn and "conn" in call_kwargs and call_kwargs["conn"] is None:
-            call_kwargs["conn"] = await self._ensure_core_backend()
+        bound = sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        if has_ops and bound.arguments.get("ops") is None:
+            bound.arguments["ops"] = PostgreSQLOps()
+        if has_backend and bound.arguments.get("backend") is None:
+            bound.arguments["backend"] = await self._ensure_core_backend()
+        if is_pool_conn and bound.arguments.get("conn") is None:
+            bound.arguments["conn"] = await self._ensure_core_backend()
 
-        bank_id = _extract_bank_id(sig, args, call_kwargs)
-        explicit_schema = call_kwargs.get("schema")
+        bank_id = bound.arguments.get("bank_id")
+        explicit_schema = bound.arguments.get("schema")
 
         async def _invoke(target_conn_or_pool: Any) -> Any:
             if bank_id is not None:
                 async with self._scoped_bank_route(bank_id, conn_or_pool=target_conn_or_pool, schema=explicit_schema):
-                    return await orig_fn(self, *args, **call_kwargs)
-            return await orig_fn(self, *args, **call_kwargs)
+                    lease = active_lease.get()
+                    if lease and lease.route is None and not lease.exclusive:
+                        async with self._acquire_route_conn(target_conn_or_pool) as rc:
+                            _, deleted = await self._route_store.get_route_or_tombstone(rc,lease.schema,bank_id)
+                        if deleted:
+                            source = target_conn_or_pool if callable(getattr(target_conn_or_pool,"fetchval",None)) else lease.conn
+                            if not await self._bank_exists_in_core(source,lease.schema,bank_id):
+                                await raise_if_bank_gone(bank_id)
+                    return await orig_fn(*bound.args, **bound.kwargs)
+            return await orig_fn(*bound.args, **bound.kwargs)
 
-        if has_conn and not is_pool_conn and "conn" in call_kwargs and call_kwargs["conn"] is None:
-            async with self._with_conn(None) as acquired_conn:
-                call_kwargs["conn"] = acquired_conn
-                return await _invoke(acquired_conn)
-        return await _invoke(call_kwargs.get("conn") if has_conn else call_kwargs.get("backend"))
+        async with AsyncExitStack() as stack:
+            resolver = bound.arguments.get("entity_resolver")
+            if bank_id is not None and isinstance(resolver, ShardedEntityResolver):
+                # Direct retain helpers may buffer across several store calls.
+                # Establish their existing persistent lease before the short
+                # coroutine frame, so that frame exit cannot expire the buffer.
+                await stack.enter_async_context(resolver._buffer_scope(bank_id, bound.arguments.get("conn")))
+            await stack.enter_async_context(self.operation())
+            if has_conn and not is_pool_conn and bound.arguments.get("conn") is None:
+                async with self._with_conn(None) as acquired_conn:
+                    bound.arguments["conn"] = acquired_conn
+                    return await _invoke(acquired_conn)
+            return await _invoke(bound.arguments.get("conn") if has_conn else bound.arguments.get("backend"))
 
     return _wrapped_coro
 
 
 def _install_postgres_method_wrappers() -> None:
     explicit_overrides = set(ShardedPostgresMemories.__dict__)
+    for name,fn in list(ShardedPostgresMemories.__dict__.items()):
+        if name.startswith('_') or name in {'ensure_bank_storage','drop_bank_storage','bank_lifecycle'} or not inspect.iscoroutinefunction(fn):
+            continue
+        if 'bank_id' in inspect.signature(fn).parameters:
+            setattr(ShardedPostgresMemories,name,_wrap_postgres_method(name,fn))
+    for name in ('bank_page_rows','bank_fact_counts','list_bank_rows'):
+        fn = getattr(ShardedPostgresMemories,name)
+        def aggregate(original: Any) -> Any:
+            @functools.wraps(original)
+            async def wrapped(self: ShardedPostgresMemories, *args: Any, **kwargs: Any):
+                conn = kwargs['conn']
+                schema = self._schema()
+                banks = kwargs.get('bank_ids')
+                if banks is not None:
+                    async with self._coherent_banks(conn,schema,banks):
+                        return await original(self,*args,**kwargs)
+                for _ in range(3):
+                    with shard_prefix_scope(None):
+                        candidates = await super(ShardedPostgresMemories,self).list_bank_rows(*args,**kwargs)
+                    banks = [str(r['bank_id']) for r in candidates]
+                    token = operation_frame.set(None)
+                    try:
+                        async with self._coherent_banks(conn,schema,banks):
+                            rows = await original(self,*args,**kwargs)
+                            if {str(r['bank_id']) for r in rows} <= set(banks):
+                                return rows
+                    finally:
+                        operation_frame.reset(token)
+                raise StoreWriteUnavailable("Bank membership changed during listing; retry")
+            return wrapped
+        setattr(ShardedPostgresMemories,name,aggregate(fn))
     for attr_name, attr_val in PostgresMemories.__dict__.items():
         if attr_name.startswith("_") or attr_name in explicit_overrides or not callable(attr_val):
             continue

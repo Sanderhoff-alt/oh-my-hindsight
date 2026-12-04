@@ -39,6 +39,7 @@ _orig_fq_store_table_explicit = _schema_mod.fq_store_table_explicit
 _orig_build_bm25_query_text = _bm25_mod.build_bm25_query_text
 _orig_select_selective_bm25_tokens = _bm25_mod.select_selective_bm25_tokens
 _orig_plan_bank_vector_indexes = _vih_mod.plan_bank_vector_indexes
+_orig_reconcile_bank_vector_indexes = _vih_mod.reconcile_bank_vector_indexes
 _orig_delete_bank: Any = None
 _orig_run_consolidation_reconcile: Any = None
 
@@ -124,12 +125,24 @@ async def _sharded_plan_bank_vector_indexes(
     return await _orig_plan_bank_vector_indexes(conn, schema, bank_id, trigger=trigger)
 
 
+@functools.wraps(_orig_reconcile_bank_vector_indexes)
+async def _sharded_reconcile_bank_vector_indexes(*args: Any, **kwargs: Any) -> Any:
+    store = get_memories()
+    if not callable(getattr(store,"operation",None)):
+        return await _orig_reconcile_bank_vector_indexes(*args,**kwargs)
+    bound = inspect.signature(_orig_reconcile_bank_vector_indexes).bind_partial(*args,**kwargs).arguments
+    async with store.operation():
+        async with store._scoped_bank_route(bound['bank_id'],conn_or_pool=bound['conn'],schema=bound['schema']):
+            return await _orig_reconcile_bank_vector_indexes(*args,**kwargs)
+
+
 _SEAM_PAIRS: tuple[tuple[Any, Any], ...] = (
     (_orig_fq_store_table, _sharded_fq_store_table),
     (_orig_fq_store_table_explicit, _sharded_fq_store_table_explicit),
     (_orig_build_bm25_query_text, _sharded_build_bm25_query_text),
     (_orig_select_selective_bm25_tokens, _sharded_select_selective_bm25_tokens),
     (_orig_plan_bank_vector_indexes, _sharded_plan_bank_vector_indexes),
+    (_orig_reconcile_bank_vector_indexes, _sharded_reconcile_bank_vector_indexes),
 )
 
 
@@ -164,20 +177,61 @@ def _install_engine_seams() -> None:
     async def _sharded_delete_bank(self: Any, *args: Any, **kwargs: Any) -> Any:
         bound = delete_sig.bind(self, *args, **kwargs)
         bound.apply_defaults()
-        result = await _orig_delete_bank(self, *args, **kwargs)
-        if (
+        full_delete = (
             bound.arguments.get("delete_bank_profile")
             and not bound.arguments.get("fact_type")
             and not bound.arguments.get("_knowledge_bank")
-        ):
-            store = get_memories()
-            if getattr(store, "_drop_bank_storage_on_delete", False):
+        )
+        store = get_memories()
+        lifecycle = getattr(store, "bank_lifecycle", None)
+        if full_delete and callable(lifecycle):
+            await self._authenticate_tenant(bound.arguments["request_context"])
+            async with lifecycle([bound.arguments["bank_id"]]):
+                result = await _orig_delete_bank(self, *args, **kwargs)
+                from pg_bank_sharding.promotion import Promotion
+                await Promotion(store).cancel_deleted(bound.arguments["bank_id"], store._schema())
                 await store.drop_bank_storage(bound.arguments["bank_id"])
-        return result
+                return result
+        if callable(getattr(store,"operation",None)):
+            await self._authenticate_tenant(bound.arguments["request_context"])
+            async with store.operation():
+                return await _orig_delete_bank(self,*args,**kwargs)
+        return await _orig_delete_bank(self, *args, **kwargs)
 
     if not getattr(engine_cls.delete_bank, "_omh_sharding_seam", False):
         _sharded_delete_bank._omh_sharding_seam = True  # type: ignore[attr-defined]
         engine_cls.delete_bank = _sharded_delete_bank  # type: ignore[method-assign]
+
+    for name, fn in list(engine_cls.__dict__.items()):
+        if name == "delete_bank" or not inspect.iscoroutinefunction(fn):
+            continue
+        signature = inspect.signature(fn)
+        if not ({"bank_id", "task_dict"} & set(signature.parameters)) or getattr(fn, "_omh_operation_seam", False):
+            continue
+        def wrap_operation(original: Any, sig: Any) -> Any:
+            @functools.wraps(original)
+            async def protected(self: Any, *args: Any, **kwargs: Any) -> Any:
+                store = get_memories()
+                operation = getattr(store, "operation", None)
+                if not callable(operation):
+                    return await original(self, *args, **kwargs)
+                bound = sig.bind_partial(self,*args,**kwargs)
+                request = bound.arguments.get("request_context")
+                if request is not None:
+                    await self._authenticate_tenant(request)
+                bank = bound.arguments.get("bank_id")
+                if bank is None and isinstance(bound.arguments.get("task_dict"),dict):
+                    bank = bound.arguments["task_dict"].get("bank_id")
+                async with operation():
+                    # Storage acquires lazily on first touch. Bank creation is the
+                    # core-row-lock boundary and must protect before taking that lock.
+                    if bank is not None and original.__name__ == "_ensure_bank_exists":
+                        async with store._scoped_bank_route(bank):
+                            pass
+                    return await original(self, *args, **kwargs)
+            protected._omh_operation_seam = True
+            return protected
+        setattr(engine_cls, name, wrap_operation(fn, signature))
 
     loop_cls = maint_mod.MaintenanceLoop
     if _orig_run_consolidation_reconcile is None:
@@ -202,6 +256,16 @@ def verify_seam_contracts() -> None:
     from hindsight_api.engine import maintenance as maint_mod
     from hindsight_api.engine import memory_engine as me_mod
 
+    from hindsight_api.engine.db.postgresql import PostgresConnection
+    authenticate = me_mod.MemoryEngine._authenticate_tenant
+    if "request_context" not in inspect.signature(authenticate).parameters or "authenticated_schema" not in inspect.getsource(authenticate):
+        raise RuntimeError("Tenant authentication/cache contract changed")
+    if not {"self"}.issubset(inspect.signature(PostgresConnection.transaction).parameters):
+        raise RuntimeError("Transaction boundary contract changed")
+    for name in ("retain_async", "recall_async", "invalidate_memory", "restore_memory"):
+        method = getattr(me_mod.MemoryEngine, name, None)
+        if method is not None and "bank_id" in inspect.signature(method).parameters and not getattr(method, "_omh_operation_seam", False):
+            raise RuntimeError(f"Operation protection missing for {name}")
     pg_mods = _iter_pg_submodules()
     for mod_name in _REQUIRED_PG_HOLDOUT_MODULES:
         mod = pg_mods.get(mod_name)
@@ -236,6 +300,7 @@ def verify_seam_contracts() -> None:
         ("select_selective_bm25_tokens", _orig_select_selective_bm25_tokens, {"schema", "table", "language", "max_terms"}),
         ("build_bm25_query_text", _orig_build_bm25_query_text, {"tokens", "query_text", "table", "language", "config"}),
         ("plan_bank_vector_indexes", _orig_plan_bank_vector_indexes, {"conn", "schema", "bank_id", "trigger"}),
+        ("reconcile_bank_vector_indexes", _orig_reconcile_bank_vector_indexes, {"conn", "schema", "bank_id"}),
         ("MemoryEngine.delete_bank", _orig_delete_bank, {"bank_id", "fact_type", "delete_bank_profile"}),
     ):
         if fn is None:

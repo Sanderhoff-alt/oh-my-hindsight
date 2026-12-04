@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import logging
 import os
 import secrets
@@ -32,11 +33,11 @@ ENV_TENANT_ALLOWLIST = "EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST"
 ENV_ROUTE_CACHE_TTL_SECONDS = "EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS"
 ENV_DATABASE_URL = "EXT_PG_BANK_SHARDING_DATABASE_URL"
 
-DEFAULT_MODE: Literal["none", "all_new", "allowlist"] = "all_new"
+DEFAULT_MODE: Literal["auto", "none", "all_new", "allowlist"] = "auto"
 DEFAULT_ROUTE_CACHE_TTL_SECONDS = 0.0
 DEFAULT_ROUTE_CACHE_MAX_ENTRIES = 4096
 _DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS = 5.0
-_VALID_MODES = frozenset({"none", "all_new", "allowlist"})
+_VALID_MODES = frozenset({"auto", "none", "all_new", "allowlist"})
 _MAX_PREFIX_ATTEMPTS = 32
 _MISSING_ROUTE = object()
 
@@ -143,11 +144,20 @@ def make_table_resolver(tenant_schema: str, table_prefix: str | None) -> Callabl
 class ShardingConfig:
     """Configuration controlling new-bank shard assignment and optional route cache."""
 
-    mode: Literal["none", "all_new", "allowlist"] = DEFAULT_MODE
+    mode: Literal["auto", "none", "all_new", "allowlist"] = DEFAULT_MODE
     tenant_allowlist: frozenset[str] = frozenset()
     route_cache_ttl_seconds: float = DEFAULT_ROUTE_CACHE_TTL_SECONDS
     route_cache_max_entries: int = DEFAULT_ROUTE_CACHE_MAX_ENTRIES
     database_url: str | None = None
+    promote_min_rows: int = 500000
+    max_concurrent_migrations: int = 1
+    max_sharded_banks: int = 2000
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.route_cache_ttl_seconds) or self.route_cache_ttl_seconds < 0:
+            raise ValueError("Route cache TTL must be finite and nonnegative")
+        if self.promote_min_rows < 0 or min(self.max_concurrent_migrations, self.max_sharded_banks) <= 0:
+            raise ValueError("Promotion threshold must be nonnegative and caps positive")
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "ShardingConfig":
@@ -163,10 +173,13 @@ class ShardingConfig:
             tenant_allowlist=allowlist,
             route_cache_ttl_seconds=ttl,
             database_url=(env.get(ENV_DATABASE_URL) or "").strip() or None,
+            promote_min_rows=int(env.get("EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS", "500000")),
+            max_concurrent_migrations=int(env.get("EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS", "1")),
+            max_sharded_banks=int(env.get("EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS", "2000")),
         )
 
     def should_shard_new_bank(self, tenant_schema: str) -> bool:
-        if self.mode == "none":
+        if self.mode in {"none", "auto"}:
             return False
         return True if self.mode == "all_new" else tenant_schema in self.tenant_allowlist
 

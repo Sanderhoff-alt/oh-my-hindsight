@@ -107,11 +107,11 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
 
 *（注：PostgreSQL 的 `UNIQUE` 约束允许存在多个 `NULL` 值，因此 `'shared'` 行的 `table_prefix` 留空互不影响，而同一 `tenant_schema` 下的 `'sharded'` 行则严格保证前缀唯一。Schema 采用下划线系统保留风格 `_omh_` 开头可大幅降低与普通租户 Schema 撞名的风险；若业务允许用户自定义无前缀租户 Schema 名，建议在 `TenantExtension` 中同步将 `_omh_*` 列为保留前缀。）*
 
-### 4.2 创建即固化归属（防脑裂机制）
+### 4.2 持久化归属与协调提升（防脑裂机制）
 1. **使用 `(get_current_schema(), bank_id)` 复合键**：Router 通过 `hindsight_api.schema_context.get_current_schema()`（或管理接口显式传入的 `schema`）获取当前租户 Schema，彻底隔离不同租户下的同名 `bank_id`（例如 `default`）。
 2. **存量 Bank 兜底规则**：
    - 上线前已存在于 `"<tenant_schema>".banks` 的 Bank，一律视作 `'shared'`（可上线时预登记，也可在运行时查无路由记录但 `banks` 表已存在时现场补记为 `'shared'`）。
-   - 任何分流开关或租户白名单配置**只决定“尚未存在于路由表的新建 Bank”写入哪种归属**；策略开关变更绝不会改变老 Bank 既有的路由归属。
+   - 显式静态模式决定新建 Bank 归属；默认 `auto` 与持久化 Bank 策略也控制存量共享 Bank 的在线提升，只有协调切换才能发布新路由。
 3. **建表先于建 Bank 行与无冲突前缀分配**：
    - Hindsight 在 `create_bank` 和首次 `retain` 懒创建时，都会在写入 `banks` 行**之前**调用 `ensure_bank_storage(bank_id)`。
    - 对 `'sharded'` Bank，`ensure_bank_storage(bank_id)` 在内部小循环中完成前缀分配，**不需要上层重试 `create_bank`**：
@@ -193,7 +193,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
    - 通过 `pkgutil.iter_modules` 自动遍历并重绑 `postgres` 与全部 `pg.*` 子模块。
 2. **`PostgresMemories` 方法自动包装与增量覆写（`memories.py`）**：
    - 自动包装父类带 `bank_id` 的协程方法与异步生成器方法（异步生成器在每次 `__anext__()` 步进周围独立进入/退出 `shard_route_scope`，杜绝跨 `yield` 泄漏）。
-   - 提供 `ShardedEntityResolver(EntityResolver)`，按 `(task_id, schema, prefix)` 分桶隔离 `_pending_stats` 与 `_pending_cooccurrences`。
+   - 提供 `ShardedEntityResolver(EntityResolver)`，按 `(task_id, schema, bank_id, lease_id)` 分桶隔离 `_pending_stats` 与 `_pending_cooccurrences`。
    - 精准覆写 `list_bank_rows`、`bank_page_rows`、`bank_fact_counts`、`count_consolidation_backlog`、`count_consolidation_failed`、`create_bank_vector_indexes`、`capped_memory_counts` 及 `bank_id=None` 跨分表定位方法。
 3. **非表名生命周期接缝（`_seams.py`）**：
    - `bm25_term_selection`：将分表查询词频统计表名重定向至 `<prefix>_memory_units`；
@@ -245,7 +245,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 4. **配置方式**：
    - 通过 `OMH_ENABLED_EXTENSIONS=pg_bank_sharding` 启用（占用互斥的 `memories` 扩展点）。
    - 规划环境变量：
-     - `EXT_PG_BANK_SHARDING_MODE`：`none` | `all_new` | `allowlist`（仅作用于新建 Bank 的路由判定）
+     - `EXT_PG_BANK_SHARDING_MODE`：`auto` | `none` | `all_new` | `allowlist`（`auto` 也提升增长中的共享 Bank）
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下开启分流的租户 Schema 列表（逗号分隔）
      - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`：可选进程内 `(tenant_schema, bank_id)` 路由缓存 TTL 秒数（默认 `0.0`，即复用活跃连接异步直查；仅高 RTT 链路按需设为 `> 0`）
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`：可选的路由元信息库覆盖地址（默认回退至 Hindsight 主库连接）
@@ -309,3 +309,46 @@ extensions/pg-bank-sharding/
 - **零上游 SQL 拷贝**：通过直接继承 `PostgresMemories` + `_seams.py` 集中接缝设计，在不修改 `upstream/hindsight/` 任何一行的前提下，彻底清零了 `_pg_sharded/` 副本、`ShardedRetainSession`、`store_owned` 文档/页面桥接以及 `psycopg2` 同步路由线程池。
 - **上游 `#7072` 合入后**：待上游在 `PostgresMemories` 原生开放表名解析与共享表钩子后，直接移除 `_seams.py`（约 200 行）即可无缝收敛，路由元数据、分表 DDL 与版本演进逻辑保持零变动。
 
+
+## 在线提升与故障恢复
+
+默认 `auto` 让小 Bank 从共享表起步。设置原生 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行 时使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行可使用原生局部 HNSW， 达到 50 万行后提升至专属表和整表 HNSW。阈值不计算归档事实或子表边。
+
+| 配置 | 默认值 | 行为 |
+| --- | --- | --- |
+| `EXT_PG_BANK_SHARDING_MODE` | `auto` | 共享 Bank 增长后在线提升；保留显式 `none`、`allowlist`、`all_new` |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 60 秒的两次限额活跃行采样；`0` 关闭阈值准入 |
+| `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
+| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
+| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | 非零 TTL 在创建任何迁移产物前被拒绝 |
+
+```sh
+pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
+pg-bank-sharding-admin promote-bank customer-a --schema public
+pg-bank-sharding-admin sharding-status --schema public
+pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
+pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
+```
+
+Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任务或影子表。 `pinned_shared` 阻止提升，手动操作前需显式变更策略；`pinned_sharded` 是持久化提升 意图，即使阈值为 0 或模式为 `none` 也生效。已发布分片不能设置 `pinned_shared`： 只支持单向提升，不提供在线降级。退役直接删除分片；确有降级需求时使用离线导出、 删除、导入。
+
+持久化状态为 `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`；`failed` 保留错误、退避及未完成清理。调度器由存储 initialize/shutdown 生命周期驱动，API 与独立 Worker 都等待已解析 PostgreSQL 和迁移元数据后运行， 所有模式都执行恢复。发布前中断按共享表权威保守回滚，初始失败退避 900 秒；发布后 只能继续正向清理。状态命令展示策略、待执行意图、阶段、错误、退避及预留容量。 临时 CLI 存储不启动阈值扫描，各副本必须使用相同的容量配置。
+
+### 协调与部署契约
+
+开始提升前必须升级并重启**全部 API 和 Worker 节点**；TTL 0 无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
+
+逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任 检出连接 memo 或进程缓存。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
+
+删除、重命名按 ownership、排序后的排他 Bank fence、核心行锁的顺序执行。 完整删除先清除迁移产物再允许重建，重命名要求两个名字均无未完成迁移。 普通分片维护使用同一 ownership 命名空间。长请求或读者会延后切换，不会被强杀； 排他锁获取和发布事务各有 5 秒预算，仅影响该 Bank。
+
+### CDC 正确性与清理
+
+按需在全部 8 张共享表安装 BEFORE 捕获触发器。每次触发器 DDL 使用 50ms 锁超时 及有界随机退避，避免长期排队阻塞其他共享 Bank。全部触发器覆盖后短暂取得 Bank fence，排空跨越安装阶段的操作，再开始历史复制。父行 BEFORE 触发器在 OLD 父行 尚存在时记录子行键及 Bank，覆盖无 bank_id 的 `unit_entities`、 `entity_cooccurrences` 和真实 FK cascade。跨 Bank FK 边在预检查中被拒绝。
+
+CDC 账本保存**待处理脏键**，不回放行镜像，也不使用序列水位。每批选择当前可见的 待处理 ID，不依赖 ID 大小证明提交顺序；在同一个 REPEATABLE READ 源快照中查询 当前行、补齐仍存在的 FK 父行、协调活跃/归档移动，反向 FK 删除目标缺失行，再按 父子顺序 upsert。源缺失父行使用目标原生 cascade 和显式子行脏事件，无需遍历 热门实体的整个图。目标写入与精确删除所选 ID 在同一事务提交，晚提交的小 ID、 回滚序列间隙不会遗漏，回放/确认崩溃一起回滚。生成列不参与写入，主键及普通/ 表达式唯一键由 PostgreSQL 目录推导，历史复制后才构建整表 HNSW。
+
+源/目标 UNION 键范围扫描有界修复并验证全部 8 张表及目标独有键，持久化游标。 这个相等证明配合持续捕获，使排他 fence 内只需验证小尾部。取得 fence 后开启新 事务，协调并确认尾部、原子发布路由与 `cleaning_up`，提交后才解锁。尾部过大或 预算不足时保持共享表权威并重试。正常预算让步保留捕获和已完成证明，以同一前缀继续；没有这个安全检查点的发布前进程中断仍保守回滚。
+
+清理可重复执行并恢复：短暂稳定检查，仅在无其他捕获任务时移除触发器，只清本次 attempt 的账本，CONCURRENTLY 删除已验证的原生 Bank 局部向量索引，按反向 FK 小批删除共享行，最后 ANALYZE (SKIP_LOCKED)。不 TRUNCATE 共享账本，不自动 VACUUM FULL、VACUUM 或 REINDEX；控制面表仍留在租户 Schema 内。
