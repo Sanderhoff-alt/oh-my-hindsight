@@ -104,8 +104,14 @@ jobs:
             echo "Running zero-exclusion tests with coverage in ${pkg_dir}..."
             (
               cd "$pkg_dir"
-              COVERAGE_FILE="$cov_data" uv run --with pytest --with pytest-cov pytest \
-                --cov=src --cov-report=term-missing --cov-report="json:${cov_json}"
+              uv_extra_args=()
+              pytest_extra_args=()
+              if [[ "$pkg_name" == "pg-bank-sharding" ]]; then
+                uv_extra_args=(--with pytest-xdist)
+                pytest_extra_args=(-n 2 --dist loadscope --durations=20)
+              fi
+              COVERAGE_FILE="$cov_data" uv run --with pytest --with pytest-cov "${uv_extra_args[@]}" pytest \
+                --cov=src --cov-report=term-missing --cov-report="json:${cov_json}" "${pytest_extra_args[@]}"
             )
             row="$(python3 scripts/format-coverage-summary.py backend-row --json "$cov_json" --package "$pkg_name")"
             summary_rows+=("$row")
