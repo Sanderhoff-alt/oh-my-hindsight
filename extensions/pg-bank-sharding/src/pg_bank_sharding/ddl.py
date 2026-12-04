@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
@@ -79,12 +80,22 @@ async def bank_xact_advisory_lock(
 ) -> AsyncIterator[None]:
     """Run a transaction holding ``pg_advisory_xact_lock`` without holding snapshots while polling."""
     lock_key = _advisory_key(tenant_schema, bank_id)
+    from pg_bank_sharding.coordination import operation_frame
+    frame = operation_frame.get()
+    lease = frame.leases.get((tenant_schema,bank_id)) if frame and frame.live else None
+    if lease and lease.live and lease.exclusive:
+        async with conn.transaction():
+            yield
+        return
+    deadline = time.monotonic()+5
     if conn.is_in_transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+        async with asyncio.timeout(5):
+            while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)",_ADVISORY_CLASS_ID,lock_key):
+                await asyncio.sleep(.025)
         yield
         return
 
-    while True:
+    while time.monotonic()<deadline:
         tx = conn.transaction()
         await tx.start()
         try:
@@ -106,6 +117,7 @@ async def bank_xact_advisory_lock(
             return
         await tx.rollback()
         await asyncio.sleep(_ADVISORY_LOCK_POLL_INTERVAL_SECS)
+    raise TimeoutError("Bank DDL ownership acquisition timed out")
 
 
 @asynccontextmanager
@@ -115,47 +127,19 @@ async def bank_advisory_lock(
     bank_id: str,
 ) -> AsyncIterator[None]:
     """Serialize per-bank DDL on dedicated connections without holding transactions during ``CONCURRENTLY``."""
-    lock_key = _advisory_key(tenant_schema, bank_id)
+    from pg_bank_sharding.coordination import FENCE, OWNER, session_lock, transaction_fence
     if conn.is_in_transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
+        deadline = time.monotonic()+5
+        while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)",OWNER,_advisory_key(tenant_schema,bank_id)):
+            if time.monotonic()>=deadline:
+                raise TimeoutError("Bank maintenance ownership acquisition timed out")
+            await asyncio.sleep(.025)
+        await transaction_fence(conn,tenant_schema,bank_id)
         yield
         return
-
-    acquired = False
-    try:
-        while True:
-            try:
-                acquired = bool(
-                    await conn.fetchval("SELECT pg_try_advisory_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
-                )
-            except BaseException:
-                if not conn.is_closed():
-                    conn.terminate()
-                raise
-            if acquired:
-                break
-            await asyncio.sleep(_ADVISORY_LOCK_POLL_INTERVAL_SECS)
-        yield
-    finally:
-        if acquired and not conn.is_closed():
-            try:
-                if not await conn.fetchval("SELECT pg_advisory_unlock($1, $2)", _ADVISORY_CLASS_ID, lock_key):
-                    logger.warning(
-                        "pg_advisory_unlock returned false for (%s, %s); terminating connection",
-                        tenant_schema,
-                        bank_id,
-                    )
-                    conn.terminate()
-            except BaseException as exc:
-                logger.warning(
-                    "Failed to release shard advisory lock for (%s, %s); terminating connection",
-                    tenant_schema,
-                    bank_id,
-                    exc_info=True,
-                )
-                conn.terminate()
-                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
-                    raise
+    async with session_lock(conn,OWNER,_advisory_key(tenant_schema,bank_id)):
+        async with session_lock(conn,FENCE,_advisory_key(tenant_schema,bank_id),shared=True):
+            yield
 
 
 async def table_exists(conn: asyncpg.Connection, schema: str, table_name: str) -> bool:
@@ -798,6 +782,7 @@ async def provision_bank_tables(
     *,
     embedding_dimension: int | None = None,
     vector_extension: str | None = None,
+    defer_vector_index: bool = False,
 ) -> None:
     """Provision the 8 ``<prefix>_*`` shard tables, intra-group FKs, and full-table vector index."""
     if not route.is_sharded or route.table_prefix is None:
@@ -812,7 +797,7 @@ async def provision_bank_tables(
             existed = logical_table == "memory_units" and await table_exists(conn, schema, shard_name)
             await conn.execute(
                 f"CREATE TABLE IF NOT EXISTS {shard_fq} "
-                f"(LIKE {fq_ident(schema, logical_table)} INCLUDING DEFAULTS INCLUDING GENERATED)"
+                f"(LIKE {fq_ident(schema, logical_table)} INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY)"
             )
             if logical_table == "memory_units" and not existed:
                 await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS embedding_next")
@@ -829,7 +814,7 @@ async def provision_bank_tables(
         for logical_table in SHARD_TABLE_ORDER:
             await sync_table_constraints_and_indexes(conn, schema, logical_table, prefix, concurrently=False)
 
-        if not await is_shard_reembed_active(conn, schema, f"{prefix}_memory_units"):
+        if not defer_vector_index and not await is_shard_reembed_active(conn, schema, f"{prefix}_memory_units"):
             await ensure_shard_vector_index(
                 conn,
                 schema,

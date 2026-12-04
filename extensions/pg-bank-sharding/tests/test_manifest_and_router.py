@@ -63,7 +63,7 @@ def test_route_cache_lru_ttl_and_zero_disable() -> None:
 @pytest.mark.parametrize(
     ("env", "expected_mode", "expected_ttl", "checks"),
     [
-        ({}, "all_new", 0.0, [("public", True)]),
+        ({}, "auto", 0.0, [("public", False)]),
         ({"EXT_PG_BANK_SHARDING_MODE": "none"}, "none", 0.0, [("public", False)]),
         (
             {

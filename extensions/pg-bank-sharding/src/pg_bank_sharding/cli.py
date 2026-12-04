@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import asyncpg
@@ -345,60 +345,70 @@ async def run_sharded_rename_bank(
             _with_schema_ctx(schema),
             _open_route_conn(conn, resolved_url) as (route_conn, same_db),
         ):
-            route = await _get_route_safe(route_conn, schema, old_bank_id)
-            target_route = await _get_route_safe(route_conn, schema, new_bank_id)
-            if target_route is not None:
-                raise RenameBankError(
-                    f"route for bank '{new_bank_id}' already exists in schema '{schema}' ({target_route.backend})"
-                )
+            async with active_store.bank_lifecycle([old_bank_id, new_bank_id], schema=schema):
+                for bank in (old_bank_id, new_bank_id):
+                    if await route_conn.fetchval(f"SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND bank_id=$2 AND migration_state<>'idle')", schema, bank):
+                        raise RenameBankError("Rename requires promotion/recovery to finish; retry later")
+                route = await _get_route_safe(route_conn, schema, old_bank_id)
+                target_route = await _get_route_safe(route_conn, schema, new_bank_id)
+                if target_route is not None:
+                    raise RenameBankError(
+                        f"route for bank '{new_bank_id}' already exists in schema '{schema}' ({target_route.backend})"
+                    )
 
-            if route is None:
-                moved = await _run_rename_bank(resolved_url, schema, old_bank_id, new_bank_id, dry_run=dry_run)
-                if not dry_run:
-                    await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
-                    _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
-                return moved
-
-            rigid = await conn.fetch(_RIGID_BANK_ID_FKS_SQL, schema)
-            try:
-                await _set_fks_deferrable(conn, rigid, "DEFERRABLE INITIALLY IMMEDIATE")
-            except asyncpg.exceptions.LockNotAvailableError as exc:
-                raise RenameBankError(
-                    "could not lock the bank tables within 5s to prepare the rename; retry when fewer long transactions run"
-                ) from exc
-            try:
-                if same_db:
-                    moved = await _move_same_db_rows_with_route(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
-                else:
-                    moved = await _move_bank_rows(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
+                if route is None:
+                    moved = await _run_rename_bank(resolved_url, schema, old_bank_id, new_bank_id, dry_run=dry_run)
                     if not dry_run:
-                        if route_rows := await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id):
-                            moved[ROUTES_TABLE] = route_rows
-                    else:
-                        moved[ROUTES_TABLE] = 1
-            finally:
+                        await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
+                        _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
+                    return moved
+
+                rigid = await conn.fetch(_RIGID_BANK_ID_FKS_SQL, schema)
                 try:
-                    await _set_fks_deferrable(conn, rigid, "NOT DEFERRABLE")
-                except Exception:
-                    pass
-
-            if not dry_run:
-                _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
-                files = await _move_bank_files(conn, resolved_url, schema, old_bank_id, new_bank_id)
-                typer.echo(f"Stored files: {files} re-keyed under the new bank id")
-                if not route.is_sharded and (idx_clause := _vector_index_clause()) is not None:
-                    from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
-
+                    await _set_fks_deferrable(conn, rigid, "DEFERRABLE INITIALLY IMMEDIATE")
+                except asyncpg.exceptions.LockNotAvailableError as exc:
+                    raise RenameBankError(
+                        "could not lock the bank tables within 5s to prepare the rename; retry when fewer long transactions run"
+                    ) from exc
+                try:
+                    if same_db:
+                        moved = await _move_same_db_rows_with_route(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
+                    else:
+                        moved = await _move_bank_rows(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
+                        if not dry_run:
+                            if route_rows := await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id):
+                                moved[ROUTES_TABLE] = route_rows
+                        else:
+                            moved[ROUTES_TABLE] = 1
+                finally:
                     try:
-                        await reconcile_bank_vector_indexes(conn, schema, new_bank_id, idx_clause)
-                    except Exception as exc:  # noqa: BLE001 — rename already committed
-                        typer.echo(
-                            f"Vector indexes: could not be rebuilt ({exc}). The rename itself succeeded. "
-                            f"Re-run `hindsight-admin repair-bank --bank {new_bank_id}` once the cause is "
-                            "cleared; until then recall on this bank runs without its index.",
-                            err=True,
-                        )
-            return moved
+                        await _set_fks_deferrable(conn, rigid, "NOT DEFERRABLE")
+                    except Exception:
+                        pass
+
+                if not dry_run:
+                    _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
+                    from pg_bank_sharding._seams import shard_route_scope
+                    from pg_bank_sharding.coordination import operation_frame
+                    frame = operation_frame.get()
+                    if frame and (schema,new_bank_id) in frame.leases:
+                        frame.leases[(schema,new_bank_id)].route = BankRoute(schema,new_bank_id,route.backend,route.table_prefix)
+                    with shard_route_scope(schema, new_bank_id, route.table_prefix):
+                        files = await _move_bank_files(conn, resolved_url, schema, old_bank_id, new_bank_id)
+                    typer.echo(f"Stored files: {files} re-keyed under the new bank id")
+                    if not route.is_sharded and (idx_clause := _vector_index_clause()) is not None:
+                        from hindsight_api.engine.vector_index_health import reconcile_bank_vector_indexes
+
+                        try:
+                            await reconcile_bank_vector_indexes(conn, schema, new_bank_id, idx_clause)
+                        except Exception as exc:  # noqa: BLE001 — rename already committed
+                            typer.echo(
+                                f"Vector indexes: could not be rebuilt ({exc}). The rename itself succeeded. "
+                                f"Re-run `hindsight-admin repair-bank --bank {new_bank_id}` once the cause is "
+                                "cleared; until then recall on this bank runs without its index.",
+                                err=True,
+                            )
+                return moved
     finally:
         await conn.close()
 
@@ -643,45 +653,51 @@ async def run_sharded_reembed(
         async with _with_sharded_store(resolved_url), _open_route_conn(conn, resolved_url) as (route_conn, _):
             for target_schema in schemas:
                 async with _with_schema_ctx(target_schema):
-                    routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
-                    if finish:
-                        res = await finish_schema(conn, target_schema)
-                        for route in routes:
-                            if route.table_prefix:
-                                await _finish_shard_table(conn, target_schema, f"{route.table_prefix}_memory_units")
-                        results.append(res)
-                        continue
+                    from pg_bank_sharding.coordination import OWNER, session_lock
+                    from pg_bank_sharding.ddl import _advisory_key
+                    async with AsyncExitStack() as ownership:
+                        banks = await conn.fetch(f'SELECT bank_id FROM {_q(target_schema)}.banks ORDER BY bank_id')
+                        for bank in banks:
+                            await ownership.enter_async_context(session_lock(conn,OWNER,_advisory_key(target_schema,bank['bank_id'])))
+                        routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
+                        if finish:
+                            res = await finish_schema(conn, target_schema)
+                            for route in routes:
+                                if route.table_prefix:
+                                    await _finish_shard_table(conn, target_schema, f"{route.table_prefix}_memory_units")
+                            results.append(res)
+                            continue
 
-                    assert embeddings is not None
-                    core_exists = bool(
-                        await conn.fetchval("SELECT to_regclass($1)", f'"{target_schema}".{CORE_REEMBED_TABLES[0]}')
-                    )
-                    res = (
-                        await reembed_schema(
-                            conn,
-                            resolved_url,
-                            target_schema,
-                            embeddings,
-                            batch_size=batch_size,
-                            concurrency=concurrency,
-                            sleep_s=sleep_s,
+                        assert embeddings is not None
+                        core_exists = bool(
+                            await conn.fetchval("SELECT to_regclass($1)", f'"{target_schema}".{CORE_REEMBED_TABLES[0]}')
                         )
-                        if core_exists
-                        else SchemaReembed(target_schema, "swapped", 0)
-                    )
-                    shard_done = 0
-                    for route in routes:
-                        shard_done += await _reembed_shard_table(
-                            conn,
-                            target_schema,
-                            route,
-                            ext,
-                            embeddings,
-                            batch_size=batch_size,
-                            concurrency=concurrency,
-                            sleep_s=sleep_s,
+                        res = (
+                            await reembed_schema(
+                                conn,
+                                resolved_url,
+                                target_schema,
+                                embeddings,
+                                batch_size=batch_size,
+                                concurrency=concurrency,
+                                sleep_s=sleep_s,
+                            )
+                            if core_exists
+                            else SchemaReembed(target_schema, "swapped", 0)
                         )
-                    results.append(SchemaReembed(target_schema, res.status, res.rows_embedded + shard_done))
+                        shard_done = 0
+                        for route in routes:
+                            shard_done += await _reembed_shard_table(
+                                conn,
+                                target_schema,
+                                route,
+                                ext,
+                                embeddings,
+                                batch_size=batch_size,
+                                concurrency=concurrency,
+                                sleep_s=sleep_s,
+                            )
+                        results.append(SchemaReembed(target_schema, res.status, res.rows_embedded + shard_done))
         return results
     finally:
         await conn.close()
@@ -775,6 +791,68 @@ def check_backup(
 
 def main() -> None:
     app()
+
+
+
+
+async def _run_promotion_command(config: HindsightConfig, bank: str, schema: str, dry_run: bool) -> dict:
+    from pg_bank_sharding.promotion import Promotion
+    resolved = to_libpq_url(await resolve_database_url(config.database_url))
+    async with _with_sharded_store(resolved) as store:
+        return await Promotion(store).run(bank, schema, dry_run=dry_run)
+
+
+@app.command(name="promote-bank")
+def promote_bank(bank: str, schema: str = typer.Option("public", "--schema", "-s"),
+                 dry_run: bool = typer.Option(False, "--dry-run")) -> None:
+    """Promote a shared bank online, or inspect all eight tables without artifacts."""
+    import json
+    result = asyncio.run(_run_promotion_command(_require_db_config(pg_only_cmd="promote-bank"), bank, schema, dry_run))
+    typer.echo(json.dumps(result, indent=2, default=str))
+
+
+async def _set_policy(config: HindsightConfig, bank: str, schema: str, policy: str) -> None:
+    if policy not in {"auto", "pinned_shared", "pinned_sharded"}:
+        raise ValueError("Policy must be auto, pinned_shared or pinned_sharded")
+    from pg_bank_sharding.promotion import Promotion
+    resolved = to_libpq_url(await resolve_database_url(config.database_url))
+    async with _with_sharded_store(resolved) as store:
+        # Promotion intent validates unsupported configurations before metadata changes.
+        if policy == "pinned_sharded":
+            await Promotion(store).validate()
+        await store._ensure_route_table_ready()
+        async with store._scoped_bank_route(bank, schema=schema):
+            async with store._acquire_route_conn() as conn:
+                row = await conn.fetchrow(f"SELECT backend,migration_state FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND bank_id=$2",schema,bank)
+                if row and row['backend']=='sharded' and policy=='pinned_shared':
+                    raise ValueError("Online demotion is unsupported")
+                if not await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {_q(schema)}.banks WHERE bank_id=$1)',bank):
+                    raise ValueError("Bank does not exist")
+                await conn.execute(f"INSERT INTO {ROUTES_TABLE}(tenant_schema,bank_id,backend,policy) VALUES($1,$2,'shared',$3) ON CONFLICT(tenant_schema,bank_id) DO UPDATE SET policy=$3,threshold_samples=0,sampled_at=NULL,updated_at=clock_timestamp()",schema,bank,policy)
+    if policy == "pinned_sharded":
+        await _run_promotion_command(config,bank,schema,False)
+
+
+@app.command(name="set-bank-policy")
+def set_bank_policy(bank: str, policy: str, schema: str = typer.Option("public", "--schema", "-s")) -> None:
+    """Set durable auto/shared/sharded intent; sharded intent runs promotion."""
+    asyncio.run(_set_policy(_require_db_config(pg_only_cmd="set-bank-policy"),bank,schema,policy))
+    typer.echo(f"{schema}/{bank}: {policy}")
+
+
+async def _status(config: HindsightConfig, schema: str | None) -> dict:
+    async with _open_reconcile_conns(config) as (_,conn,_,_):
+        rows = await conn.fetch(f"SELECT tenant_schema,bank_id,backend,policy,migration_state,retry_after,last_error,progress, (backend='shared' AND migration_state='idle' AND (policy='pinned_sharded' OR threshold_samples>=2)) AS queued FROM {ROUTES_TABLE} WHERE ($1::text IS NULL OR tenant_schema=$1) ORDER BY tenant_schema,bank_id",schema)
+        capacity = await conn.fetchval(f"SELECT count(*) FROM {ROUTES_TABLE} WHERE backend='sharded' OR promotion_prefix IS NOT NULL")
+        return {"routes":[dict(r) for r in rows],"capacity_used":capacity,
+                "auto_capacity":ShardingConfig.from_env().max_sharded_banks}
+
+
+@app.command(name="sharding-status")
+def sharding_status(schema: str | None = typer.Option(None, "--schema", "-s")) -> None:
+    """Report durable policies, jobs, capacity and recovery/backoff errors."""
+    import json
+    typer.echo(json.dumps(asyncio.run(_status(_require_db_config(pg_only_cmd="sharding-status"),schema)),indent=2,default=str))
 
 
 if __name__ == "__main__":

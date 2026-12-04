@@ -111,8 +111,8 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
 ### 4.2 Immutable Routing Assignment (Preventing Split-Brain)
 1. **Composite key `(get_current_schema(), bank_id)`**: The router resolves the active tenant schema via `hindsight_api.schema_context.get_current_schema()` (or explicit `schema` on admin methods). Different tenants with identical `bank_id` values (e.g. `default`) remain strictly isolated.
 2. **Legacy safety net**:
-   - On rollout (or lazily when an unrouted bank is encountered), any `(tenant_schema, bank_id)` already present in `"<tenant_schema>".banks` is recorded as `backend = 'shared'` and never moved.
-   - Policy flags (e.g., global enablement, tenant allowlist, or per-customer config) **only decide the assignment of newly created banks**. Changing a policy flag never re-routes an existing bank.
+   - On rollout (or lazily when an unrouted bank is encountered), any `(tenant_schema, bank_id)` already present in `"<tenant_schema>".banks` is initially recorded as `backend = 'shared'`; manual or automatic online promotion may later publish a shard under the bank fence.
+   - Explicit static mode flags decide new-bank assignment. Default `auto` and durable per-bank policy also control online promotion of existing shared banks; published routes change only through coordinated cutover.
 3. **Creation-time atomic lock-in & collision-free prefix allocation**:
    - Hindsight invokes `ensure_bank_storage(bank_id)` **before** inserting into `"<tenant_schema>".banks` (both on explicit `create_bank` and lazy retain creation).
    - For `'sharded'` banks, `ensure_bank_storage(bank_id)` allocates `table_prefix` in a short internal loop without requiring outer request retries:
@@ -142,7 +142,7 @@ Because `ShardedPostgresMemories` subclasses `PostgresMemories` with `store_owne
 PostgreSQL enforces a **63-byte limit** on table, index, and constraint identifiers, and `bank_id` may be arbitrary text or later renamed via `hindsight-admin rename-bank`.
 
 1. **Prefix generation (`table_prefix`)**:
-   - Each sharded bank is assigned an immutable **13-character** prefix `bank_<8_hex>` via `f"bank_{secrets.token_hex(4)}"` (e.g. `bank_3f8a9c12`), persisted in `bank_storage_routes.table_prefix` under `UNIQUE (tenant_schema, table_prefix)`.
+   - Each sharded bank is assigned an stable **13-character** prefix `bank_<8_hex>` via `f"bank_{secrets.token_hex(4)}"` (e.g. `bank_3f8a9c12`), persisted in `bank_storage_routes.table_prefix` under `UNIQUE (tenant_schema, table_prefix)`.
    - All 8 tables for that bank share this single `table_prefix`:
      - `bank_<8_hex>_documents` (23 chars)
      - `bank_<8_hex>_chunks` (20 chars)
@@ -201,7 +201,7 @@ Without modifying `upstream/hindsight/` (and without copying upstream SQL module
    - Automatically discovers and rebinds `postgres` and every `hindsight_api.engine.memories.pg.*` submodule via `pkgutil.iter_modules`.
 2. **Automatic `PostgresMemories` method wrapping (`memories.py`)**:
    - Wraps inherited `PostgresMemories` coroutine and async-generator methods accepting `bank_id` so each call resolves `(schema, bank_id)` on `conn` / `backend` and enters `shard_route_scope` (with async generators scoping each `__anext__()` step so interleaved iteration never leaks `ContextVar` state across `yield`).
-   - Provides `ShardedEntityResolver(EntityResolver)` isolating `_pending_stats` and `_pending_cooccurrences` per `(task_id, schema, prefix)` bucket.
+   - Provides `ShardedEntityResolver(EntityResolver)` isolating `_pending_stats` and `_pending_cooccurrences` per `(task_id, schema, bank_id, lease_id)` bucket.
    - Overrides `list_bank_rows`, `bank_page_rows`, `bank_fact_counts`, `count_consolidation_backlog`, `count_consolidation_failed`, `create_bank_vector_indexes`, `capped_memory_counts`, and nullable-`bank_id` lookups (`locate_memory`, `locate_memories`, `get_chunk_row`, `delete_memory`).
 3. **Targeted non-SQL-table lifecycle seams (`_seams.py`)**:
    - `bm25_term_selection`: routes `pg_stats` document-frequency lookups for `"memory_units"` to `"<prefix>_memory_units"`.
@@ -254,7 +254,7 @@ Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_rou
 4. **Configuration**:
    - Activated via `OMH_ENABLED_EXTENSIONS=pg_bank_sharding` (mutually exclusive `memories` slot).
    - Proposed env vars:
-     - `EXT_PG_BANK_SHARDING_MODE`: `none` | `all_new` | `allowlist` (controls routing policy for *newly created* banks only)
+     - `EXT_PG_BANK_SHARDING_MODE`: `auto` | `none` | `all_new` | `allowlist` (`auto` also promotes growing shared banks)
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated tenant schemas enabled for sharding when mode is `allowlist`
      - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: optional in-process `(tenant_schema, bank_id)` route cache TTL in seconds (default `0.0` — direct async lookup on active `conn`; set `> 0` only for high-RTT links)
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`: optional override for routing metadata DB (defaults to Hindsight's PG URL)
@@ -319,3 +319,46 @@ Tests under `extensions/pg-bank-sharding/tests/` run against real PostgreSQL (`p
 - **Zero vendored upstream SQL**: Subclassing `PostgresMemories` with `_seams.py` eliminates the entire vendored `_pg_sharded/` SQL copy, `ShardedRetainSession`, `store_owned` page/document shims, and `psycopg2` sync route threadpools while keeping `upstream/hindsight/` 100% untouched.
 - **After upstream `#7072` lands**: Once upstream exposes native async table-resolution and shared-table hooks directly on `PostgresMemories`, `_seams.py` (~200 lines) is removed in place with zero changes to routing metadata, shard DDL, or schema evolution.
 
+
+## Online promotion and recovery
+
+Default `auto` keeps small banks shared. Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when the native vector minimum is set; 10k–500k can use native partial HNSW; at 500k the extension promotes to dedicated full-table HNSW. Set `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` for those native tiers. These counts exclude archived facts and child edges.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `EXT_PG_BANK_SHARDING_MODE` | `auto` | Growing shared banks promote; explicit `none`, `allowlist`, `all_new` remain supported |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 60 seconds apart; `0` disables threshold admission |
+| `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
+| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
+| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | Online promotion rejects nonzero TTL before creating artifacts |
+
+```sh
+pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
+pg-bank-sharding-admin promote-bank customer-a --schema public
+pg-bank-sharding-admin sharding-status --schema public
+pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
+pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
+```
+
+Dry-run reports all eight row counts and shared-relation size estimates without creating a job or shadow table. `pinned_shared` prevents promotion; change policy explicitly before manual promotion. `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
+
+The durable states are `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`; `failed` exposes error/backoff and any incomplete teardown. The worker runs through the store's initialize/shutdown lifecycle in both APIs and standalone workers, waits for resolved PostgreSQL/migrated metadata, and recovers interrupted jobs in every mode. Failed pre-publication work is aborted from shared authority and backed off (initially 900 seconds). After publication, recovery only resumes forward cleanup. Status exposes policy, pending intent, phase, errors, backoff and reserved capacity. Temporary CLI stores do not start a threshold scan. Keep cap settings identical across replicas.
+
+### Coordination and deployment contract
+
+Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; TTL 0 cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
+
+A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing stale checkout memo and process cache. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
+
+Delete and rename acquire ownership before sorted exclusive bank fences and core row locks. Full deletion cleans migration artifacts before recreation; rename requires neither key to be migrating. Ordinary shard maintenance coordinates through the same ownership namespace. Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication have separate five-second budgets and affect only that bank.
+
+### CDC correctness and cleanup
+
+All eight source tables get on-demand BEFORE capture triggers. Each trigger DDL transaction uses a 50ms lock timeout and bounded jittered retry, avoiding a long DDL lock queue behind shared traffic. A brief bank fence drains operations crossing installation before historical copy starts. Parent BEFORE triggers record child keys with the OLD bank while the parent exists, including actual cascade paths for `unit_entities` and `entity_cooccurrences` without `bank_id`. Cross-bank FK edges reject preflight.
+
+The ledger records **pending dirty keys**, not row images or a sequence watermark. A batch selects visible pending IDs regardless of numeric position, reads current source rows in one REPEATABLE READ snapshot, closes present FK parents, reconciles active/archive moves, deletes absent target rows in reverse FK order and upserts parents before children. Native target cascades plus explicit captured child keys handle absent parents without enumerating a popular entity's whole graph. Exactly the selected IDs are deleted in the same transaction as target changes: late lower IDs and rollback gaps cannot be skipped, and replay/ack crashes roll back together. Generated columns are excluded from writes; PK and unique/expression keys come from PostgreSQL catalogs. HNSW builds once after historical loading.
+
+A bounded source/target UNION key-range sweep repairs and validates all eight tables, including target-only keys, and persists its cursor. This equality certificate plus ongoing capture permits final validation of only the bounded dirty tail. Under the exclusive fence, a fresh transaction reconciles/acknowledges the tail and atomically publishes route plus `cleaning_up`; it commits before unlocking. Tail/budget failures keep shared authoritative and retry. A healthy budget deferral persists capture and the completed certificate for the same-prefix retry; an interrupted uncheckpointed pre-publication owner is conservatively aborted.
+
+Cleanup is idempotent and resumable: short stability check, remove triggers only when no sibling job captures, purge only this attempt's deltas, drop verified native bank partial vector indexes CONCURRENTLY, delete shared rows in reverse FK batches, then ANALYZE (SKIP_LOCKED). No shared ledger TRUNCATE, VACUUM FULL, automatic VACUUM or REINDEX. Control-plane tables stay in the tenant schema.
