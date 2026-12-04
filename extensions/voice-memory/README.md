@@ -37,7 +37,7 @@ voice-memory/
 
 Enable `voice_memory` in `OMH_ENABLED_EXTENSIONS` on both API and worker workloads, supply `EXT_VOICE_MEMORY_QIANFAN_API_KEY` wherever ASR runs (`hindsight-api` with `HINDSIGHT_API_WORKER_ENABLED=true`, or dedicated `hindsight-worker` via `omh-worker`), and set `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true` if scraping `hindsight_async_operations` queue panels. Audio size limits reuse native `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB` (default `100` MB), capped in code at Qianfan's 500 MB ceiling. [Environment variables](DESIGN.md#environment-variables)
 
-Phase 1 includes a standalone Grafana dashboard (`monitoring/grafana/dashboards/voice-memory.json`) covering `file_convert_retain` backlog metrics and ASR latency/outcome/duration panels scraped from both API and worker `/metrics` endpoints.
+Phase 1 includes a standalone Grafana dashboard (`monitoring/grafana/dashboards/voice-memory.json` inside this extension package) covering `file_convert_retain` backlog metrics and ASR latency/outcome/duration panels scraped from both API and worker `/metrics` endpoints.
 
 ## Documentation
 

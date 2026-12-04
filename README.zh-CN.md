@@ -129,7 +129,6 @@ control-plane/
   overlay/               纯新增的前端覆盖文件（通用代理、注册表、扩展页面）
 docs/                    共享架构规范与矢量图资源
 docker/                  统一多阶段 Dockerfile、Bake 配置与 /app/omh-bin 入口包装器
-monitoring/              扩展独立 Grafana 监控看板
 ci/                      CI 脚本、非侵入合规审计与测试辅助工具
 scripts/                 构建工作区组装、卫生门禁与多扩展包打包脚本
 upstream/hindsight/      指向固定版本的官方 Hindsight 只读 submodule

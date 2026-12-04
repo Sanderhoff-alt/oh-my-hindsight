@@ -163,7 +163,7 @@ flowchart LR
 ### 指标与 Grafana 看板
 
 - **OTel 懒加载注册**：`hindsight-worker` 中 `initialize_metrics()` 在 `memory.initialize()` **之后**的 `create_worker_app()` 内执行（[`worker/main.py#L149`](https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/hindsight-api-slim/hindsight_api/worker/main.py#L149)）。在首次请求/转写时懒初始化 `opentelemetry.metrics.get_meter("voice_memory")` 指标，即可无缝输出到 API 与 Worker 两侧 `/metrics`。
-- **Grafana**：上游自带的 `hindsight-operations.json` 将 `file_convert_retain` 合并统计在通用 `operation="retain"` 计数内，且不包含异步队列深度或槽位面板。因此扩展随附一张独立的 `monitoring/grafana/dashboards/voice-memory.json`（不修改上游看板），一并涵盖 `hindsight_async_operations{operation_type="file_convert_retain"}` 队列深度/状态面板（需开启默认关闭的 `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true`），以及 ASR 成功率、错误分类、处理音频时长与 P50/P95 延迟面板。
+- **Grafana**：上游自带的 `hindsight-operations.json` 将 `file_convert_retain` 合并统计在通用 `operation="retain"` 计数内，且不包含异步队列深度或槽位面板。因此扩展随附一张独立的 `monitoring/grafana/dashboards/voice-memory.json`（位于本扩展包内，不修改上游看板），一并涵盖 `hindsight_async_operations{operation_type="file_convert_retain"}` 队列深度/状态面板（需开启默认关闭的 `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true`），以及 ASR 成功率、错误分类、处理音频时长与 P50/P95 延迟面板。
 
 ### 环境变量
 
