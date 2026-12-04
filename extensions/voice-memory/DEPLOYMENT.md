@@ -93,7 +93,7 @@ URL resolution precedence for `voice_memory` migrations and runtime reads/writes
   - `voice_memory_asr_duration_seconds_{bucket,count,sum}` (bucket boundaries `0.5`s to `600`s)
   - `voice_memory_asr_audio_duration_seconds_total`
   - Plus native `hindsight_async_operations{operation_type="file_convert_retain"}` when `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true`.
-* Import [voice-memory.json](../../monitoring/grafana/dashboards/voice-memory.json) into Grafana and scrape both API and worker targets to visualize pending `file_convert_retain` queue depth, ASR success rate, P50/P95 request latency, failure/timeout rates, and processed audio duration (cumulative and per-5m breakdown by format/outcome).
+* Import [voice-memory.json](monitoring/grafana/dashboards/voice-memory.json) into Grafana and scrape both API and worker targets to visualize pending `file_convert_retain` queue depth, ASR success rate, P50/P95 request latency, failure/timeout rates, and processed audio duration (cumulative and per-5m breakdown by format/outcome).
 
 ---
 

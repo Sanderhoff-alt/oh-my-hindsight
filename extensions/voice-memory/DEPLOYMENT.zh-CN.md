@@ -93,7 +93,7 @@
   - `voice_memory_asr_duration_seconds_{bucket,count,sum}`（分桶范围 `0.5s` ～ `600s`）
   - `voice_memory_asr_audio_duration_seconds_total`
   - 配合开启 `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true` 后的 `hindsight_async_operations{operation_type="file_convert_retain"}`
-* 仓库内置现成看板 [voice-memory.json](../../monitoring/grafana/dashboards/voice-memory.json)，导入 Grafana 并同时采集 API 与 Worker 端点即可查看 `file_convert_retain` 积压、ASR 成功率、P50/P95 延迟、超时/失败率以及每 5 分钟已转写音频时长。
+* 仓库内置现成看板 [voice-memory.json](monitoring/grafana/dashboards/voice-memory.json)，导入 Grafana 并同时采集 API 与 Worker 端点即可查看 `file_convert_retain` 积压、ASR 成功率、P50/P95 延迟、超时/失败率以及每 5 分钟已转写音频时长。
 
 ---
 

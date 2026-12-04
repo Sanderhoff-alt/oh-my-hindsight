@@ -37,7 +37,7 @@ voice-memory/
 
 在 API 与 Worker 工作负载的 `OMH_ENABLED_EXTENSIONS` 中启用 `voice_memory`，在执行 ASR 的运行时提供 `EXT_VOICE_MEMORY_QIANFAN_API_KEY`（单机一体 `HINDSIGHT_API_WORKER_ENABLED=true` 为 API 进程，分布式分离时为接入 `omh-worker` 的独立 `hindsight-worker`）；如需展示队列深度指标请开启 `HINDSIGHT_API_METRICS_BACKLOG_ENABLED=true`。音频体积门禁直接复用原生 `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`（默认 `100` MB），并在代码内强制不超过千帆 500 MB 硬上限。 [环境变量](DESIGN.zh-CN.md#环境变量)
 
-一期交付独立的 Grafana 运维看板（`monitoring/grafana/dashboards/voice-memory.json`），采集 API 与 Worker 两侧 `/metrics` 的 `file_convert_retain` 队列面板与 ASR 成功率/时长/延迟面板。
+一期交付独立的 Grafana 运维看板（本扩展包内置 `monitoring/grafana/dashboards/voice-memory.json`），采集 API 与 Worker 两侧 `/metrics` 的 `file_convert_retain` 队列面板与 ASR 成功率/时长/延迟面板。
 
 ## 文档
 

@@ -129,7 +129,6 @@ control-plane/
   overlay/               Purely additive control-plane files (proxies, registry, UI)
 docs/                    Shared architecture conventions and vector diagram assets
 docker/                  Unified multi-stage Dockerfile, bake config, and /app/omh-bin wrappers
-monitoring/              Standalone Grafana dashboards for extensions
 ci/                      CI scripts, compliance checks, and test helpers
 scripts/                 Workspace assembly, hygiene gates, and packaging scripts
 upstream/hindsight/      Read-only official Hindsight submodule pinned to v1.3.0
