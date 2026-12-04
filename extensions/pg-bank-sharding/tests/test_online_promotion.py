@@ -561,6 +561,11 @@ async def test_worker_before_migrations_and_store_shutdown(pg_db_url,monkeypatch
     store._core_dsn = pg_db_url
     try:
         await PromotionWorker(store).tick()
+        assert store._core_backend is None and store._coord_pool is None
+        await store._ensure_core_backend()  # explicit standalone callers still own backend creation
+        assert store._owns_core_backend
+        await PromotionWorker(store).tick()
+        assert store._coord_pool is None  # even a ready backend must wait for metadata
         await store.initialize()
         assert store._promotion_task is not None
         async with pg_conn(pg_db_url) as conn:

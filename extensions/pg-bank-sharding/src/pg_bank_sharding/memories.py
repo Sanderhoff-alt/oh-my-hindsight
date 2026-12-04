@@ -349,6 +349,17 @@ class ShardedPostgresMemories(PostgresMemories):
             return eng_backend
         return None
 
+    def _ready_core_backend(self) -> Any | None:
+        """Passively find a ready backend; native startup owns pg0 and its pool."""
+        backend = self._core_backend or self._adopt_engine_backend()
+        pool = getattr(backend, "_pool", None)
+        if pool is None or getattr(pool, "_closed", False):
+            return None
+        loop = getattr(pool, "_loop", None)
+        if loop is not None and loop.is_closed():
+            return None
+        return backend
+
     async def _ensure_core_backend(self) -> Any:
         if self._core_backend is not None and self._owns_core_backend:
             pool = getattr(self._core_backend,"_pool",None)

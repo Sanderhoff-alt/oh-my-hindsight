@@ -672,12 +672,16 @@ class PromotionWorker:
         self.cursors: dict[str,str] = {}
 
     async def tick(self) -> None:
+        backend = self.store._ready_core_backend()
+        if backend is None:
+            return
+        async with backend.acquire() as conn:
+            if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL',LEDGER):
+                return  # metadata migration is owned by the normal startup bridge
         promotion = Promotion(self.store)
         await promotion.validate()
         pool = await self.store._ensure_coord_pool()
         async with pool.acquire(timeout=5) as conn:
-            if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL',LEDGER):
-                return  # worker first: metadata migration is owned by the normal startup bridge
             rows = await conn.fetch(f'''SELECT tenant_schema,bank_id FROM {ROUTES_TABLE}
                 WHERE migration_state<>'idle' AND (retry_after IS NULL OR retry_after<=clock_timestamp())
                 ORDER BY updated_at LIMIT 32''')
