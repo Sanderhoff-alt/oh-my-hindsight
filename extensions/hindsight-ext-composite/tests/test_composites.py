@@ -470,3 +470,22 @@ async def test_composite_defense_llm_request_model_call_and_lifecycle(monkeypatc
         assert cls.alembic_version_locations() == []
         monkeypatch.setenv(env_key, f"hindsight_ext_composite:{cls.__name__}")
     assert collect_alembic_version_locations() == []
+
+
+def test_composite_classes_cover_all_upstream_extension_methods() -> None:
+    """Every public hook method declared on the 6 upstream Extension bases must be forwarded by its Composite* class."""
+    for base_cls, composite_cls in (
+        (HttpExtension, CompositeHttpExtension),
+        (MCPExtension, CompositeMCPExtension),
+        (OperationValidatorExtension, CompositeOperationValidator),
+        (MemoryDefenseExtension, CompositeMemoryDefense),
+        (LLMRequestExtension, CompositeLLMRequestExtension),
+        (ModelCallExtension, CompositeModelCallExtension),
+    ):
+        expected_hooks = {
+            name
+            for name, attr in base_cls.__dict__.items()
+            if not name.startswith("_") and (callable(attr) or isinstance(attr, (classmethod, staticmethod)))
+        }
+        missing = sorted(name for name in expected_hooks if name not in composite_cls.__dict__)
+        assert not missing, f"{composite_cls.__name__} missing upstream hook(s) from {base_cls.__name__}: {missing}"

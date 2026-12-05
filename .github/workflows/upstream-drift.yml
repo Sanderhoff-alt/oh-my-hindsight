@@ -1,0 +1,174 @@
+name: Upstream Drift Detector
+
+on:
+  schedule:
+    # Weekly on Monday at 02:00 UTC (10:00 Beijing time)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional upstream stable tag vX.Y.Z to probe (default: latest stable)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-drift-detector
+  cancel-in-progress: false
+
+jobs:
+  detect-upstream-drift:
+    name: Probe Upstream Stable Release & Contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            extensions/*/pyproject.toml
+            upstream/hindsight/uv.lock
+
+      - name: Check for new upstream stable release
+        id: check
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          args=(--check)
+          if [[ -n "$INPUT_TAG" ]]; then
+            args+=(--tag "$INPUT_TAG")
+          fi
+          output="$(bash scripts/sync-latest-stable.sh "${args[@]}")"
+          echo "$output"
+          current="$(awk -F' : ' '/^Current[[:space:]]*:/ {print $2}' <<<"$output" | xargs)"
+          target="$(awk -F' : ' '/^Target stable[[:space:]]*:/ {print $2}' <<<"$output" | awk '{print $1}')"
+          status="$(awk -F' : ' '/^Status[[:space:]]*:/ {print $2}' <<<"$output" | xargs)"
+          echo "current=${current}" >> "$GITHUB_OUTPUT"
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == "update-available" || -n "$INPUT_TAG" ]]; then
+            echo "should_probe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_probe=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report up-to-date status
+        if: steps.check.outputs.should_probe != 'true'
+        env:
+          CURRENT_REF: ${{ steps.check.outputs.current }}
+        run: |
+          {
+            echo '### Upstream Drift Detector'
+            echo "- Upstream is up-to-date at \`${CURRENT_REF}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Probe patches, static types, official hooks, and monkey-patch seams
+        if: steps.check.outputs.should_probe == 'true'
+        id: probe
+        env:
+          TARGET_TAG: ${{ steps.check.outputs.target }}
+          CURRENT_REF: ${{ steps.check.outputs.current }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          work="${RUNNER_TEMP:-/tmp}/omh-drift"
+          mkdir -p "$work"
+
+          run_check() {
+            local key="$1"
+            shift
+            local log_file="${work}/${key}.log"
+            if "$@" >"$log_file" 2>&1; then
+              echo "PASS" > "${work}/${key}.status"
+            else
+              echo "FAIL" > "${work}/${key}.status"
+            fi
+          }
+
+          # 1. Checkout target upstream tag in ephemeral runner, then check Control Plane patch drift
+          bash scripts/sync-latest-stable.sh --update --tag "$TARGET_TAG" --skip-patch-check
+          run_check cp_patches bash scripts/sync-latest-stable.sh --patch-drift-ref HEAD
+
+          # 2. Static type contract checks (ty) across all 3 extension packages against new upstream
+          run_check ty_composite bash -c 'cd extensions/hindsight-ext-composite && uv run --with ty ty check --config-file ../../ty.toml src'
+          run_check ty_sharding bash -c 'cd extensions/pg-bank-sharding && uv run --with ty ty check --config-file ../../ty.toml src'
+          run_check ty_voice bash -c 'cd extensions/voice-memory && uv run --with ty ty check --config-file ../../ty.toml src'
+
+          # 3. Runtime & monkey-patch contract probes
+          run_check composite_runtime bash -c 'cd extensions/hindsight-ext-composite && uv run --with pytest pytest tests/test_composites.py tests/test_lifecycle_bridge.py -q'
+          run_check sharding_seams bash -c 'cd extensions/pg-bank-sharding && uv run python -c "from pg_bank_sharding._seams import install_sharding_seams; install_sharding_seams(); print(\"pg-bank-sharding seam contracts verified.\")"'
+          run_check voice_imports bash -c 'cd extensions/voice-memory && uv run python -c "import voice_memory.http_extension, voice_memory.parser, voice_memory.repository; print(\"voice-memory upstream imports verified.\")"'
+
+          overall="compatible"
+          for f in "${work}"/*.status; do
+            if [[ "$(cat "$f")" != "PASS" ]]; then
+              overall="drift detected"
+              break
+            fi
+          done
+
+          report="${work}/issue-body.md"
+          {
+            echo "## Upstream Release Probe: \`${TARGET_TAG}\`"
+            echo ""
+            echo "- **Pinned baseline**: \`${CURRENT_REF}\`"
+            echo "- **Latest stable**: \`${TARGET_TAG}\`"
+            echo "- **Overall status**: **${overall}**"
+            echo "- **Workflow run**: ${RUN_URL}"
+            echo ""
+            echo "### Contract Check Matrix"
+            echo ""
+            echo "| Check | Scope | Status |"
+            echo "| --- | --- | --- |"
+            echo "| Control Plane patches | \`control-plane/patches/*.patch\` | \`$(cat "${work}/cp_patches.status")\` |"
+            echo "| Static types (\`ty\`) — composite | \`extensions/hindsight-ext-composite/src\` | \`$(cat "${work}/ty_composite.status")\` |"
+            echo "| Static types (\`ty\`) — sharding | \`extensions/pg-bank-sharding/src\` | \`$(cat "${work}/ty_sharding.status")\` |"
+            echo "| Static types (\`ty\`) — voice-memory | \`extensions/voice-memory/src\` | \`$(cat "${work}/ty_voice.status")\` |"
+            echo "| Runtime & monkey-patch — composite | 6 official extension hooks + \`MemoryEngine\` lifecycle patch | \`$(cat "${work}/composite_runtime.status")\` |"
+            echo "| Runtime & monkey-patch — sharding | \`install_sharding_seams()\` / \`verify_seam_contracts()\` | \`$(cat "${work}/sharding_seams.status")\` |"
+            echo "| Runtime imports — voice-memory | \`http_extension\`, \`parser\`, \`repository\` upstream imports | \`$(cat "${work}/voice_imports.status")\` |"
+            echo ""
+            for pair in \
+              "cp_patches:Control Plane Patch Drift" \
+              "ty_composite:Static Types (hindsight-ext-composite)" \
+              "ty_sharding:Static Types (pg-bank-sharding)" \
+              "ty_voice:Static Types (voice-memory)" \
+              "composite_runtime:Runtime & Monkey-Patch (hindsight-ext-composite)" \
+              "sharding_seams:Runtime & Monkey-Patch (pg-bank-sharding)" \
+              "voice_imports:Runtime Imports (voice-memory)"; do
+              key="${pair%%:*}"
+              label="${pair#*:}"
+              if [[ "$(cat "${work}/${key}.status")" != "PASS" ]]; then
+                echo "<details>"
+                echo "<summary>Failure details: ${label}</summary>"
+                echo ""
+                echo '```text'
+                tail -n 120 "${work}/${key}.log"
+                echo '```'
+                echo "</details>"
+                echo ""
+              fi
+            done
+            echo "### Local Upgrade Command"
+            echo ""
+            echo '```bash'
+            echo "bash scripts/sync-latest-stable.sh --update --tag ${TARGET_TAG}"
+            echo '```'
+          } > "$report"
+
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+          title="Upstream release ${TARGET_TAG}: ${overall}"
+          existing_num="$(gh issue list --state open --search "Upstream release ${TARGET_TAG} in:title" --json number,title --jq ".[] | select(.title | startswith(\"Upstream release ${TARGET_TAG}:\")) | .number" | head -n 1)"
+          if [[ -n "$existing_num" ]]; then
+            gh issue edit "$existing_num" --title "$title" --body-file "$report"
+            echo "Updated existing issue #${existing_num}."
+          else
+            gh issue create --title "$title" --body-file "$report"
+          fi
