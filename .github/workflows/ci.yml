@@ -172,7 +172,7 @@ jobs:
           cache-dependency-path: upstream/hindsight/package-lock.json
       - name: Cache Control Plane node_modules
         if: steps.scope.outputs.run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ runner.temp }}/omh-cp-build/node_modules
@@ -181,7 +181,7 @@ jobs:
           key: omh-cp-nm-${{ runner.os }}-node24-${{ hashFiles('upstream/hindsight/package-lock.json') }}-v2
       - name: Cache Control Plane Next.js build cache
         if: steps.scope.outputs.run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/omh-cp-build/hindsight-control-plane/.next/cache
           key: omh-cp-next-${{ runner.os }}-node24-${{ hashFiles('upstream/hindsight/package-lock.json') }}-${{ hashFiles('control-plane/patches/*.patch', 'control-plane/overlay/src/**', 'extensions/*/ui/**') }}
