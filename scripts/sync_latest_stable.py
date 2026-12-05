@@ -86,7 +86,10 @@ def check_patch_drift(upstream_dir: Path, patch_dir: Path, ref: str = "HEAD") ->
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
-            tf.extractall(path=tmp_path, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(path=tmp_path, filter="data")
+            else:
+                tf.extractall(path=tmp_path)
         cp_work = tmp_path / "hindsight-control-plane"
         if not cp_work.is_dir():
             sys.stderr.write(f"[FAIL] Extracted control-plane directory missing at {cp_work}\n")

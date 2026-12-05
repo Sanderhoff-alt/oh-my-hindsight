@@ -6,7 +6,7 @@ import dataclasses
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 from fastapi import APIRouter
 from hindsight_api.extensions.base import Extension
@@ -69,11 +69,11 @@ class _CompositeLifecycleMixin(Generic[TExt]):
 
     def __init__(self, config: dict[str, str] | None = None, *, children: Sequence[TExt] | None = None) -> None:
         cfg = dict(config or {})
-        super().__init__(cfg)  # type: ignore[call-arg]
+        cast(Any, super()).__init__(cfg)
         self.children = _resolve_children(cfg, self._child_base_cls, children)
 
     def set_context(self, context: "ExtensionContext") -> None:
-        super().set_context(context)  # type: ignore[misc]
+        cast(Any, super()).set_context(context)
         for child in self.children:
             child.set_context(context)
 
@@ -183,7 +183,7 @@ class _MCPCollisionGuard:
             return decorator
 
         def _guarded(fn: Callable[..., Any]) -> Any:
-            self._claim(str(explicit_name or fn.__name__))
+            self._claim(str(explicit_name or getattr(fn, "__name__", "")))
             return decorator(fn)
 
         return _guarded
@@ -202,7 +202,7 @@ class CompositeMCPExtension(_CompositeLifecycleMixin[MCPExtension], MCPExtension
         for child in self.children:
             owner = type(child).__name__
             before = _extract_mcp_tool_names(mcp)
-            child.register_tools(_MCPCollisionGuard(mcp, seen, owner), memory)  # type: ignore[arg-type]
+            child.register_tools(cast(Any, _MCPCollisionGuard(mcp, seen, owner)), memory)
             for name in _extract_mcp_tool_names(mcp) - before:
                 seen.setdefault(name, owner)
 

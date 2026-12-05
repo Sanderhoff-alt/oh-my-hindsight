@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 from hindsight_ext_composite.lifecycle import close_registered_parsers, prepare_engine_extensions
 from hindsight_ext_composite.manifest import ExtensionPackageManifest
@@ -53,11 +53,12 @@ def run_with_worker_hooks(
             raise first_error
         return close_result
 
-    engine_cls.initialize, engine_cls.close = _wrapped_initialize, _wrapped_close  # type: ignore[method-assign]
+    cls_any = cast(Any, engine_cls)
+    cls_any.initialize, cls_any.close = _wrapped_initialize, _wrapped_close
     try:
         worker_entry()
     finally:
-        engine_cls.initialize, engine_cls.close = orig_init, orig_close  # type: ignore[method-assign]
+        cls_any.initialize, cls_any.close = orig_init, orig_close
 
 
 def main(argv: Sequence[str] | None = None) -> None:

@@ -10,7 +10,7 @@ import re
 import sys
 import tomllib
 import types
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 _HYGIENE_SPEC = importlib.util.spec_from_file_location("_omh_hygiene", Path(__file__).resolve().with_name("check_extension_hygiene.py"))
@@ -163,8 +163,8 @@ def _walk_ts_files(entry_file: Path, repo_root: Path, overlay_src: Path) -> list
     return collected
 
 
-def _first_group(matches: object) -> set[str]:
-    return {next(g for g in m.groups() if g is not None) for m in matches if any(m.groups())}  # type: ignore[union-attr]
+def _first_group(matches: Iterable[re.Match[str]]) -> set[str]:
+    return {next(g for g in m.groups() if g is not None) for m in matches if any(m.groups())}
 
 
 def extract_frontend_extension_ids(repo_root: Path, registry_path: Path | None = None) -> set[str]:

@@ -767,8 +767,8 @@ def _extract_schema_flag(args: list[str], default_schema: str) -> str:
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": []},
 )
 def check_backup(
+    ctx: typer.Context,
     command_name: str = typer.Argument(..., help="Upstream command being checked (backup or restore)."),
-    ctx: typer.Context = typer.Context,
 ) -> None:
     """Block ``backup`` / ``restore`` on sharded schemas with actionable guidance."""
     config = HindsightConfig.from_env()

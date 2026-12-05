@@ -27,12 +27,9 @@ jobs:
         with:
           enable-cache: true
       - name: Run Python lint & complexity check (ruff)
-        run: >-
-          uvx ruff check --isolated
-          --select E,F,W,B,C901 --ignore E501
-          --config "lint.mccabe.max-complexity = 15"
-          --config 'lint.per-file-ignores = {"**/tests/**" = ["C901"], "scripts/test_*.py" = ["C901"]}'
-          extensions scripts
+        run: uvx ruff check --config ruff.toml extensions scripts
+      - name: Run Python static type check on scripts (ty)
+        run: uvx ty check --config-file ty.toml --extra-search-path extensions/hindsight-ext-composite/src scripts
       - name: Run non-invasive compliance audit
         run: bash ci/audit-non-invasive.sh
       - name: Run patch-drift and upstream sync checks
@@ -115,6 +112,8 @@ jobs:
                 uv_extra_args=(--with pytest-xdist)
                 pytest_extra_args=(-n 2 --dist loadscope --durations=20)
               fi
+              echo "Running Python static type check (ty) in ${pkg_dir}..."
+              uv run --with ty ty check --config-file ../../ty.toml src
               COVERAGE_FILE="$cov_data" uv run --with pytest --with pytest-cov "${uv_extra_args[@]}" pytest \
                 --cov=src --cov-report=term-missing --cov-report="json:${cov_json}" "${pytest_extra_args[@]}"
             )

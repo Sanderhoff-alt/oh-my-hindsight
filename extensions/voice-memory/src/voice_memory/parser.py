@@ -338,31 +338,34 @@ class QianfanASRParser(FileParser):
                 input_audio_ms=meta.duration_ms,
             )
 
-        common = {"meta": meta, "tenant_label": tenant_label, "started_mono": started_mono}
         try:
             transcript, provider_audio_ms, provider_request_id = await self._call_topspeed(file_data, meta, api_key)
         except _QianfanCallFailure as exc:
             await self._finish_attempt(
-                usage_id, **common, status="failed", outcome=exc.outcome,
+                usage_id, meta=meta, tenant_label=tenant_label, started_mono=started_mono,
+                status="failed", outcome=exc.outcome,
                 provider_audio_ms=exc.provider_audio_ms, provider_request_id=exc.provider_request_id,
                 error_code=exc.error_code, error=str(exc),
             )
             raise RuntimeError(str(exc)) from exc
         except Exception as exc:
             await self._finish_attempt(
-                usage_id, **common, status="failed", outcome="transcription_failed",
+                usage_id, meta=meta, tenant_label=tenant_label, started_mono=started_mono,
+                status="failed", outcome="transcription_failed",
                 error_code="transcription_failed", error=f"{type(exc).__name__}: {exc}",
             )
             raise
         except BaseException as exc:
             await self._finish_attempt(
-                usage_id, **common, status="failed", outcome="cancelled",
+                usage_id, meta=meta, tenant_label=tenant_label, started_mono=started_mono,
+                status="failed", outcome="cancelled",
                 error_code="cancelled", error=type(exc).__name__, suppress_cancel=True,
             )
             raise
 
         await self._finish_attempt(
-            usage_id, **common, status="succeeded", outcome="succeeded",
+            usage_id, meta=meta, tenant_label=tenant_label, started_mono=started_mono,
+            status="succeeded", outcome="succeeded",
             provider_audio_ms=provider_audio_ms, provider_request_id=provider_request_id,
         )
         return transcript

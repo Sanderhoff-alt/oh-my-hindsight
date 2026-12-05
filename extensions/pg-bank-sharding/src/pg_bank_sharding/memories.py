@@ -121,10 +121,11 @@ class _ShardedLinkExpansionRetriever(LinkExpansionRetriever):
         bank_id: str,
         fact_type: str,
         budget: int,
+        *args: Any,
         **kwargs: Any,
     ) -> Any:
         async with self._store._scoped_bank_route(bank_id, conn_or_pool=pool):
-            return await super().retrieve(pool, query_embedding_str, bank_id, fact_type, budget, **kwargs)
+            return await super().retrieve(pool, query_embedding_str, bank_id, fact_type, budget, *args, **kwargs)
 
 
 class ShardedEntityResolver(EntityResolver):
@@ -133,6 +134,8 @@ class ShardedEntityResolver(EntityResolver):
     def __init__(self, store: "ShardedPostgresMemories", pool: Any, **kwargs: Any) -> None:
         super().__init__(pool, **kwargs)
         self._store = store
+        self._pending_stats: dict[Any, Any] = self._pending_stats
+        self._pending_cooccurrences: dict[Any, Any] = self._pending_cooccurrences
         self._buffer_leases: dict[Any, tuple[Any, Lease]] = {}
         self._release_tasks: set[asyncio.Task] = set()
         self._flush_key: ContextVar[Any] = ContextVar("omh_resolver_flush_key", default=None)
@@ -364,7 +367,7 @@ class ShardedPostgresMemories(PostgresMemories):
         if self._core_backend is not None and self._owns_core_backend:
             pool = getattr(self._core_backend,"_pool",None)
             loop = getattr(pool,"_loop",None)
-            if loop is not None and loop.is_closed():
+            if pool is not None and loop is not None and loop.is_closed():
                 try:
                     pool.terminate()
                 except Exception:

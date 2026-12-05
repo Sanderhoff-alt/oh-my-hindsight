@@ -1,0 +1,6 @@
+[environment]
+python-version = "3.11"
+
+[rules]
+# @contextmanager / @asynccontextmanager with Iterator/AsyncIterator is standard in Python 3.11+.
+deprecated = "ignore"

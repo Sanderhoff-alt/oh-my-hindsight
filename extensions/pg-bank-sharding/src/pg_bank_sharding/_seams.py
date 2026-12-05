@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 from hindsight_api.config import DEFAULT_DATABASE_SCHEMA
 from hindsight_api.engine import schema as _schema_mod
@@ -127,13 +127,13 @@ async def _sharded_plan_bank_vector_indexes(
 
 @functools.wraps(_orig_reconcile_bank_vector_indexes)
 async def _sharded_reconcile_bank_vector_indexes(*args: Any, **kwargs: Any) -> Any:
-    store = get_memories()
-    if not callable(getattr(store,"operation",None)):
-        return await _orig_reconcile_bank_vector_indexes(*args,**kwargs)
-    bound = inspect.signature(_orig_reconcile_bank_vector_indexes).bind_partial(*args,**kwargs).arguments
+    store: Any = get_memories()
+    if not callable(getattr(store, "operation", None)):
+        return await _orig_reconcile_bank_vector_indexes(*args, **kwargs)
+    bound = inspect.signature(_orig_reconcile_bank_vector_indexes).bind_partial(*args, **kwargs).arguments
     async with store.operation():
-        async with store._scoped_bank_route(bound['bank_id'],conn_or_pool=bound['conn'],schema=bound['schema']):
-            return await _orig_reconcile_bank_vector_indexes(*args,**kwargs)
+        async with store._scoped_bank_route(bound["bank_id"], conn_or_pool=bound["conn"], schema=bound["schema"]):
+            return await _orig_reconcile_bank_vector_indexes(*args, **kwargs)
 
 
 _SEAM_PAIRS: tuple[tuple[Any, Any], ...] = (
@@ -165,7 +165,7 @@ def _rebind_module_attrs(modules: list[ModuleType]) -> None:
 def _wrap_engine_operation(original: Any, sig: inspect.Signature) -> Any:
     @functools.wraps(original)
     async def protected(self: Any, *args: Any, **kwargs: Any) -> Any:
-        store = get_memories()
+        store: Any = get_memories()
         operation = getattr(store, "operation", None)
         if not callable(operation):
             return await original(self, *args, **kwargs)
@@ -184,7 +184,7 @@ def _wrap_engine_operation(original: Any, sig: inspect.Signature) -> Any:
                     pass
             return await original(self, *args, **kwargs)
 
-    protected._omh_operation_seam = True  # type: ignore[attr-defined]
+    cast(Any, protected)._omh_operation_seam = True
     return protected
 
 
@@ -203,7 +203,7 @@ def _install_delete_bank_seam(engine_cls: Any) -> None:
             and not bound.arguments.get("fact_type")
             and not bound.arguments.get("_knowledge_bank")
         )
-        store = get_memories()
+        store: Any = get_memories()
         lifecycle = getattr(store, "bank_lifecycle", None)
         if full_delete and callable(lifecycle):
             await self._authenticate_tenant(bound.arguments["request_context"])
@@ -221,8 +221,8 @@ def _install_delete_bank_seam(engine_cls: Any) -> None:
         return await _orig_delete_bank(self, *args, **kwargs)
 
     if not getattr(engine_cls.delete_bank, "_omh_sharding_seam", False):
-        _sharded_delete_bank._omh_sharding_seam = True  # type: ignore[attr-defined]
-        engine_cls.delete_bank = _sharded_delete_bank  # type: ignore[method-assign]
+        cast(Any, _sharded_delete_bank)._omh_sharding_seam = True
+        engine_cls.delete_bank = _sharded_delete_bank
 
 
 def _install_operation_seams(engine_cls: Any) -> None:
@@ -250,8 +250,8 @@ def _install_reconcile_seam(loop_cls: Any) -> None:
         return result
 
     if not getattr(loop_cls._run_reconcile, "_omh_sharding_seam", False):
-        _sharded_run_reconcile._omh_sharding_seam = True  # type: ignore[attr-defined]
-        loop_cls._run_reconcile = _sharded_run_reconcile  # type: ignore[method-assign]
+        cast(Any, _sharded_run_reconcile)._omh_sharding_seam = True
+        loop_cls._run_reconcile = _sharded_run_reconcile
 
 
 def _install_engine_seams() -> None:

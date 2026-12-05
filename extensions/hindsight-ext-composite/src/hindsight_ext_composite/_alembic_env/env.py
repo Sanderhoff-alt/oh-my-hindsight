@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from alembic import context
 from sqlalchemy import engine_from_config, pool, text
 
 config = context.config
 
 
-def _base_opts(*, include_schemas: bool = False) -> tuple[str | None, dict[str, object]]:
+def _base_opts(*, include_schemas: bool = False) -> tuple[str | None, dict[str, Any]]:
     version_table = config.get_main_option("omh.version_table")
     target_schema = config.get_main_option("omh.target_schema") or None
-    opts: dict[str, object] = {"target_metadata": None}
+    opts: dict[str, Any] = {"target_metadata": None}
     if version_table:
         opts["version_table"] = version_table
     if target_schema:
