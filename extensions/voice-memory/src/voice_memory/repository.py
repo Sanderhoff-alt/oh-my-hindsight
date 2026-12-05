@@ -379,7 +379,11 @@ class AsrUsageRepository:
                 raise ValueError("start_date must be earlier than end_date")
             effective_period, trunc = "custom", "day"
             effective_end = normalize_utc(end_date) if end_date is not None else None
-            effective_start = normalize_utc(start_date) if start_date is not None else effective_end - timedelta(days=7)  # type: ignore[operator]
+            if start_date is not None:
+                effective_start = normalize_utc(start_date)
+            else:
+                assert effective_end is not None
+                effective_start = effective_end - timedelta(days=7)
         else:
             effective_period, effective_end = period, None
             if period == "1d":

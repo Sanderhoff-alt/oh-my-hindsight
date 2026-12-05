@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import asyncpg
 from hindsight_api.config import get_config
@@ -169,7 +169,7 @@ class ShardingConfig:
         raw_ttl = env.get(ENV_ROUTE_CACHE_TTL_SECONDS)
         ttl = float(raw_ttl) if raw_ttl is not None and raw_ttl.strip() else DEFAULT_ROUTE_CACHE_TTL_SECONDS
         return cls(
-            mode=raw_mode,  # type: ignore[arg-type]
+            mode=cast(Literal["auto", "none", "all_new", "allowlist"], raw_mode),
             tenant_allowlist=allowlist,
             route_cache_ttl_seconds=ttl,
             database_url=(env.get(ENV_DATABASE_URL) or "").strip() or None,
@@ -232,7 +232,7 @@ class RouteCache:
                 self._entries.pop(key, None)
                 return False, None
             self._entries.move_to_end(key)
-            return (True, None) if value is _MISSING_ROUTE else (True, value)  # type: ignore[return-value]
+            return (True, value) if isinstance(value, BankRoute) else (True, None)
 
     def get(self, tenant_schema: str, bank_id: str) -> BankRoute | None:
         return self.get_entry(tenant_schema, bank_id)[1]

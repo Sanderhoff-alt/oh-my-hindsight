@@ -14,7 +14,8 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -225,6 +226,128 @@ class Promotion:
             AND tgname='hindsight_reembed' AND NOT tgisinternal)''', fq_ident(self.schema,'memory_units')):
             raise ValueError('Finish reembedding before online promotion')
 
+    @asynccontextmanager
+    async def _acquire_slot(self, conn: Any) -> AsyncIterator[int]:
+        slot = None
+        for i in range(self.config.max_concurrent_migrations):
+            if await conn.fetchval('SELECT pg_try_advisory_lock($1,$2)', SLOTS, i):
+                slot = i
+                break
+        if slot is None:
+            raise TimeoutError('Cluster promotion slots are occupied; retry later')
+        try:
+            yield slot
+        finally:
+            await conn.fetchval('SELECT pg_advisory_unlock($1,$2)', SLOTS, slot)
+
+    async def _resume_deferred_cutover(self, conn: Any, row: Any) -> dict:
+        self.load(row)
+        self.tables = await catalog(conn, self.schema, self.prefix)
+        try:
+            for _ in range(100):
+                async with conn.transaction(isolation='repeatable_read'):
+                    n = await self.consume(conn)
+                if n < BATCH_SIZE:
+                    break
+            await self.cutover(conn)
+            await self.cleanup(conn)
+            return {'bank_id': self.bank, 'backend': 'sharded', 'table_prefix': self.prefix}
+        except CutoverDeferred:
+            return await self.defer(conn)
+        except BaseException as exc:
+            current = await self.state(conn)
+            if current['backend'] == 'shared' and not isinstance(exc, asyncio.CancelledError):
+                await self.abort(conn, str(exc))
+            raise
+
+    async def _handle_existing_state(self, conn: Any) -> dict | None:
+        row = await self.state(conn)
+        if not row:
+            return None
+        if row['backend'] == 'sharded':
+            if row['migration_state'] == 'cleaning_up':
+                self.load(row)
+                await self.cleanup(conn)
+            return {'bank_id': self.bank, 'backend': 'sharded'}
+        if row['migration_state'] == 'catching_up' and decode(row['progress']).get('cutover_deferred'):
+            return await self._resume_deferred_cutover(conn, row)
+        if row['migration_state'] == 'failed' and not row['promotion_prefix']:
+            await conn.execute(
+                f"UPDATE {ROUTES_TABLE} SET migration_state='idle' WHERE tenant_schema=$1 AND bank_id=$2",
+                self.schema,
+                self.bank,
+            )
+            row = await self.state(conn)
+        if row and row['migration_state'] != 'idle':
+            self.load(row)
+            await self.abort(conn, 'Recovered interrupted pre-cutover attempt')
+            return {'bank_id': self.bank, 'backend': 'shared', 'migration_state': 'failed'}
+        if row and row['policy'] == 'pinned_shared':
+            raise ValueError('Bank is pinned_shared; change policy explicitly before promoting')
+        return None
+
+    async def _admit_promotion(self, conn: Any, *, automatic: bool) -> None:
+        async with session_lock(conn, ADMISSION, 0):
+            async with conn.transaction():
+                capacity = await conn.fetchval(
+                    f"SELECT count(*) FROM {ROUTES_TABLE} WHERE backend='sharded' OR promotion_prefix IS NOT NULL"
+                )
+                if capacity >= self.config.max_sharded_banks:
+                    if automatic:
+                        raise ValueError('Automatic shard capacity circuit breaker is open')
+                    logger.warning('Manual promotion exceeds automatic shard capacity cap')
+                await conn.execute(
+                    f'''INSERT INTO {ROUTES_TABLE} (tenant_schema,bank_id,backend)
+                        VALUES($1,$2,'shared') ON CONFLICT DO NOTHING''',
+                    self.schema,
+                    self.bank,
+                )
+                for _ in range(32):
+                    if not await conn.fetchval(
+                        f"SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND (table_prefix=$2 OR promotion_prefix=$2))",
+                        self.schema,
+                        self.prefix,
+                    ):
+                        break
+                    self.prefix = 'bank_' + secrets.token_hex(4)
+                else:
+                    raise RuntimeError('Cannot reserve a unique promotion prefix')
+                reserved = await conn.execute(
+                    f'''UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$3,
+                        attempt_id=$4,capture_ready=false,progress='{{}}',last_error=NULL,retry_after=NULL,
+                        updated_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' AND policy<>'pinned_shared' ''',
+                    self.schema,
+                    self.bank,
+                    self.prefix,
+                    self.attempt,
+                )
+                if reserved != 'UPDATE 1':
+                    raise ValueError('Bank route or pinned policy changed before admission')
+
+    async def _execute_promotion(self, conn: Any) -> dict:
+        try:
+            await self.prepare(conn)
+            await self.copy_and_verify(conn)
+            await self.cutover(conn)
+            await self.cleanup(conn)
+        except CutoverDeferred:
+            return await self.defer(conn)
+        except BaseException as exc:
+            row = await self.state(conn)
+            if row and row['backend'] == 'shared':
+                # Cancellation leaves a durable attempt; a fresh owner aborts it safely.
+                if not isinstance(exc, asyncio.CancelledError):
+                    await self.abort(conn, str(exc))
+            elif row:
+                await conn.execute(
+                    f'UPDATE {ROUTES_TABLE} SET last_error=$3 WHERE tenant_schema=$1 AND bank_id=$2',
+                    self.schema,
+                    self.bank,
+                    str(exc),
+                )
+            raise
+        return {'bank_id': self.bank, 'backend': 'sharded', 'table_prefix': self.prefix}
+
     async def run(self, bank: str, schema: str = 'public', *, dry_run: bool = False, automatic: bool = False) -> dict:
         dsn = await self.validate()  # no metadata/DDL artifacts before topology validation
         self.bank, self.schema = bank, schema
@@ -234,94 +357,19 @@ class Promotion:
                 return await self.report(conn, bank, schema)
             await self.store._ensure_route_table_ready()
             async with AsyncExitStack() as stack:
-                await stack.enter_async_context(session_lock(conn, OWNER, _advisory_key(schema,bank)))
-                slot = None
-                for i in range(self.config.max_concurrent_migrations):
-                    if await conn.fetchval('SELECT pg_try_advisory_lock($1,$2)', SLOTS, i):
-                        slot = i
-                        break
-                if slot is None:
-                    raise TimeoutError('Cluster promotion slots are occupied; retry later')
-                try:
-                    row = await self.state(conn)
-                    if row and row['backend']=='sharded':
-                        if row['migration_state']=='cleaning_up':
-                            self.load(row)
-                            await self.cleanup(conn)
-                        return {'bank_id':bank,'backend':'sharded'}
-                    if row and row['migration_state']=='catching_up' and decode(row['progress']).get('cutover_deferred'):
-                        self.load(row)
-                        self.tables = await catalog(conn,schema,self.prefix)
-                        try:
-                            for _ in range(100):
-                                async with conn.transaction(isolation='repeatable_read'):
-                                    n = await self.consume(conn)
-                                if n<BATCH_SIZE:
-                                    break
-                            await self.cutover(conn)
-                            await self.cleanup(conn)
-                            return {'bank_id':bank,'backend':'sharded','table_prefix':self.prefix}
-                        except CutoverDeferred:
-                            return await self.defer(conn)
-                        except BaseException as exc:
-                            current = await self.state(conn)
-                            if current['backend']=='shared' and not isinstance(exc,asyncio.CancelledError):
-                                await self.abort(conn,str(exc))
-                            raise
-                    if row and row['migration_state']=='failed' and not row['promotion_prefix']:
-                        await conn.execute(f"UPDATE {ROUTES_TABLE} SET migration_state='idle' WHERE tenant_schema=$1 AND bank_id=$2",schema,bank)
-                        row = await self.state(conn)
-                    if row and row['migration_state']!='idle':
-                        self.load(row)
-                        await self.abort(conn, 'Recovered interrupted pre-cutover attempt')
-                        return {'bank_id':bank,'backend':'shared','migration_state':'failed'}
-                    if row and row['policy']=='pinned_shared':
-                        raise ValueError('Bank is pinned_shared; change policy explicitly before promoting')
-                    if not await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {fq_ident(schema,"banks")} WHERE bank_id=$1)', bank):
-                        raise ValueError(f'Bank {bank!r} does not exist')
-                    self.prefix, self.attempt = 'bank_'+secrets.token_hex(4), secrets.token_hex(16)
-                    self.tables = await catalog(conn,schema,self.prefix)
-                    await self.preflight(conn)
-                    async with session_lock(conn, ADMISSION, 0):
-                        async with conn.transaction():
-                            capacity = await conn.fetchval(f"SELECT count(*) FROM {ROUTES_TABLE} WHERE backend='sharded' OR promotion_prefix IS NOT NULL")
-                            if capacity >= self.config.max_sharded_banks:
-                                if automatic:
-                                    raise ValueError('Automatic shard capacity circuit breaker is open')
-                                logger.warning('Manual promotion exceeds automatic shard capacity cap')
-                            await conn.execute(f'''INSERT INTO {ROUTES_TABLE} (tenant_schema,bank_id,backend)
-                                VALUES($1,$2,'shared') ON CONFLICT DO NOTHING''',schema,bank)
-                            for _ in range(32):
-                                if not await conn.fetchval(f"SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND (table_prefix=$2 OR promotion_prefix=$2))",schema,self.prefix):
-                                    break
-                                self.prefix = 'bank_'+secrets.token_hex(4)
-                            else:
-                                raise RuntimeError('Cannot reserve a unique promotion prefix')
-                            reserved = await conn.execute(f'''UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$3,
-                                attempt_id=$4,capture_ready=false,progress='{{}}',last_error=NULL,retry_after=NULL,
-                                updated_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' AND policy<>'pinned_shared' ''',schema,bank,self.prefix,self.attempt)
-                            if reserved != 'UPDATE 1':
-                                raise ValueError('Bank route or pinned policy changed before admission')
-                    self.tables = await catalog(conn,schema,self.prefix)
-                    try:
-                        await self.prepare(conn)
-                        await self.copy_and_verify(conn)
-                        await self.cutover(conn)
-                        await self.cleanup(conn)
-                    except CutoverDeferred:
-                        return await self.defer(conn)
-                    except BaseException as exc:
-                        row = await self.state(conn)
-                        if row and row['backend']=='shared':
-                            # Cancellation leaves a durable attempt; a fresh owner aborts it safely.
-                            if not isinstance(exc, asyncio.CancelledError):
-                                await self.abort(conn,str(exc))
-                        elif row:
-                            await conn.execute(f'UPDATE {ROUTES_TABLE} SET last_error=$3 WHERE tenant_schema=$1 AND bank_id=$2',schema,bank,str(exc))
-                        raise
-                    return {'bank_id':bank,'backend':'sharded','table_prefix':self.prefix}
-                finally:
-                    await conn.fetchval('SELECT pg_advisory_unlock($1,$2)',SLOTS,slot)
+                await stack.enter_async_context(session_lock(conn, OWNER, _advisory_key(schema, bank)))
+                await stack.enter_async_context(self._acquire_slot(conn))
+                existing = await self._handle_existing_state(conn)
+                if existing is not None:
+                    return existing
+                if not await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {fq_ident(schema,"banks")} WHERE bank_id=$1)', bank):
+                    raise ValueError(f'Bank {bank!r} does not exist')
+                self.prefix, self.attempt = 'bank_' + secrets.token_hex(4), secrets.token_hex(16)
+                self.tables = await catalog(conn, schema, self.prefix)
+                await self.preflight(conn)
+                await self._admit_promotion(conn, automatic=automatic)
+                self.tables = await catalog(conn, schema, self.prefix)
+                return await self._execute_promotion(conn)
         finally:
             await conn.close()
 
@@ -671,71 +719,104 @@ class PromotionWorker:
         self.store = store
         self.cursors: dict[str,str] = {}
 
+    async def _recover_pending(self, pool: Any) -> bool:
+        async with pool.acquire(timeout=5) as conn:
+            rows = await conn.fetch(
+                f'''SELECT tenant_schema,bank_id FROM {ROUTES_TABLE}
+                    WHERE migration_state<>'idle' AND (retry_after IS NULL OR retry_after<=clock_timestamp())
+                    ORDER BY updated_at LIMIT 32'''
+            )
+        for row in rows:
+            if self.store._promotion_stopping:
+                return False
+            try:
+                await Promotion(self.store).run(row['bank_id'], row['tenant_schema'])
+            except Exception as exc:
+                logger.warning('Promotion recovery deferred: %s', exc)
+        return True
+
+    async def _discover_schemas(self) -> list[str]:
+        engine = self.store._resolve_engine()
+        schemas = {get_config().database_schema or DEFAULT_DATABASE_SCHEMA}
+        tenant = getattr(engine, '_tenant_extension', None)
+        if tenant:
+            schemas.update(t.schema for t in await tenant.list_tenants() if t.schema)
+        return sorted(schemas)
+
+    async def _evaluate_candidate(self, conn: Any, schema: str, bank: str, config: Any) -> bool:
+        async with conn.transaction():
+            await conn.execute(
+                f"INSERT INTO {ROUTES_TABLE}(tenant_schema,bank_id,backend) VALUES($1,$2,'shared') ON CONFLICT DO NOTHING",
+                schema,
+                bank,
+            )
+            row = await conn.fetchrow(
+                f'''SELECT *,clock_timestamp() AS sampled_now FROM {ROUTES_TABLE}
+                    WHERE tenant_schema=$1 AND bank_id=$2 FOR UPDATE''',
+                schema,
+                bank,
+            )
+            if row['backend'] != 'shared' or row['policy'] == 'pinned_shared' or row['migration_state'] != 'idle':
+                return False
+            if row['retry_after'] and row['retry_after'] > row['sampled_now']:
+                return False
+            if row['policy'] == 'pinned_sharded':
+                return True
+            if config.mode != 'auto' or config.promote_min_rows == 0:
+                return False
+            if row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < SAMPLE_INTERVAL:
+                return False
+            n = await conn.fetchval(
+                f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema,"memory_units")} WHERE bank_id=$1 LIMIT $2) s',
+                bank,
+                config.promote_min_rows,
+            )
+            samples = row['threshold_samples'] + 1 if n >= config.promote_min_rows else 0
+            await conn.execute(
+                f'UPDATE {ROUTES_TABLE} SET threshold_samples=$3,sampled_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2',
+                schema,
+                bank,
+                samples,
+            )
+            return samples >= 2
+
+    async def _collect_due_banks(self, pool: Any, schema: str, config: Any) -> list[str]:
+        due: list[str] = []
+        async with pool.acquire(timeout=5) as conn:
+            if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', fq_ident(schema, 'banks')):
+                return due
+            candidates = await conn.fetch(
+                f'''SELECT bank_id FROM {fq_ident(schema,'banks')}
+                    WHERE bank_id>$1 ORDER BY bank_id LIMIT 100''',
+                self.cursors.get(schema, ''),
+            )
+            self.cursors[schema] = candidates[-1]['bank_id'] if candidates else ''
+            for b in candidates:
+                if await self._evaluate_candidate(conn, schema, b['bank_id'], config):
+                    due.append(b['bank_id'])
+        return due
+
     async def tick(self) -> None:
         backend = self.store._ready_core_backend()
         if backend is None:
             return
         async with backend.acquire() as conn:
-            if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL',LEDGER):
+            if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', LEDGER):
                 return  # metadata migration is owned by the normal startup bridge
-        promotion = Promotion(self.store)
-        await promotion.validate()
+        await Promotion(self.store).validate()
         pool = await self.store._ensure_coord_pool()
-        async with pool.acquire(timeout=5) as conn:
-            rows = await conn.fetch(f'''SELECT tenant_schema,bank_id FROM {ROUTES_TABLE}
-                WHERE migration_state<>'idle' AND (retry_after IS NULL OR retry_after<=clock_timestamp())
-                ORDER BY updated_at LIMIT 32''')
-        for row in rows:
-            if self.store._promotion_stopping:
-                return
-            try:
-                await Promotion(self.store).run(row['bank_id'],row['tenant_schema'])
-            except Exception as exc:
-                logger.warning('Promotion recovery deferred: %s',exc)
+        if not await self._recover_pending(pool):
+            return
         config = self.store._sharding_config
         # Explicit intent and recovery run in all modes; threshold admissions only in auto.
-        engine = self.store._resolve_engine()
-        schemas = {get_config().database_schema or DEFAULT_DATABASE_SCHEMA}
-        tenant = getattr(engine,'_tenant_extension',None)
-        if tenant:
-            schemas.update(t.schema for t in await tenant.list_tenants() if t.schema)
-        for schema in sorted(schemas):
-            due = []
-            async with pool.acquire(timeout=5) as conn:
-                if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL',fq_ident(schema,'banks')):
-                    continue
-                candidates = await conn.fetch(f'''SELECT bank_id FROM {fq_ident(schema,'banks')}
-                    WHERE bank_id>$1 ORDER BY bank_id LIMIT 100''',self.cursors.get(schema,''))
-                self.cursors[schema] = candidates[-1]['bank_id'] if candidates else ''
-                for b in candidates:
-                    bank = b['bank_id']
-                    async with conn.transaction():
-                        await conn.execute(f"INSERT INTO {ROUTES_TABLE}(tenant_schema,bank_id,backend) VALUES($1,$2,'shared') ON CONFLICT DO NOTHING",schema,bank)
-                        row = await conn.fetchrow(f'''SELECT *,clock_timestamp() AS sampled_now FROM {ROUTES_TABLE}
-                            WHERE tenant_schema=$1 AND bank_id=$2 FOR UPDATE''',schema,bank)
-                        if row['backend']!='shared' or row['policy']=='pinned_shared' or row['migration_state']!='idle':
-                            continue
-                        if row['retry_after'] and row['retry_after']>row['sampled_now']:
-                            continue
-                        if row['policy']=='pinned_sharded':
-                            due.append(bank)
-                            continue
-                        if config.mode!='auto' or config.promote_min_rows==0:
-                            continue
-                        if row['sampled_at'] and (row['sampled_now']-row['sampled_at']).total_seconds()<SAMPLE_INTERVAL:
-                            continue
-                        n = await conn.fetchval(f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema,"memory_units")} WHERE bank_id=$1 LIMIT $2) s',bank,config.promote_min_rows)
-                        samples = row['threshold_samples']+1 if n>=config.promote_min_rows else 0
-                        await conn.execute(f'UPDATE {ROUTES_TABLE} SET threshold_samples=$3,sampled_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2',schema,bank,samples)
-                        if samples>=2:
-                            due.append(bank)
-            for bank in due:
+        for schema in await self._discover_schemas():
+            for bank in await self._collect_due_banks(pool, schema, config):
                 if self.store._promotion_stopping:
                     return
                 try:
-                    await Promotion(self.store).run(bank,schema,automatic=True)
+                    await Promotion(self.store).run(bank, schema, automatic=True)
                 except Exception as exc:
-                    logger.warning('Automatic promotion deferred for %s/%s: %s',schema,bank,exc)
+                    logger.warning('Automatic promotion deferred for %s/%s: %s', schema, bank, exc)
 
     async def run(self) -> None:
         while not self.store._promotion_stopping:

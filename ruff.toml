@@ -1,0 +1,10 @@
+[lint]
+select = ["E", "F", "W", "B", "C901"]
+ignore = ["E501"]
+
+[lint.mccabe]
+max-complexity = 15
+
+[lint.per-file-ignores]
+"**/tests/**" = ["C901"]
+"scripts/test_*.py" = ["C901"]

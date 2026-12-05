@@ -94,20 +94,19 @@ function isDataplaneTarget(rawUrl: string, dataplaneUrl: string): boolean {
   }
 }
 
-async function injectRequestAuth(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-  config: DataplaneAuthConfig
-): Promise<[RequestInfo | URL, RequestInit | undefined]> {
-  const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-  if (!isDataplaneTarget(targetUrl, config.dataplaneUrl)) {
-    return [input, init];
-  }
+function extractRequestUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  return input instanceof URL ? input.toString() : input.url;
+}
 
+function mergeDataplaneRequestHeaders(
+  baseHeaders: HeadersInit | undefined,
+  resolvedAuth: string | undefined,
+  config: DataplaneAuthConfig
+): Headers {
   const defaultKey = trimToken(config.defaultApiKey);
   const defaultBearer = defaultKey ? `Bearer ${defaultKey}` : undefined;
-  const resolvedAuth = await resolveDataplaneAuthHeader(config.defaultApiKey);
-  const merged = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  const merged = new Headers(baseHeaders);
 
   if (!merged.has("user-agent") && config.userAgent) {
     merged.set("User-Agent", config.userAgent);
@@ -116,6 +115,21 @@ async function injectRequestAuth(
   if (resolvedAuth && (!existingAuth || existingAuth === defaultBearer)) {
     merged.set("Authorization", resolvedAuth);
   }
+  return merged;
+}
+
+async function injectRequestAuth(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  config: DataplaneAuthConfig
+): Promise<[RequestInfo | URL, RequestInit | undefined]> {
+  if (!isDataplaneTarget(extractRequestUrl(input), config.dataplaneUrl)) {
+    return [input, init];
+  }
+
+  const resolvedAuth = await resolveDataplaneAuthHeader(config.defaultApiKey);
+  const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+  const merged = mergeDataplaneRequestHeaders(baseHeaders, resolvedAuth, config);
 
   return input instanceof Request && !init?.headers
     ? [new Request(input, { headers: merged }), init]

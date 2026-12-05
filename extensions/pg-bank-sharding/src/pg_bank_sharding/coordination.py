@@ -23,7 +23,9 @@ def database_identity(dsn: str) -> tuple:
     """Conservative ordinary DSN equivalence; proxies/alias discovery are excluded."""
     u = make_url(dsn.replace('postgres://', 'postgresql://', 1))
     host = u.host or u.query.get('host') or 'localhost'
-    return (str(host).lower(), u.port or int(u.query.get('port', 5432)), u.database,
+    raw_port = u.query.get('port', '5432')
+    port = u.port or int(raw_port[0] if isinstance(raw_port, tuple) else raw_port)
+    return (str(host).lower(), port, u.database,
             tuple(sorted((k, v) for k, v in u.query.items() if k not in {'application_name', 'sslmode', 'host', 'port'})))
 
 

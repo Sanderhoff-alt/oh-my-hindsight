@@ -7,7 +7,7 @@ import inspect
 import logging
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter
 from hindsight_api.extensions.http import HttpExtension
@@ -191,8 +191,9 @@ class OmhLifecycleBridgeHttpExtension(HttpExtension):
                 await self._prepare_runtime(memory)
                 return res
 
-            memory.initialize = _wrapped_initialize  # type: ignore[method-assign]
-            memory._omh_lifecycle_wrapped = True  # type: ignore[attr-defined]
+            mem_any = cast(Any, memory)
+            mem_any.initialize = _wrapped_initialize
+            mem_any._omh_lifecycle_wrapped = True
         return APIRouter()
 
     def _resolve_engine(self) -> Any:
