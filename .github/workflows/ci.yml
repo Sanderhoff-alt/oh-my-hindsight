@@ -164,7 +164,7 @@ jobs:
             echo '### Coverage'
             echo '- **Skipped**: No Control Plane, overlay, extension UI, or workflow files changed in this PR.'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.scope.outputs.run == 'true'
         with:
           node-version: "24"
