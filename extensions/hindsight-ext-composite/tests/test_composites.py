@@ -485,7 +485,7 @@ def test_composite_classes_cover_all_upstream_extension_methods() -> None:
         expected_hooks = {
             name
             for name, attr in base_cls.__dict__.items()
-            if not name.startswith("_") and callable(attr)
+            if not name.startswith("_") and (callable(attr) or isinstance(attr, (classmethod, staticmethod)))
         }
         missing = sorted(name for name in expected_hooks if name not in composite_cls.__dict__)
         assert not missing, f"{composite_cls.__name__} missing upstream hook(s) from {base_cls.__name__}: {missing}"

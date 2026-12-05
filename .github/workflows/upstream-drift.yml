@@ -60,10 +60,12 @@ jobs:
 
       - name: Report up-to-date status
         if: steps.check.outputs.should_probe != 'true'
+        env:
+          CURRENT_REF: ${{ steps.check.outputs.current }}
         run: |
           {
             echo '### Upstream Drift Detector'
-            echo "- Upstream is up-to-date at \`${{ steps.check.outputs.current }}\`."
+            echo "- Upstream is up-to-date at \`${CURRENT_REF}\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Probe patches, static types, official hooks, and monkey-patch seams
@@ -75,7 +77,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set +e
           work="${RUNNER_TEMP:-/tmp}/omh-drift"
           mkdir -p "$work"
 
@@ -83,17 +84,16 @@ jobs:
             local key="$1"
             shift
             local log_file="${work}/${key}.log"
-            "$@" >"$log_file" 2>&1
-            local rc=$?
-            if (( rc == 0 )); then
+            if "$@" >"$log_file" 2>&1; then
               echo "PASS" > "${work}/${key}.status"
             else
               echo "FAIL" > "${work}/${key}.status"
             fi
           }
 
-          # 1. Checkout target upstream tag in ephemeral runner + Control Plane patch drift
-          run_check cp_patches bash scripts/sync-latest-stable.sh --update --tag "$TARGET_TAG"
+          # 1. Checkout target upstream tag in ephemeral runner, then check Control Plane patch drift
+          bash scripts/sync-latest-stable.sh --update --tag "$TARGET_TAG" --skip-patch-check
+          run_check cp_patches bash scripts/sync-latest-stable.sh --patch-drift-ref HEAD
 
           # 2. Static type contract checks (ty) across all 3 extension packages against new upstream
           run_check ty_composite bash -c 'cd extensions/hindsight-ext-composite && uv run --with ty ty check --config-file ../../ty.toml src'
