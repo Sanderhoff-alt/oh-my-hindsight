@@ -34,6 +34,27 @@ function validateAndEncodeSubpath(rawSegments: string[] | undefined): string[] |
   return decodedSegments;
 }
 
+function collectRequestExtraHeaders(request: NextRequest): Record<string, string> {
+  const extraHeaders: Record<string, string> = {};
+  for (const name of ["content-type", "accept", "last-event-id"]) {
+    const val = request.headers.get(name);
+    if (val) extraHeaders[name] = val;
+  }
+  return extraHeaders;
+}
+
+function buildPassthroughResponseHeaders(upstream: Response): Headers {
+  const responseHeaders = new Headers();
+  for (const name of PASSTHROUGH_RESPONSE_HEADERS) {
+    const value = upstream.headers.get(name);
+    if (value) responseHeaders.set(name, value);
+  }
+  if ((responseHeaders.get("content-type") || "").includes("text/event-stream")) {
+    responseHeaders.set("Cache-Control", "no-cache, no-transform");
+  }
+  return responseHeaders;
+}
+
 async function handleExtProxy(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> }
@@ -57,13 +78,7 @@ async function handleExtProxy(
     return NextResponse.json({ error: "Invalid upstream target origin" }, { status: 403 });
   }
 
-  const extraHeaders: Record<string, string> = {};
-  for (const name of ["content-type", "accept", "last-event-id"]) {
-    const val = request.headers.get(name);
-    if (val) extraHeaders[name] = val;
-  }
-
-  const headers = await resolveDataplaneHeaders(extraHeaders, { userAgent: USER_AGENT });
+  const headers = await resolveDataplaneHeaders(collectRequestExtraHeaders(request), { userAgent: USER_AGENT });
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
 
   try {
@@ -76,15 +91,7 @@ async function handleExtProxy(
       signal: request.signal,
     } as RequestInit);
 
-    const responseHeaders = new Headers();
-    for (const name of PASSTHROUGH_RESPONSE_HEADERS) {
-      const value = upstream.headers.get(name);
-      if (value) responseHeaders.set(name, value);
-    }
-    if ((responseHeaders.get("content-type") || "").includes("text/event-stream")) {
-      responseHeaders.set("Cache-Control", "no-cache, no-transform");
-    }
-
+    const responseHeaders = buildPassthroughResponseHeaders(upstream);
     const isNullBody = [204, 205, 304].includes(upstream.status) || request.method === "HEAD";
     return new NextResponse(isNullBody ? null : upstream.body, {
       status: upstream.status,

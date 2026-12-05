@@ -162,13 +162,34 @@ def _rebind_module_attrs(modules: list[ModuleType]) -> None:
                     break
 
 
-def _install_engine_seams() -> None:
-    global _orig_delete_bank, _orig_run_consolidation_reconcile
+def _wrap_engine_operation(original: Any, sig: inspect.Signature) -> Any:
+    @functools.wraps(original)
+    async def protected(self: Any, *args: Any, **kwargs: Any) -> Any:
+        store = get_memories()
+        operation = getattr(store, "operation", None)
+        if not callable(operation):
+            return await original(self, *args, **kwargs)
+        bound = sig.bind_partial(self, *args, **kwargs)
+        request = bound.arguments.get("request_context")
+        if request is not None:
+            await self._authenticate_tenant(request)
+        bank = bound.arguments.get("bank_id")
+        if bank is None and isinstance(bound.arguments.get("task_dict"), dict):
+            bank = bound.arguments["task_dict"].get("bank_id")
+        async with operation():
+            # Storage acquires lazily on first touch. Bank creation is the
+            # core-row-lock boundary and must protect before taking that lock.
+            if bank is not None and original.__name__ == "_ensure_bank_exists":
+                async with store._scoped_bank_route(bank):
+                    pass
+            return await original(self, *args, **kwargs)
 
-    from hindsight_api.engine import maintenance as maint_mod
-    from hindsight_api.engine import memory_engine as me_mod
+    protected._omh_operation_seam = True  # type: ignore[attr-defined]
+    return protected
 
-    engine_cls = me_mod.MemoryEngine
+
+def _install_delete_bank_seam(engine_cls: Any) -> None:
+    global _orig_delete_bank
     if _orig_delete_bank is None:
         _orig_delete_bank = engine_cls.delete_bank
     delete_sig = inspect.signature(_orig_delete_bank)
@@ -189,51 +210,33 @@ def _install_engine_seams() -> None:
             async with lifecycle([bound.arguments["bank_id"]]):
                 result = await _orig_delete_bank(self, *args, **kwargs)
                 from pg_bank_sharding.promotion import Promotion
+
                 await Promotion(store).cancel_deleted(bound.arguments["bank_id"], store._schema())
                 await store.drop_bank_storage(bound.arguments["bank_id"])
                 return result
-        if callable(getattr(store,"operation",None)):
+        if callable(getattr(store, "operation", None)):
             await self._authenticate_tenant(bound.arguments["request_context"])
             async with store.operation():
-                return await _orig_delete_bank(self,*args,**kwargs)
+                return await _orig_delete_bank(self, *args, **kwargs)
         return await _orig_delete_bank(self, *args, **kwargs)
 
     if not getattr(engine_cls.delete_bank, "_omh_sharding_seam", False):
         _sharded_delete_bank._omh_sharding_seam = True  # type: ignore[attr-defined]
         engine_cls.delete_bank = _sharded_delete_bank  # type: ignore[method-assign]
 
+
+def _install_operation_seams(engine_cls: Any) -> None:
     for name, fn in list(engine_cls.__dict__.items()):
         if name == "delete_bank" or not inspect.iscoroutinefunction(fn):
             continue
         signature = inspect.signature(fn)
         if not ({"bank_id", "task_dict"} & set(signature.parameters)) or getattr(fn, "_omh_operation_seam", False):
             continue
-        def wrap_operation(original: Any, sig: Any) -> Any:
-            @functools.wraps(original)
-            async def protected(self: Any, *args: Any, **kwargs: Any) -> Any:
-                store = get_memories()
-                operation = getattr(store, "operation", None)
-                if not callable(operation):
-                    return await original(self, *args, **kwargs)
-                bound = sig.bind_partial(self,*args,**kwargs)
-                request = bound.arguments.get("request_context")
-                if request is not None:
-                    await self._authenticate_tenant(request)
-                bank = bound.arguments.get("bank_id")
-                if bank is None and isinstance(bound.arguments.get("task_dict"),dict):
-                    bank = bound.arguments["task_dict"].get("bank_id")
-                async with operation():
-                    # Storage acquires lazily on first touch. Bank creation is the
-                    # core-row-lock boundary and must protect before taking that lock.
-                    if bank is not None and original.__name__ == "_ensure_bank_exists":
-                        async with store._scoped_bank_route(bank):
-                            pass
-                    return await original(self, *args, **kwargs)
-            protected._omh_operation_seam = True
-            return protected
-        setattr(engine_cls, name, wrap_operation(fn, signature))
+        setattr(engine_cls, name, _wrap_engine_operation(fn, signature))
 
-    loop_cls = maint_mod.MaintenanceLoop
+
+def _install_reconcile_seam(loop_cls: Any) -> None:
+    global _orig_run_consolidation_reconcile
     if _orig_run_consolidation_reconcile is None:
         _orig_run_consolidation_reconcile = loop_cls._run_reconcile
 
@@ -251,12 +254,18 @@ def _install_engine_seams() -> None:
         loop_cls._run_reconcile = _sharded_run_reconcile  # type: ignore[method-assign]
 
 
-def verify_seam_contracts() -> None:
-    """Fail fast with an actionable ``RuntimeError`` if any upstream seam contract drifted."""
+def _install_engine_seams() -> None:
     from hindsight_api.engine import maintenance as maint_mod
     from hindsight_api.engine import memory_engine as me_mod
 
+    _install_delete_bank_seam(me_mod.MemoryEngine)
+    _install_operation_seams(me_mod.MemoryEngine)
+    _install_reconcile_seam(maint_mod.MaintenanceLoop)
+
+
+def _verify_engine_contracts(me_mod: Any, maint_mod: Any) -> None:
     from hindsight_api.engine.db.postgresql import PostgresConnection
+
     authenticate = me_mod.MemoryEngine._authenticate_tenant
     if "request_context" not in inspect.signature(authenticate).parameters or "authenticated_schema" not in inspect.getsource(authenticate):
         raise RuntimeError("Tenant authentication/cache contract changed")
@@ -266,7 +275,13 @@ def verify_seam_contracts() -> None:
         method = getattr(me_mod.MemoryEngine, name, None)
         if method is not None and "bank_id" in inspect.signature(method).parameters and not getattr(method, "_omh_operation_seam", False):
             raise RuntimeError(f"Operation protection missing for {name}")
-    pg_mods = _iter_pg_submodules()
+    if not getattr(me_mod.MemoryEngine.delete_bank, "_omh_sharding_seam", False):
+        raise RuntimeError("Seam contract violation: MemoryEngine.delete_bank seam not installed")
+    if not getattr(maint_mod.MaintenanceLoop._run_reconcile, "_omh_sharding_seam", False):
+        raise RuntimeError("Seam contract violation: MaintenanceLoop._run_reconcile seam not installed")
+
+
+def _verify_module_rebindings(pg_mods: dict[str, ModuleType]) -> None:
     for mod_name in _REQUIRED_PG_HOLDOUT_MODULES:
         mod = pg_mods.get(mod_name)
         if mod is None:
@@ -296,6 +311,8 @@ def verify_seam_contracts() -> None:
         if getattr(mod, attr, None) is not expected:
             raise RuntimeError(f"Seam contract violation: {label} is not bound")
 
+
+def _verify_original_signatures() -> None:
     for label, fn, expected_params in (
         ("select_selective_bm25_tokens", _orig_select_selective_bm25_tokens, {"schema", "table", "language", "max_terms"}),
         ("build_bm25_query_text", _orig_build_bm25_query_text, {"tokens", "query_text", "table", "language", "config"}),
@@ -311,25 +328,34 @@ def verify_seam_contracts() -> None:
                 f"Seam contract violation: {label} signature missing expected parameter(s) {sorted(missing)}"
             )
 
-    if not getattr(me_mod.MemoryEngine.delete_bank, "_omh_sharding_seam", False):
-        raise RuntimeError("Seam contract violation: MemoryEngine.delete_bank seam not installed")
-    if not getattr(maint_mod.MaintenanceLoop._run_reconcile, "_omh_sharding_seam", False):
-        raise RuntimeError("Seam contract violation: MaintenanceLoop._run_reconcile seam not installed")
 
-    if not _is_oracle():
-        with shard_prefix_scope("bank_00000000"):
-            resolved_mu = _schema_mod.fq_store_table("memory_units")
-            resolved_banks = _schema_mod.fq_store_table("banks")
-            explicit_doc = _schema_mod.fq_store_table_explicit("documents", "tenant_probe")
-            explicit_att = _schema_mod.fq_store_table_explicit("attachments", "tenant_probe")
-        if not resolved_mu.endswith('."bank_00000000_memory_units"'):
-            raise RuntimeError(f"Seam contract violation: unexpected sharded fq_store_table output {resolved_mu!r}")
-        if "bank_00000000" in resolved_banks:
-            raise RuntimeError(f"Seam contract violation: control table 'banks' was rewritten to {resolved_banks!r}")
-        if explicit_doc != '"tenant_probe"."bank_00000000_documents"':
-            raise RuntimeError(f"Seam contract violation: unexpected explicit doc output {explicit_doc!r}")
-        if explicit_att != '"tenant_probe".attachments':
-            raise RuntimeError(f"Seam contract violation: control table 'attachments' rewritten to {explicit_att!r}")
+def _verify_sharded_table_resolution() -> None:
+    if _is_oracle():
+        return
+    with shard_prefix_scope("bank_00000000"):
+        resolved_mu = _schema_mod.fq_store_table("memory_units")
+        resolved_banks = _schema_mod.fq_store_table("banks")
+        explicit_doc = _schema_mod.fq_store_table_explicit("documents", "tenant_probe")
+        explicit_att = _schema_mod.fq_store_table_explicit("attachments", "tenant_probe")
+    if not resolved_mu.endswith('."bank_00000000_memory_units"'):
+        raise RuntimeError(f"Seam contract violation: unexpected sharded fq_store_table output {resolved_mu!r}")
+    if "bank_00000000" in resolved_banks:
+        raise RuntimeError(f"Seam contract violation: control table 'banks' was rewritten to {resolved_banks!r}")
+    if explicit_doc != '"tenant_probe"."bank_00000000_documents"':
+        raise RuntimeError(f"Seam contract violation: unexpected explicit doc output {explicit_doc!r}")
+    if explicit_att != '"tenant_probe".attachments':
+        raise RuntimeError(f"Seam contract violation: control table 'attachments' rewritten to {explicit_att!r}")
+
+
+def verify_seam_contracts() -> None:
+    """Fail fast with an actionable ``RuntimeError`` if any upstream seam contract drifted."""
+    from hindsight_api.engine import maintenance as maint_mod
+    from hindsight_api.engine import memory_engine as me_mod
+
+    _verify_engine_contracts(me_mod, maint_mod)
+    _verify_module_rebindings(_iter_pg_submodules())
+    _verify_original_signatures()
+    _verify_sharded_table_resolution()
 
 
 def install_sharding_seams() -> None:

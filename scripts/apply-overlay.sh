@@ -189,6 +189,13 @@ fi
       TZ=UTC npm test --workspace=hindsight-control-plane
     fi
     npx --workspace=hindsight-control-plane tsc --noEmit
+    omh_lint_paths=()
+    for rel in src/extensions src/app/api/ext src/app/*/ext; do
+      [[ -e "hindsight-control-plane/${rel}" ]] && omh_lint_paths+=("${rel}")
+    done
+    if (( ${#omh_lint_paths[@]} > 0 )); then
+      npx --workspace=hindsight-control-plane eslint --rule 'complexity: ["error", 15]' "${omh_lint_paths[@]}"
+    fi
   fi
 
   if [[ "${RUN_BUILD}" == "true" ]]; then

@@ -26,8 +26,13 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Run Python lint check (ruff)
-        run: uvx ruff check --isolated --select E,F,W,B --ignore E501 extensions scripts
+      - name: Run Python lint & complexity check (ruff)
+        run: >-
+          uvx ruff check --isolated
+          --select E,F,W,B,C901 --ignore E501
+          --config "lint.mccabe.max-complexity = 15"
+          --config 'lint.per-file-ignores = {"**/tests/**" = ["C901"], "scripts/test_*.py" = ["C901"]}'
+          extensions scripts
       - name: Run non-invasive compliance audit
         run: bash ci/audit-non-invasive.sh
       - name: Run patch-drift and upstream sync checks

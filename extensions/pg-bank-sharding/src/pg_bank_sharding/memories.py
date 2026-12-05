@@ -1317,46 +1317,72 @@ class ShardedPostgresMemories(PostgresMemories):
         return submitted
 
 
-def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..., Any]:
-    sig = inspect.signature(orig_fn)
-    params = sig.parameters
-    has_conn, has_backend, has_ops = "conn" in params, "backend" in params, "ops" in params
-    is_pool_conn = name == "recall_unified"
+async def _raise_if_tombstoned_bank_gone(
+    store: ShardedPostgresMemories, target_conn_or_pool: Any, bank_id: str
+) -> None:
+    lease = active_lease.get()
+    if not (lease and lease.route is None and not lease.exclusive):
+        return
+    async with store._acquire_route_conn(target_conn_or_pool) as rc:
+        _, deleted = await store._route_store.get_route_or_tombstone(rc, lease.schema, bank_id)
+    if deleted:
+        source = target_conn_or_pool if callable(getattr(target_conn_or_pool, "fetchval", None)) else lease.conn
+        if not await store._bank_exists_in_core(source, lease.schema, bank_id):
+            await raise_if_bank_gone(bank_id)
 
-    if inspect.isasyncgenfunction(orig_fn):
 
-        @functools.wraps(orig_fn)
-        async def _wrapped_asyncgen(self: ShardedPostgresMemories, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
-            bound = sig.bind(self, *args, **kwargs)
-            bound.apply_defaults()
-            if has_backend and bound.arguments.get("backend") is None:
-                bound.arguments["backend"] = await self._ensure_core_backend()
-            bank_id = bound.arguments.get("bank_id")
-            conn_or_pool = bound.arguments.get("backend") if has_backend else bound.arguments.get("conn")
-            explicit_schema = bound.arguments.get("schema")
-            async with AsyncExitStack() as stack:
-                if bank_id is not None:
-                    lease = await stack.enter_async_context(self._new_lease(explicit_schema or self._schema(), bank_id,caller=conn_or_pool))
-                    schema, prefix = lease.schema, lease.route.table_prefix if lease.route and lease.route.is_sharded else None
-                    await transaction_fence(conn_or_pool, schema, bank_id)
-                else:
-                    schema, prefix = explicit_schema or self._schema(), get_active_shard_prefix()
-                agen = orig_fn(*bound.args, **bound.kwargs)
-                try:
-                    while True:
-                        try:
-                            scope = shard_route_scope(schema, bank_id, prefix) if bank_id is not None else shard_prefix_scope(prefix)
-                            with scope:
-                                item = await agen.__anext__()
-                        except StopAsyncIteration:
-                            break
-                        yield item
-                finally:
-                    with shard_prefix_scope(prefix):
-                        await agen.aclose()
+def _wrap_postgres_asyncgen(
+    orig_fn: Callable[..., Any], sig: inspect.Signature, *, has_backend: bool
+) -> Callable[..., Any]:
+    @functools.wraps(orig_fn)
+    async def _wrapped_asyncgen(self: ShardedPostgresMemories, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        bound = sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        if has_backend and bound.arguments.get("backend") is None:
+            bound.arguments["backend"] = await self._ensure_core_backend()
+        bank_id = bound.arguments.get("bank_id")
+        conn_or_pool = bound.arguments.get("backend") if has_backend else bound.arguments.get("conn")
+        explicit_schema = bound.arguments.get("schema")
+        async with AsyncExitStack() as stack:
+            if bank_id is not None:
+                lease = await stack.enter_async_context(
+                    self._new_lease(explicit_schema or self._schema(), bank_id, caller=conn_or_pool)
+                )
+                schema = lease.schema
+                prefix = lease.route.table_prefix if lease.route and lease.route.is_sharded else None
+                await transaction_fence(conn_or_pool, schema, bank_id)
+            else:
+                schema, prefix = explicit_schema or self._schema(), get_active_shard_prefix()
+            agen = orig_fn(*bound.args, **bound.kwargs)
+            try:
+                while True:
+                    try:
+                        scope = (
+                            shard_route_scope(schema, bank_id, prefix)
+                            if bank_id is not None
+                            else shard_prefix_scope(prefix)
+                        )
+                        with scope:
+                            item = await agen.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    yield item
+            finally:
+                with shard_prefix_scope(prefix):
+                    await agen.aclose()
 
-        return _wrapped_asyncgen
+    return _wrapped_asyncgen
 
+
+def _wrap_postgres_coro(
+    orig_fn: Callable[..., Any],
+    sig: inspect.Signature,
+    *,
+    has_conn: bool,
+    has_backend: bool,
+    has_ops: bool,
+    is_pool_conn: bool,
+) -> Callable[..., Any]:
     @functools.wraps(orig_fn)
     async def _wrapped_coro(self: ShardedPostgresMemories, *args: Any, **kwargs: Any) -> Any:
         bound = sig.bind(self, *args, **kwargs)
@@ -1374,14 +1400,7 @@ def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..
         async def _invoke(target_conn_or_pool: Any) -> Any:
             if bank_id is not None:
                 async with self._scoped_bank_route(bank_id, conn_or_pool=target_conn_or_pool, schema=explicit_schema):
-                    lease = active_lease.get()
-                    if lease and lease.route is None and not lease.exclusive:
-                        async with self._acquire_route_conn(target_conn_or_pool) as rc:
-                            _, deleted = await self._route_store.get_route_or_tombstone(rc,lease.schema,bank_id)
-                        if deleted:
-                            source = target_conn_or_pool if callable(getattr(target_conn_or_pool,"fetchval",None)) else lease.conn
-                            if not await self._bank_exists_in_core(source,lease.schema,bank_id):
-                                await raise_if_bank_gone(bank_id)
+                    await _raise_if_tombstoned_bank_gone(self, target_conn_or_pool, bank_id)
                     return await orig_fn(*bound.args, **bound.kwargs)
             return await orig_fn(*bound.args, **bound.kwargs)
 
@@ -1400,6 +1419,24 @@ def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..
             return await _invoke(bound.arguments.get("conn") if has_conn else bound.arguments.get("backend"))
 
     return _wrapped_coro
+
+
+def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..., Any]:
+    sig = inspect.signature(orig_fn)
+    params = sig.parameters
+    has_conn, has_backend, has_ops = "conn" in params, "backend" in params, "ops" in params
+    is_pool_conn = name == "recall_unified"
+
+    if inspect.isasyncgenfunction(orig_fn):
+        return _wrap_postgres_asyncgen(orig_fn, sig, has_backend=has_backend)
+    return _wrap_postgres_coro(
+        orig_fn,
+        sig,
+        has_conn=has_conn,
+        has_backend=has_backend,
+        has_ops=has_ops,
+        is_pool_conn=is_pool_conn,
+    )
 
 
 def _install_postgres_method_wrappers() -> None:

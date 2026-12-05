@@ -367,37 +367,59 @@ def _is_concurrently_call(node: ast.Call, *, migration_context: bool) -> bool:
     )
 
 
+def _collect_concurrently_sites(
+    node: ast.AST,
+    stack: tuple[str, ...],
+    in_ac: bool,
+    *,
+    migration_context: bool,
+    unguarded: dict[tuple[str, ...], list[int]],
+    call_sites: dict[str, list[tuple[tuple[str, ...], bool]]],
+) -> None:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for arg in [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]:
+            _collect_concurrently_sites(
+                arg, stack, in_ac, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+            )
+        for stmt in node.body:
+            _collect_concurrently_sites(
+                stmt, (*stack, node.name), False, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+            )
+        return
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        has_ac = in_ac
+        for item in node.items:
+            _collect_concurrently_sites(
+                item.context_expr, stack, in_ac, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+            )
+            if item.optional_vars is not None:
+                _collect_concurrently_sites(
+                    item.optional_vars, stack, in_ac, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+                )
+            if any(isinstance(s, ast.Call) and _call_name(s.func) == "autocommit_block" for s in ast.walk(item.context_expr)):
+                has_ac = True
+        for stmt in node.body:
+            _collect_concurrently_sites(
+                stmt, stack, has_ac, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+            )
+        return
+    if isinstance(node, ast.Call):
+        if not in_ac and _is_concurrently_call(node, migration_context=migration_context):
+            unguarded.setdefault(stack, []).append(node.lineno)
+        if isinstance(node.func, ast.Name):
+            call_sites.setdefault(node.func.id, []).append((stack, in_ac))
+    for child in ast.iter_child_nodes(node):
+        _collect_concurrently_sites(
+            child, stack, in_ac, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+        )
+
+
 def _find_unguarded_concurrently_lines(tree: ast.Module, *, migration_context: bool) -> list[int]:
     unguarded: dict[tuple[str, ...], list[int]] = {}
     call_sites: dict[str, list[tuple[tuple[str, ...], bool]]] = {}
-
-    def _visit(node: ast.AST, stack: tuple[str, ...], in_ac: bool) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for arg in [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]:
-                _visit(arg, stack, in_ac)
-            for stmt in node.body:
-                _visit(stmt, (*stack, node.name), False)
-            return
-        if isinstance(node, (ast.With, ast.AsyncWith)):
-            has_ac = in_ac
-            for item in node.items:
-                _visit(item.context_expr, stack, in_ac)
-                if item.optional_vars is not None:
-                    _visit(item.optional_vars, stack, in_ac)
-                if any(isinstance(s, ast.Call) and _call_name(s.func) == "autocommit_block" for s in ast.walk(item.context_expr)):
-                    has_ac = True
-            for stmt in node.body:
-                _visit(stmt, stack, has_ac)
-            return
-        if isinstance(node, ast.Call):
-            if not in_ac and _is_concurrently_call(node, migration_context=migration_context):
-                unguarded.setdefault(stack, []).append(node.lineno)
-            if isinstance(node.func, ast.Name):
-                call_sites.setdefault(node.func.id, []).append((stack, in_ac))
-        for child in ast.iter_child_nodes(node):
-            _visit(child, stack, in_ac)
-
-    _visit(tree, (), False)
+    _collect_concurrently_sites(
+        tree, (), False, migration_context=migration_context, unguarded=unguarded, call_sites=call_sites
+    )
 
     def _guarded(scope: tuple[str, ...], seen: set[tuple[str, ...]]) -> bool:
         if len(scope) != 1 or scope[0] in {"upgrade", "downgrade"} or scope in seen:
@@ -557,6 +579,66 @@ def _validate_alembic_revision_graphs(
     return violations
 
 
+def _check_revision_structure(
+    tree: ast.Module,
+    source_lines: list[str],
+    py_file: Path,
+    rel_file: Path,
+    revision_entries_by_dir: dict[Path, list[tuple[Path, str, list[str]]]] | None,
+) -> list[str]:
+    violations: list[str] = []
+    if revision_entries_by_dir is not None:
+        rev, downs, err = _extract_revision_metadata(tree)
+        if err or rev is None or downs is None:
+            violations.append(f"{rel_file}:1: invalid Alembic revision metadata: {err}")
+        else:
+            revision_entries_by_dir.setdefault(py_file.parent, []).append((rel_file, rev, downs))
+    top_fns = {stmt.name for stmt in tree.body if isinstance(stmt, ast.FunctionDef)}
+    if missing := [fn for fn in ("upgrade", "downgrade") if fn not in top_fns]:
+        violations.append(f"{rel_file}:1: Alembic revision missing required synchronous top-level function(s): {', '.join(f'{fn}()' for fn in missing)}")
+    violations.extend(_check_rolling_upgrade_safety(tree, source_lines, rel_file))
+    return violations
+
+
+def _check_migration_call_node(
+    node: ast.Call,
+    rel_file: Path,
+    core_tables: set[str],
+    *,
+    is_migration_context: bool,
+    is_composite: bool,
+) -> list[str]:
+    violations: list[str] = []
+    fk_suffix = "is forbidden; use logical (tenant_schema, bank_id) columns"
+    fname = _call_name(node.func)
+    if fname == "ForeignKey" and (col := _const_str(_call_arg(node, 0, "column"))) and (tbl := _extract_table_from_fk_target(col)) in core_tables:
+        violations.append(f"{rel_file}:{node.lineno}: physical ForeignKey to core table '{tbl}' {fk_suffix}")
+    elif fname == "ForeignKeyConstraint" and isinstance(ref := _call_arg(node, 1, "refcolumns"), (ast.List, ast.Tuple)):
+        violations.extend(
+            f"{rel_file}:{node.lineno}: ForeignKeyConstraint to core table '{tbl}' {fk_suffix}"
+            for elt in ref.elts if (s := _const_str(elt)) and (tbl := _extract_table_from_fk_target(s)) in core_tables
+        )
+    elif fname == "create_foreign_key" and (ref_tbl := _const_str(_call_arg(node, 2, "referent_table"))):
+        if (tbl := ref_tbl.strip().strip("\"'`").rsplit(".", 1)[-1].lower()) in core_tables:
+            violations.append(f"{rel_file}:{node.lineno}: create_foreign_key to core table '{tbl}' {fk_suffix}")
+    elif fname in {"execute", "text"}:
+        if is_migration_context or _is_op_call(node):
+            for arg in _sql_args_for_call(node, unwrap_execute_text=not is_migration_context):
+                if (sql := _flatten_str_expr(arg)) and _SQL_COMMENT_RE.sub("", sql).strip().rstrip(";").upper() == "COMMIT":
+                    violations.append(f"{rel_file}:{node.lineno}: manual execute('COMMIT') is forbidden; use 'with op.get_context().autocommit_block():'")
+        for arg in _sql_args_for_call(node):
+            if sql := _flatten_str_expr(arg):
+                violations.extend(
+                    f"{rel_file}:{node.lineno}: SQL REFERENCES core table '{tbl}' {fk_suffix}"
+                    for m in _SQL_REFERENCES_RE.finditer(sql) if (tbl := m.group(1).lower()) in core_tables
+                )
+    if not is_composite:
+        violations.extend(
+            err for kw in node.keywords if kw.arg == "version_table" and (err := _validate_version_table_expr(kw.value, rel_file, node.lineno))
+        )
+    return violations
+
+
 def _check_migration_ast_tree(
     tree: ast.Module, source_lines: list[str], py_file: Path, rel_file: Path, core_tables: set[str], pkg_name: str,
     *, revision_entries_by_dir: dict[Path, list[tuple[Path, str, list[str]]]] | None = None,
@@ -567,51 +649,18 @@ def _check_migration_ast_tree(
     is_migration_context = not is_composite and (is_revision or bool({"alembic", "migrations"} & set(rel_file.parts)))
 
     if not is_composite and is_revision:
-        if revision_entries_by_dir is not None:
-            rev, downs, err = _extract_revision_metadata(tree)
-            if err or rev is None or downs is None:
-                violations.append(f"{rel_file}:1: invalid Alembic revision metadata: {err}")
-            else:
-                revision_entries_by_dir.setdefault(py_file.parent, []).append((rel_file, rev, downs))
-        top_fns = {stmt.name for stmt in tree.body if isinstance(stmt, ast.FunctionDef)}
-        if missing := [fn for fn in ("upgrade", "downgrade") if fn not in top_fns]:
-            violations.append(f"{rel_file}:1: Alembic revision missing required synchronous top-level function(s): {', '.join(f'{fn}()' for fn in missing)}")
-        violations.extend(_check_rolling_upgrade_safety(tree, source_lines, rel_file))
+        violations.extend(_check_revision_structure(tree, source_lines, py_file, rel_file, revision_entries_by_dir))
 
-    fk_suffix = "is forbidden; use logical (tenant_schema, bank_id) columns"
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "alembic_version_locations":
             if not all(_is_empty_collection_return(s) for s in node.body):
                 violations.append(f"{rel_file}:{node.lineno}: alembic_version_locations() must return empty []; registering branches into core alembic_version is forbidden")
-
         if isinstance(node, ast.Call):
-            fname = _call_name(node.func)
-            if fname == "ForeignKey" and (col := _const_str(_call_arg(node, 0, "column"))) and (tbl := _extract_table_from_fk_target(col)) in core_tables:
-                violations.append(f"{rel_file}:{node.lineno}: physical ForeignKey to core table '{tbl}' {fk_suffix}")
-            elif fname == "ForeignKeyConstraint" and isinstance(ref := _call_arg(node, 1, "refcolumns"), (ast.List, ast.Tuple)):
-                violations.extend(
-                    f"{rel_file}:{node.lineno}: ForeignKeyConstraint to core table '{tbl}' {fk_suffix}"
-                    for elt in ref.elts if (s := _const_str(elt)) and (tbl := _extract_table_from_fk_target(s)) in core_tables
+            violations.extend(
+                _check_migration_call_node(
+                    node, rel_file, core_tables, is_migration_context=is_migration_context, is_composite=is_composite
                 )
-            elif fname == "create_foreign_key" and (ref_tbl := _const_str(_call_arg(node, 2, "referent_table"))):
-                if (tbl := ref_tbl.strip().strip("\"'`").rsplit(".", 1)[-1].lower()) in core_tables:
-                    violations.append(f"{rel_file}:{node.lineno}: create_foreign_key to core table '{tbl}' {fk_suffix}")
-            elif fname in {"execute", "text"}:
-                if is_migration_context or _is_op_call(node):
-                    for arg in _sql_args_for_call(node, unwrap_execute_text=not is_migration_context):
-                        if (sql := _flatten_str_expr(arg)) and _SQL_COMMENT_RE.sub("", sql).strip().rstrip(";").upper() == "COMMIT":
-                            violations.append(f"{rel_file}:{node.lineno}: manual execute('COMMIT') is forbidden; use 'with op.get_context().autocommit_block():'")
-                for arg in _sql_args_for_call(node):
-                    if sql := _flatten_str_expr(arg):
-                        violations.extend(
-                            f"{rel_file}:{node.lineno}: SQL REFERENCES core table '{tbl}' {fk_suffix}"
-                            for m in _SQL_REFERENCES_RE.finditer(sql) if (tbl := m.group(1).lower()) in core_tables
-                        )
-            if not is_composite:
-                violations.extend(
-                    err for kw in node.keywords if kw.arg == "version_table" and (err := _validate_version_table_expr(kw.value, rel_file, node.lineno))
-                )
-
+            )
         if not is_composite:
             violations.extend(
                 err for val in _iter_version_table_bindings(node) if (err := _validate_version_table_expr(val, rel_file, getattr(node, "lineno", 1)))
