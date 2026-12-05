@@ -30,6 +30,8 @@ jobs:
         run: uvx ruff check --config ruff.toml extensions scripts
       - name: Run Python static type check on scripts (ty)
         run: uvx ty check --config-file ty.toml --extra-search-path extensions/hindsight-ext-composite/src scripts
+      - name: Run Shell script lint check (shellcheck)
+        run: shellcheck -S warning ci/*.sh scripts/*.sh
       - name: Run non-invasive compliance audit
         run: bash ci/audit-non-invasive.sh
       - name: Run patch-drift and upstream sync checks
@@ -115,7 +117,7 @@ jobs:
               echo "Running Python static type check (ty) in ${pkg_dir}..."
               uv run --with ty ty check --config-file ../../ty.toml src
               COVERAGE_FILE="$cov_data" uv run --with pytest --with pytest-cov "${uv_extra_args[@]}" pytest \
-                --cov=src --cov-report=term-missing --cov-report="json:${cov_json}" "${pytest_extra_args[@]}"
+                --cov=src --cov-fail-under=85 --cov-report=term-missing --cov-report="json:${cov_json}" "${pytest_extra_args[@]}"
             )
             row="$(python3 scripts/format-coverage-summary.py backend-row --json "$cov_json" --package "$pkg_name")"
             summary_rows+=("$row")

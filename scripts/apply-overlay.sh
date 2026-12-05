@@ -139,7 +139,7 @@ assemble_source() {
   for rel in "${cache_dirs[@]}"; do
     if [[ -d "${stash_root}/${rel}" ]]; then
       mkdir -p "$(dirname "${TARGET_DIR}/${rel}")"
-      rm -rf "${TARGET_DIR}/${rel}"
+      rm -rf "${TARGET_DIR:?}/${rel}"
       mv "${stash_root}/${rel}" "${TARGET_DIR}/${rel}"
     fi
   done
@@ -184,7 +184,8 @@ fi
     if [[ "${RUN_COVERAGE}" == "true" ]]; then
       TZ=UTC npx --workspace=hindsight-control-plane vitest run --coverage --coverage.provider=v8 \
         --coverage.include='src/extensions/**' --coverage.include='src/app/api/ext/**' --coverage.include='src/app/**/ext/**' \
-        --coverage.exclude='**/*.d.ts' --coverage.reporter=text --coverage.reporter=json-summary --coverage.reportsDirectory=coverage
+        --coverage.exclude='**/*.d.ts' --coverage.thresholds.lines=85 \
+        --coverage.reporter=text --coverage.reporter=json-summary --coverage.reportsDirectory=coverage
     else
       TZ=UTC npm test --workspace=hindsight-control-plane
     fi
