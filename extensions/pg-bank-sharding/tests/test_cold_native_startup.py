@@ -84,7 +84,7 @@ async def test_lazy_cold_native_startup_passive_until_backend_and_metadata(monke
     monkeypatch.setattr(Promotion, "validate", validate)
     monkeypatch.setattr(OmhLifecycleBridgeHttpExtension, "_prepare_runtime", prepare)
     # The queue controls tick boundaries; no elapsed boot delay controls readiness.
-    monkeypatch.setattr("pg_bank_sharding.promotion.SAMPLE_INTERVAL", 0)
+    monkeypatch.setattr("pg_bank_sharding.promotion.WORKER_TICK_INTERVAL", 0)
     mem = MemoryEngine(
         db_url=f"pg0://{name}",
         memory_llm_provider="mock",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from hindsight_api.models import RequestContext
 
 from pg_bank_sharding.promotion import (
+    AUTO_SAMPLE_INTERVAL,
     BATCH_SIZE,
     CLEANUP_BATCH_INITIAL,
     CLEANUP_BATCH_MIN,
@@ -20,7 +22,9 @@ from pg_bank_sharding.promotion import (
     FAILURE_BACKOFF,
     LEDGER,
     Promotion,
+    PromotionWorker,
     Table,
+    WORKER_TICK_INTERVAL,
     catalog,
 )
 from pg_bank_sharding.router import ROUTES_TABLE, fq_ident
@@ -332,3 +336,106 @@ async def test_concurrent_promotions_update_and_shrink_active_trigger_allowlist(
             assert await conn.fetchval(
                 f"SELECT count(*) FROM {fq_ident('public', 'documents')} WHERE bank_id='unrelated'"
             ) == 1
+
+
+async def test_worker_splits_60s_tick_from_10m_auto_sample_and_prefilters_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert WORKER_TICK_INTERVAL == 60
+    assert AUTO_SAMPLE_INTERVAL == 600
+
+    now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+    rows = [
+        # Recently sampled (2 minutes ago): skipped before _evaluate_candidate.
+        {
+            'bank_id': 'cool_bank',
+            'policy': 'auto',
+            'backend': 'shared',
+            'migration_state': 'idle',
+            'retry_after': None,
+            'sampled_at': now - timedelta(seconds=120),
+            'now_ts': now,
+        },
+        # Sampled > 10 minutes ago: eligible for evaluation.
+        {
+            'bank_id': 'due_auto_bank',
+            'policy': 'auto',
+            'backend': 'shared',
+            'migration_state': 'idle',
+            'retry_after': None,
+            'sampled_at': now - timedelta(seconds=601),
+            'now_ts': now,
+        },
+        # Explicitly pinned_sharded: always eligible even if sampled recently.
+        {
+            'bank_id': 'pinned_bank',
+            'policy': 'pinned_sharded',
+            'backend': 'shared',
+            'migration_state': 'idle',
+            'retry_after': None,
+            'sampled_at': now - timedelta(seconds=10),
+            'now_ts': now,
+        },
+        # Already sharded / non-idle / retry_after active: all skipped.
+        {
+            'bank_id': 'sharded_bank',
+            'policy': 'auto',
+            'backend': 'sharded',
+            'migration_state': 'idle',
+            'retry_after': None,
+            'sampled_at': None,
+            'now_ts': now,
+        },
+        {
+            'bank_id': 'recovering_bank',
+            'policy': 'auto',
+            'backend': 'shared',
+            'migration_state': 'cleaning_up',
+            'retry_after': None,
+            'sampled_at': None,
+            'now_ts': now,
+        },
+        {
+            'bank_id': 'backoff_bank',
+            'policy': 'auto',
+            'backend': 'shared',
+            'migration_state': 'idle',
+            'retry_after': now + timedelta(seconds=30),
+            'sampled_at': None,
+            'now_ts': now,
+        },
+    ]
+
+    class _FakeConn:
+        async def fetchval(self, _sql: str, *_args: Any) -> bool:
+            return True
+
+        async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
+            return rows
+
+    class _FakePool:
+        @asynccontextmanager
+        async def acquire(self, timeout: int = 5):
+            yield _FakeConn()
+
+    worker = PromotionWorker(_make_store())
+    evaluated: list[str] = []
+
+    async def _eval(_conn: Any, _schema: str, bank: str, _config: Any) -> bool:
+        evaluated.append(bank)
+        return True
+
+    monkeypatch.setattr(worker, '_evaluate_candidate', _eval)
+    config = SimpleNamespace(mode='auto', promote_min_rows=500000)
+
+    due = await worker._collect_due_banks(_FakePool(), 'public', config)
+    assert evaluated == ['due_auto_bank', 'pinned_bank']
+    assert due == ['due_auto_bank', 'pinned_bank']
+
+    # In mode='none', only pinned_sharded is evaluated; auto banks are pre-filtered.
+    evaluated.clear()
+    worker.cursors.clear()
+    due_none = await worker._collect_due_banks(_FakePool(), 'public', SimpleNamespace(mode='none', promote_min_rows=0))
+    assert evaluated == ['pinned_bank']
+    assert due_none == ['pinned_bank']
+

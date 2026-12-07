@@ -383,7 +383,7 @@ async def test_cluster_slots_capacity_threshold_samples_and_policy(pg_db_url,mon
             await PromotionWorker(second).tick()
             async with pg_conn(pg_db_url) as conn:
                 assert await conn.fetchval(f"SELECT threshold_samples FROM {ROUTES_TABLE} WHERE bank_id='promote'")==1
-                await conn.execute(f"UPDATE {ROUTES_TABLE} SET sampled_at=clock_timestamp()-interval '61 seconds' WHERE bank_id='promote'")
+                await conn.execute(f"UPDATE {ROUTES_TABLE} SET sampled_at=clock_timestamp()-interval '601 seconds' WHERE bank_id='promote'")
             await PromotionWorker(second).tick()
             async with pg_conn(pg_db_url) as conn:
                 assert await conn.fetchval(f"SELECT backend FROM {ROUTES_TABLE} WHERE bank_id='promote'")=='sharded'

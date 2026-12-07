@@ -39,7 +39,8 @@ CLEANUP_MIN_BATCH_RETRIES = 3
 CUTOVER_BUDGET = 5.0
 FAILURE_BACKOFF = 900
 DDL_FAILURE_BACKOFF = 60
-SAMPLE_INTERVAL = 60
+WORKER_TICK_INTERVAL = 60
+AUTO_SAMPLE_INTERVAL = 600
 STABILITY_GRACE = 1.0
 DDL_RETRIES = 40
 DDL_BUDGET = 5.0
@@ -887,7 +888,7 @@ class PromotionWorker:
                 return True
             if config.mode != 'auto' or config.promote_min_rows == 0:
                 return False
-            if row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < SAMPLE_INTERVAL:
+            if row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
                 return False
             n = await conn.fetchval(
                 f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema,"memory_units")} WHERE bank_id=$1 LIMIT $2) s',
@@ -903,18 +904,44 @@ class PromotionWorker:
             )
             return samples >= 2
 
+    @staticmethod
+    def _should_evaluate_candidate(row: Any, *, auto_enabled: bool) -> bool:
+        if row['backend'] and row['backend'] != 'shared':
+            return False
+        if row['policy'] == 'pinned_shared' or (row['migration_state'] and row['migration_state'] != 'idle'):
+            return False
+        if row['retry_after'] and row['retry_after'] > row['now_ts']:
+            return False
+        if row['policy'] == 'pinned_sharded':
+            return True
+        if not auto_enabled:
+            return False
+        return not (
+            row['sampled_at']
+            and (row['now_ts'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL
+        )
+
     async def _collect_due_banks(self, pool: Any, schema: str, config: Any) -> list[str]:
         due: list[str] = []
         async with pool.acquire(timeout=5) as conn:
             if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', fq_ident(schema, 'banks')):
                 return due
+            auto_enabled = config.mode == 'auto' and config.promote_min_rows > 0
             candidates = await conn.fetch(
-                f'''SELECT bank_id FROM {fq_ident(schema,'banks')}
-                    WHERE bank_id>$1 ORDER BY bank_id LIMIT 100''',
+                f'''SELECT b.bank_id, r.policy, r.backend, r.migration_state,
+                           r.retry_after, r.sampled_at, clock_timestamp() AS now_ts
+                    FROM {fq_ident(schema, 'banks')} b
+                    LEFT JOIN {ROUTES_TABLE} r
+                      ON r.tenant_schema = $1 AND r.bank_id = b.bank_id
+                    WHERE b.bank_id > $2
+                    ORDER BY b.bank_id LIMIT 100''',
+                schema,
                 self.cursors.get(schema, ''),
             )
             self.cursors[schema] = candidates[-1]['bank_id'] if candidates else ''
             for b in candidates:
+                if not self._should_evaluate_candidate(b, auto_enabled=auto_enabled):
+                    continue
                 if await self._evaluate_candidate(conn, schema, b['bank_id'], config):
                     due.append(b['bank_id'])
         return due
@@ -949,4 +976,4 @@ class PromotionWorker:
                 raise
             except Exception as exc:
                 logger.debug('Promotion worker waiting for backend/migrations: %s',exc)
-            await asyncio.sleep(SAMPLE_INTERVAL)
+            await asyncio.sleep(WORKER_TICK_INTERVAL)
