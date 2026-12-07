@@ -266,7 +266,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
       - name: Build slim standalone and cp-only images
         if: steps.scope.outputs.run == 'true'
-        uses: docker/bake-action@v6
+        uses: docker/bake-action@v7
         env:
           CACHE_TO: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,scope=omh-ci-slim,mode=max' || '' }}
         with:
