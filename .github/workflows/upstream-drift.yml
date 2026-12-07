@@ -2,8 +2,8 @@ name: Upstream Drift Detector
 
 on:
   schedule:
-    # Weekly on Monday at 02:00 UTC (10:00 Beijing time)
-    - cron: "0 2 * * 1"
+    # Twice weekly (Mon & Thu) at 04:37 UTC (12:37 Beijing time) to avoid top-of-hour GitHub cron spikes
+    - cron: "37 4 * * 1,4"
   workflow_dispatch:
     inputs:
       tag:
