@@ -31,11 +31,18 @@ from pg_bank_sharding.router import BankRoute, ROUTES_TABLE, fq_ident, quote_ide
 logger = logging.getLogger(__name__)
 LEDGER = '_omh_pg_bank_sharding.promotion_deltas'
 BATCH_SIZE = 5000
+CLEANUP_BATCH_INITIAL = 1000
+CLEANUP_BATCH_MIN = 1
+CLEANUP_BATCH_STEP = 250
+CLEANUP_FAST_THRESHOLD = 1.0
+CLEANUP_MIN_BATCH_RETRIES = 3
 CUTOVER_BUDGET = 5.0
 FAILURE_BACKOFF = 900
+DDL_FAILURE_BACKOFF = 60
 SAMPLE_INTERVAL = 60
 STABILITY_GRACE = 1.0
-DDL_RETRIES = 10
+DDL_RETRIES = 40
+DDL_BUDGET = 5.0
 
 
 def decode(value: Any) -> Any:
@@ -337,7 +344,13 @@ class Promotion:
             if row and row['backend'] == 'shared':
                 # Cancellation leaves a durable attempt; a fresh owner aborts it safely.
                 if not isinstance(exc, asyncio.CancelledError):
-                    await self.abort(conn, str(exc))
+                    backoff = (
+                        DDL_FAILURE_BACKOFF
+                        if row['migration_state'] == 'preparing'
+                        and isinstance(exc, (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError))
+                        else FAILURE_BACKOFF
+                    )
+                    await self.abort(conn, str(exc), backoff=backoff)
             elif row:
                 await conn.execute(
                     f'UPDATE {ROUTES_TABLE} SET last_error=$3 WHERE tenant_schema=$1 AND bank_id=$2',
@@ -379,17 +392,39 @@ class Promotion:
         self.progress = decode(row['progress'])
 
     async def ddl(self, conn: Any, sql: str) -> None:
-        for i in range(DDL_RETRIES):
+        deadline = time.monotonic() + DDL_BUDGET
+        for attempt in range(DDL_RETRIES):
             try:
                 async with conn.transaction():
                     await conn.execute("SET LOCAL lock_timeout='50ms'")
                     await conn.execute("SET LOCAL statement_timeout='500ms'")
                     await conn.execute(sql)
                 return
-            except (asyncpg.LockNotAvailableError,asyncpg.QueryCanceledError):
-                if i==DDL_RETRIES-1:
+            except (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError):
+                remaining = deadline - time.monotonic()
+                if attempt == DDL_RETRIES - 1 or remaining <= 0:
                     raise
-                await asyncio.sleep(.025 + secrets.randbelow(50)/1000)
+                delay = min(0.025 * (1.5 ** attempt), 0.15) + secrets.randbelow(50) / 1000
+                await asyncio.sleep(min(delay, remaining))
+
+    async def _active_promotion_banks(self, conn: Any) -> list[str]:
+        rows = await conn.fetch(
+            f'''SELECT bank_id FROM {ROUTES_TABLE}
+                WHERE tenant_schema=$1 AND backend='shared'
+                  AND migration_state IN ('preparing','backfilling','catching_up','cutting_over')
+                ORDER BY bank_id''',
+            self.schema,
+        )
+        return [r['bank_id'] for r in rows]
+
+    async def _install_trigger_function(self, conn: Any, t: Table, active_banks: list[str]) -> str:
+        function = fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', self.schema + '_' + t.name))
+        declare = 'DECLARE v_bank_id text; ' if not t.direct and active_banks else ''
+        await conn.execute(
+            f'CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql '
+            f'AS $capture$ {declare}BEGIN {self.trigger_body(t, active_banks)} END $capture$'
+        )
+        return function
 
     def emit(self, table: Table, alias: str, bank_expr: str, op: str) -> str:
         return f'''INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
@@ -397,27 +432,68 @@ class Promotion:
             FROM {ROUTES_TABLE} r WHERE r.tenant_schema=TG_TABLE_SCHEMA AND r.bank_id={bank_expr}
               AND r.backend='shared' AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over');'''
 
-    def trigger_body(self, t: Table) -> str:
+    def _indirect_emit_lines(self, t: Table, alias: str, active_array: str | None) -> list[str]:
+        parent, col = ('memory_units', 'unit_id') if t.name == 'unit_entities' else ('entities', 'entity_id_1')
+        op = 'D' if alias == 'OLD' else 'U'
+        parent_lookup = f'(SELECT p.bank_id FROM {fq_ident(self.schema, parent)} p WHERE p.id={alias}.{col})'
+        cascade_lookup = (
+            f"(SELECT d.bank_id FROM {LEDGER} d JOIN {ROUTES_TABLE} r "
+            f"ON r.tenant_schema=d.tenant_schema AND r.bank_id=d.bank_id AND r.attempt_id=d.attempt_id "
+            f"WHERE d.tenant_schema=TG_TABLE_SCHEMA AND d.table_name='{t.name}' "
+            f"AND d.row_pk={t.key(alias)} AND r.backend='shared' LIMIT 1)"
+        )
+        if not active_array:
+            bank_expr = f'COALESCE({parent_lookup},{cascade_lookup})' if alias == 'OLD' else parent_lookup
+            return [self.emit(t, alias, bank_expr, op)]
+        lines = [f'SELECT p.bank_id INTO v_bank_id FROM {fq_ident(self.schema, parent)} p WHERE p.id={alias}.{col};']
+        if alias == 'OLD':
+            # Cascades may already have removed the parent; only short-circuit when the
+            # parent is still present and definitely belongs to an unrelated shared bank.
+            lines.append(
+                f'IF v_bank_id IS NULL THEN\n'
+                f'  {self.emit(t, alias, cascade_lookup, op)}\n'
+                f'ELSIF v_bank_id = ANY({active_array}) THEN\n'
+                f'  {self.emit(t, alias, "v_bank_id", op)}\n'
+                f'END IF;'
+            )
+        else:
+            lines.append(
+                f'IF v_bank_id IS NOT NULL AND v_bank_id = ANY({active_array}) THEN\n'
+                f'  {self.emit(t, alias, "v_bank_id", op)}\n'
+                f'END IF;'
+            )
+        return lines
+
+    def trigger_body(self, t: Table, active_banks: list[str] | None = None) -> str:
         # Parent BEFORE capture owns cascade attribution while OLD parents still exist.
-        lines = []
-        for alias, condition in [('OLD',"TG_OP IN ('DELETE','UPDATE')"),('NEW',"TG_OP IN ('INSERT','UPDATE')")]:
+        active_array = (
+            'ARRAY[' + ','.join(quote_literal(b) for b in active_banks) + ']::text[]'
+            if active_banks
+            else None
+        )
+        lines: list[str] = []
+        if t.direct and active_array:
+            lines.append(
+                f"IF TG_OP='INSERT' THEN\n"
+                f"  IF NOT (NEW.bank_id = ANY({active_array})) THEN RETURN NEW; END IF;\n"
+                f"ELSIF TG_OP='DELETE' THEN\n"
+                f"  IF NOT (OLD.bank_id = ANY({active_array})) THEN RETURN OLD; END IF;\n"
+                f"ELSIF NOT (OLD.bank_id = ANY({active_array}) OR NEW.bank_id = ANY({active_array})) THEN\n"
+                f"  RETURN NEW;\n"
+                f"END IF;"
+            )
+        for alias, condition in [('OLD', "TG_OP IN ('DELETE','UPDATE')"), ('NEW', "TG_OP IN ('INSERT','UPDATE')")]:
             lines.append(f'IF {condition} THEN')
             if t.direct:
-                lines.append(self.emit(t,alias,f'{alias}.bank_id','D' if alias=='OLD' else 'U'))
+                lines.append(self.emit(t, alias, f'{alias}.bank_id', 'D' if alias == 'OLD' else 'U'))
             else:
-                parent, col = ('memory_units','unit_id') if t.name=='unit_entities' else ('entities','entity_id_1')
-                bank_expr = f'(SELECT p.bank_id FROM {fq_ident(self.schema,parent)} p WHERE p.id={alias}.{col})'
-                if alias=='OLD':
-                    # Cascades may already have removed the parent. The parent's
-                    # BEFORE capture left attribution in this same transaction.
-                    bank_expr = f"COALESCE({bank_expr},(SELECT d.bank_id FROM {LEDGER} d JOIN {ROUTES_TABLE} r ON r.tenant_schema=d.tenant_schema AND r.bank_id=d.bank_id AND r.attempt_id=d.attempt_id WHERE d.tenant_schema=TG_TABLE_SCHEMA AND d.table_name='{t.name}' AND d.row_pk={t.key(alias)} AND r.backend='shared' LIMIT 1))"
-                lines.append(self.emit(t,alias,bank_expr,'D' if alias=='OLD' else 'U'))
-            if alias=='OLD' and t.direct:
+                lines.extend(self._indirect_emit_lines(t, alias, active_array))
+            if alias == 'OLD' and t.direct:
                 for child in self.tables.values():
                     for fk in child.fks:
-                        if fk['ref_table']!=t.name:
+                        if fk['ref_table'] != t.name:
                             continue
-                        predicate = ' AND '.join(f'c.{quote_ident(a)}=OLD.{quote_ident(b)}' for a,b in zip(fk['local_cols'],fk['ref_cols'],strict=True))
+                        predicate = ' AND '.join(f'c.{quote_ident(a)}=OLD.{quote_ident(b)}' for a, b in zip(fk['local_cols'], fk['ref_cols'], strict=True))
                         changed = ' OR '.join(f'OLD.{quote_ident(c)} IS DISTINCT FROM NEW.{quote_ident(c)}' for c in set(fk['ref_cols']) | {'bank_id'})
                         lines.append(f'''IF TG_OP='DELETE' OR ({changed}) THEN
                           INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
@@ -427,24 +503,38 @@ class Promotion:
                           AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over') WHERE {predicate};
                           END IF;''')
             lines.append('END IF;')
-        return '\n'.join(lines)+'\nIF TG_OP=\'DELETE\' THEN RETURN OLD; END IF; RETURN NEW;'
+        return '\n'.join(lines) + "\nIF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;"
 
     async def prepare(self, conn: Any) -> None:
-        await provision_bank_tables(conn,BankRoute(self.schema,self.bank,'sharded',self.prefix),defer_vector_index=True)
+        await provision_bank_tables(conn, BankRoute(self.schema, self.bank, 'sharded', self.prefix), defer_vector_index=True)
         self.progress['schema_signature'] = await self.schema_signature(conn)
-        if self.progress['schema_signature'] != await self.schema_signature(conn,target=True):
+        if self.progress['schema_signature'] != await self.schema_signature(conn, target=True):
             raise RuntimeError('Source/shadow schema constraint parity failed')
-        async with session_lock(conn, ADMISSION, _advisory_key(self.schema,'trigger_registry')):
+        async with session_lock(conn, ADMISSION, _advisory_key(self.schema, 'trigger_registry')):
+            active_banks = await self._active_promotion_banks(conn)
+            if self.bank not in active_banks:
+                active_banks = sorted({*active_banks, self.bank})
             for t in self.tables.values():
-                function = fq_ident('_omh_pg_bank_sharding',safe_prefixed_ident('capture',self.schema+'_'+t.name))
-                await conn.execute(f'CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $capture$ BEGIN {self.trigger_body(t)} END $capture$')
-                exists = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname='omh_promotion_capture')",t.relation())
+                function = await self._install_trigger_function(conn, t, active_banks)
+                exists = await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname='omh_promotion_capture')",
+                    t.relation(),
+                )
                 if not exists:
-                    await self.ddl(conn,f'CREATE TRIGGER omh_promotion_capture BEFORE INSERT OR UPDATE OR DELETE ON {t.relation()} FOR EACH ROW EXECUTE FUNCTION {function}()')
-        async with session_lock(conn,FENCE,_advisory_key(self.schema,self.bank)):
+                    await self.ddl(
+                        conn,
+                        f'CREATE TRIGGER omh_promotion_capture BEFORE INSERT OR UPDATE OR DELETE '
+                        f'ON {t.relation()} FOR EACH ROW EXECUTE FUNCTION {function}()',
+                    )
+        async with session_lock(conn, FENCE, _advisory_key(self.schema, self.bank)):
             async with conn.transaction():
-                await conn.execute(f'UPDATE {ROUTES_TABLE} SET capture_ready=true WHERE tenant_schema=$1 AND bank_id=$2 AND attempt_id=$3',self.schema,self.bank,self.attempt)
-                await self.save(conn,'backfilling')
+                await conn.execute(
+                    f'UPDATE {ROUTES_TABLE} SET capture_ready=true WHERE tenant_schema=$1 AND bank_id=$2 AND attempt_id=$3',
+                    self.schema,
+                    self.bank,
+                    self.attempt,
+                )
+                await self.save(conn, 'backfilling')
 
     async def key_page(self, conn: Any, t: Table, cursor: Any, *, union: bool) -> list:
         pk = ','.join(quote_ident(c) for c in t.pk)
@@ -621,28 +711,71 @@ class Promotion:
         return {'bank_id':self.bank,'backend':'shared','migration_state':'catching_up','deferred':True}
 
     async def detach(self, conn: Any) -> None:
-        async with session_lock(conn, ADMISSION, _advisory_key(self.schema,'trigger_registry')):
-            active = await conn.fetchval(f'''SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1
-                AND backend='shared' AND migration_state IN ('preparing','backfilling','catching_up','cutting_over'))''',self.schema)
-            if active:
+        async with session_lock(conn, ADMISSION, _advisory_key(self.schema, 'trigger_registry')):
+            active_banks = await self._active_promotion_banks(conn)
+            if active_banks:
+                for t in self.tables.values():
+                    await self._install_trigger_function(conn, t, active_banks)
                 return
             for t in self.tables.values():
-                await self.ddl(conn,f'DROP TRIGGER IF EXISTS omh_promotion_capture ON {t.relation()}')
-                function = fq_ident("_omh_pg_bank_sharding",safe_prefixed_ident("capture",self.schema+"_"+t.name))
+                await self.ddl(conn, f'DROP TRIGGER IF EXISTS omh_promotion_capture ON {t.relation()}')
+                function = fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', self.schema + '_' + t.name))
                 await conn.execute(f'DROP FUNCTION IF EXISTS {function}()')
 
-    async def abort(self, conn: Any, error: str) -> None:
-        self.tables = await catalog(conn,self.schema,self.prefix)
-        async with session_lock(conn,FENCE,_advisory_key(self.schema,self.bank)):
-            await conn.execute(f'''UPDATE {ROUTES_TABLE} SET migration_state='failed',capture_ready=false,
-                last_error=$3,retry_after=clock_timestamp()+$4*interval '1 second',updated_at=clock_timestamp()
-                WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' ''',self.schema,self.bank,error,FAILURE_BACKOFF)
+    async def abort(self, conn: Any, error: str, *, backoff: int = FAILURE_BACKOFF) -> None:
+        self.tables = await catalog(conn, self.schema, self.prefix)
+        async with session_lock(conn, FENCE, _advisory_key(self.schema, self.bank)):
+            await conn.execute(
+                f'''UPDATE {ROUTES_TABLE} SET migration_state='failed',capture_ready=false,
+                    last_error=$3,retry_after=clock_timestamp()+$4*interval '1 second',updated_at=clock_timestamp()
+                    WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' ''',
+                self.schema,
+                self.bank,
+                error,
+                backoff,
+            )
         await self.detach(conn)
         await conn.execute(f'DELETE FROM {LEDGER} WHERE tenant_schema=$1 AND bank_id=$2 AND attempt_id=$3',self.schema,self.bank,self.attempt)
         if self.prefix:
             await drop_bank_tables(conn,self.schema,self.prefix)
         await conn.execute(f'''UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,attempt_id=NULL,progress='{{}}'
             WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' ''',self.schema,self.bank)
+
+    async def _cleanup_table(self, conn: Any, t: Table) -> None:
+        if self.progress.get('cleanup', {}).get(t.name):
+            return
+        batch = CLEANUP_BATCH_INITIAL
+        min_failures = 0
+        while True:
+            started = time.monotonic()
+            try:
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL lock_timeout='50ms'")
+                    await conn.execute("SET LOCAL statement_timeout='5s'")
+                    status = await conn.execute(
+                        f'''DELETE FROM {t.relation()} WHERE ctid IN
+                            (SELECT s.ctid FROM {t.relation()} s WHERE {t.predicate()} LIMIT $2)''',
+                        self.bank,
+                        batch,
+                    )
+                    self.progress.setdefault('cleanup', {})[t.name] = status == 'DELETE 0'
+                    await self.save(conn)
+            except (asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError):
+                if batch <= CLEANUP_BATCH_MIN:
+                    min_failures += 1
+                    if min_failures >= CLEANUP_MIN_BATCH_RETRIES:
+                        raise
+                else:
+                    batch = max(batch // 2, CLEANUP_BATCH_MIN)
+                    min_failures = 0
+                await asyncio.sleep(0.05 + secrets.randbelow(100) / 1000)
+                continue
+            min_failures = 0
+            if status == 'DELETE 0':
+                break
+            if time.monotonic() - started < CLEANUP_FAST_THRESHOLD:
+                batch = min(batch + CLEANUP_BATCH_STEP, BATCH_SIZE)
+            await asyncio.sleep(0.01)
 
     async def cleanup(self, conn: Any) -> None:
         self.tables = await catalog(conn,self.schema,self.prefix)
@@ -674,17 +807,7 @@ class Promotion:
                     await conn.execute('RESET lock_timeout')
                     await conn.execute('RESET statement_timeout')
         for t in reversed(list(self.tables.values())):
-            while True:
-                async with conn.transaction():
-                    await conn.execute("SET LOCAL lock_timeout='50ms'")
-                    await conn.execute("SET LOCAL statement_timeout='5s'")
-                    status = await conn.execute(f'''DELETE FROM {t.relation()} WHERE ctid IN
-                        (SELECT s.ctid FROM {t.relation()} s WHERE {t.predicate()} LIMIT $2)''',self.bank,BATCH_SIZE)
-                    self.progress.setdefault('cleanup',{})[t.name] = status=='DELETE 0'
-                    await self.save(conn)
-                if status=='DELETE 0':
-                    break
-                await asyncio.sleep(.01)
+            await self._cleanup_table(conn, t)
         for t in self.tables.values():
             if await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {t.relation()} s WHERE {t.predicate()})',self.bank):
                 raise RuntimeError('Cleanup leftovers remain')
