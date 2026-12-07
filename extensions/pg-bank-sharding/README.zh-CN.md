@@ -18,7 +18,6 @@ EXT_PG_BANK_SHARDING_MODE=auto      # auto | none | all_new | allowlist
 主要环境变量：
 - `EXT_PG_BANK_SHARDING_MODE`：`auto`（默认）、`none`、`all_new` 或 `allowlist`
 - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下逗号分隔的租户 Schema 列表
-- `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`：可选进程内路由缓存 TTL（秒，默认 `0.0`，即直接复用当前异步连接查库；仅跨地域高 RTT 链路按需设为 `> 0`）
 - `EXT_PG_BANK_SHARDING_DATABASE_URL`：可选独立路由元数据数据库 URL
 
 运维 CLI（启用 `pg_bank_sharding` 时 `docker/omh-bin/hindsight-admin` 会自动桥接以下子命令）：
@@ -40,10 +39,9 @@ EXT_PG_BANK_SHARDING_MODE=auto      # auto | none | all_new | allowlist
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | 共享 Bank 增长后在线提升；保留显式 `none`、`allowlist`、`all_new` |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 60 秒的两次限额活跃行采样；`0` 关闭阈值准入 |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | 非零 TTL 在创建任何迁移产物前被拒绝 |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -60,6 +58,6 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 
 ### 协调与部署契约
 
-开始提升前必须升级并重启**全部 API 和 Worker 节点**；TTL 0 无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
+开始提升前必须升级并重启**全部 API 和 Worker 节点**；仅靠直查路由无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
 
 详见 [部署契约](DEPLOYMENT.zh-CN.md) 和 [协调/CDC 设计](DESIGN.zh-CN.md)。

@@ -36,7 +36,6 @@ from test_online_promotion import assert_equal, seeded
 def _make_store() -> Any:
     return SimpleNamespace(
         _sharding_config=SimpleNamespace(
-            route_cache_ttl_seconds=0,
             max_concurrent_migrations=2,
             max_sharded_banks=10,
         )

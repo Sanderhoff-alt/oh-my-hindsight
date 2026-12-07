@@ -138,7 +138,7 @@ async def _open_reconcile_conns(
 async def _get_route_safe(route_conn: asyncpg.Connection, schema: str, bank_id: str) -> BankRoute | None:
     store = RouteStore(ShardingConfig.from_env())
     try:
-        return await store.get_route(route_conn, schema, bank_id, use_cache=False)
+        return await store.get_route(route_conn, schema, bank_id)
     finally:
         store.close()
 

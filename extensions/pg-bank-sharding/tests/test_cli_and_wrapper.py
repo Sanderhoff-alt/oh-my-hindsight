@@ -37,7 +37,6 @@ def _base_env(db_url: str, *, enabled: str = "pg_bank_sharding", mode: str = "al
             "OMH_VENV_BIN": str(VENV_BIN),
             "OMH_ENABLED_EXTENSIONS": enabled,
             "EXT_PG_BANK_SHARDING_MODE": mode,
-            "EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS": "0",
         }
     )
     env.pop("_OMH_BOOTSTRAPPED", None)
@@ -111,7 +110,6 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
     assert len(res_swap) == 1 and res_swap[0].status == "swapped" and res_swap[0].rows_embedded >= 2
 
     async def _verify_active_reembed_empty_shard_guard() -> None:
-        monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "0")
         monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_PROVIDER", "openai")
         monkeypatch.setenv("HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS", "384")
         clear_config_cache()
@@ -224,7 +222,7 @@ def test_check_backup_defaults_to_public_even_when_env_schema_differs(
 ) -> None:
     async def _seed() -> None:
         await migrate_core_and_ext(pg_db_url, ["public", "tenant_clean"], dim=384, store_owned=False)
-        store = RouteStore(ShardingConfig(mode="all_new", route_cache_ttl_seconds=0.0))
+        store = RouteStore(ShardingConfig(mode="all_new"))
         try:
             async with pg_conn(pg_db_url) as conn:
                 route = await store.ensure_route(conn, "public", "sharded-backup-bank")
@@ -314,14 +312,13 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
 
         asyncio.run(_verify_unrouted_rename_clears_tombstone())
 
-        monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "30")
         monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", pg_db_url)
         clear_config_cache()
         live_store = ShardedPostgresMemories()
         live_store._core_dsn = pg_db_url
         set_memories(live_store)
         try:
-            async def _seed_file_and_prime_negative_cache() -> None:
+            async def _seed_file() -> None:
                 pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
                 try:
                     storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
@@ -333,12 +330,12 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                         f'UPDATE "public"."{prefix}_documents" SET file_storage_key = $1 WHERE id = $2 AND bank_id = $3',
                         f"{bank_storage_prefix('stray-shard-bank', 'public')}spec.pdf", "doc-1", "stray-shard-bank",
                     )
-                assert await live_store._resolve_route("renamed-with-files", schema="public", use_cache=True) is None
+                assert await live_store._resolve_route("renamed-with-files", schema="public") is None
                 if live_store._route_pool is not None:
                     await live_store._route_pool.close()
                     live_store._route_pool = None
 
-            asyncio.run(_seed_file_and_prime_negative_cache())
+            asyncio.run(_seed_file())
             asyncio.run(run_sharded_rename_bank(pg_db_url, "public", "stray-shard-bank", "renamed-with-files", dry_run=False))
             asyncio.run(run_sharded_rename_bank(pg_db_url, "public", "renamed-with-files", "renamed-loop-2", dry_run=False))
 
@@ -349,9 +346,8 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                     assert await storage.retrieve(f"{bank_storage_prefix('renamed-loop-2', 'public')}spec.pdf") == b"sharded-pdf-bytes"
                 finally:
                     await pool.close()
-                hit, cached = live_store._route_store.cache.get_entry("public", "renamed-with-files")
-                assert not hit or cached is None
-                resolved = await live_store._resolve_route("renamed-loop-2", schema="public", use_cache=True)
+                assert await live_store._resolve_route("renamed-with-files", schema="public") is None
+                resolved = await live_store._resolve_route("renamed-loop-2", schema="public")
                 assert resolved is not None and resolved.is_sharded
                 await live_store.shutdown()
 

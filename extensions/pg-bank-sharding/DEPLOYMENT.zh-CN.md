@@ -32,7 +32,6 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | `auto` 让 Bank 从共享表起步，连续达到阈值后在线提升；显式 `all_new`、`none`、`allowlist` 保留原有新建 Bank 分流行为，已持久化路由始终优先。 |
 | `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | `allowlist` 模式下逗号分隔的租户 PostgreSQL Schema 列表（例如 `tenant_acme,tenant_beta`）。 |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0.0` | 可选进程内 `(tenant_schema, bank_id)` 路由缓存 TTL（秒）；默认 `0.0` 关闭跨请求缓存，直接复用活跃异步连接点查并在单次连接检出周期内去重（仅跨地域高 RTT 链路按需设为 `> 0`）。 |
 | `EXT_PG_BANK_SHARDING_DATABASE_URL` | 未配置（复用主库） | 可选：将 `_omh_pg_bank_sharding.bank_storage_routes` 放到单独指定的 PostgreSQL 实例/库中。 |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | 未配置 | 可选：执行 `_omh_pg_bank_sharding` 迁移时的高权限/直连 PostgreSQL URL（取值顺序：`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`）。 |
 
@@ -51,8 +50,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
    - API 进程内的 `OmhLifecycleBridgeHttpExtension` 会在 `MemoryEngine.initialize()` 阶段执行 `pg_bank_sharding.upgrade:run_migrations_and_sync`（建路由表、校准非默认 `384` 维的空模板 `memory_units` 与 `mental_models` 索引，并对已有 `<prefix>_*` 分表做 `pg_catalog` 模板差分同步）。
    - 独立 `hindsight-worker` 不加载 `HttpExtension`。生产建议先跑预迁移 Job 或先于 Worker 启动 API；若 Worker 在建表前先启动，`RouteStore` 会通过事务安全的 `to_regclass` 探针检测并优雅按 `'shared'` 处理，不会中断事务或崩溃。
 3. **多副本路由一致性说明**：
-   - 默认 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0` 下，路由直接在当前异步连接上查询（单次连接检出内去重），**不存在跨副本缓存滞后窗口**，删除后的 `'shared'` 或 `'sharded'` `bank_id` 均可按当前分片策略立即重建复用。
-   - 若因高 RTT 链路显式开启了 `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`：已提交的 `'shared'` Bank 删除重建仍会保持 `'shared'`（防脑裂），且删除 `'sharded'` Bank 后如需复用原 `bank_id` 建议等待超过 TTL 窗口。
+   - 路由始终直接在当前异步连接上查询（单次连接检出内去重），**不存在跨副本缓存滞后窗口**，删除后的 `'shared'` 或 `'sharded'` `bank_id` 均可按当前分片策略立即重建复用。
 
 ## 4. 升级、备份与运维 CLI（`hindsight-admin` / `pg-bank-sharding-admin`）
 
@@ -96,7 +94,6 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | 非零 TTL 在创建任何迁移产物前被拒绝 |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -113,9 +110,9 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 
 ### 协调与部署契约
 
-开始提升前必须升级并重启**全部 API 和 Worker 节点**；TTL 0 无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
+开始提升前必须升级并重启**全部 API 和 Worker 节点**；仅靠直查路由无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
 
-逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任 检出连接 memo 或进程缓存。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
+逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任检出连接 memo。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
 
 删除、重命名按 ownership、排序后的排他 Bank fence、核心行锁的顺序执行。 完整删除先清除迁移产物再允许重建，重命名要求两个名字均无未完成迁移。 普通分片维护使用同一 ownership 命名空间。长请求或读者会延后切换，不会被强杀； 排他锁获取和发布事务各有 5 秒预算，仅影响该 Bank。
 

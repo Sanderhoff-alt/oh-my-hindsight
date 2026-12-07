@@ -11,7 +11,7 @@ from pg_bank_sharding.coordination import FENCE, session_lock
 from pg_bank_sharding.ddl import SHARD_TABLE_ORDER, _advisory_key
 from pg_bank_sharding.memories import ShardedPostgresMemories
 from pg_bank_sharding.promotion import Promotion, catalog
-from pg_bank_sharding.router import ROUTES_TABLE, ShardingConfig
+from pg_bank_sharding.router import ROUTES_TABLE
 from conftest import managed_engine, migrate_core_and_ext, pg_conn
 
 
@@ -179,11 +179,6 @@ async def test_recovery_before_and_after_publication_and_no_artifact_rejection(p
         assert (await Promotion(store).run('promote'))['backend']=='sharded'
         async with pg_conn(pg_db_url) as conn:
             assert await conn.fetchval(f"SELECT migration_state FROM {ROUTES_TABLE} WHERE bank_id='promote'")=='idle'
-        original = store._sharding_config
-        store._sharding_config = ShardingConfig(mode='auto',route_cache_ttl_seconds=1)
-        with pytest.raises(ValueError,match='TTL 0'):
-            await Promotion(store).run('missing',dry_run=True)
-        store._sharding_config = original
 
 
 async def test_generated_pk_changes_and_real_entity_cascade(pg_db_url,monkeypatch):
@@ -580,7 +575,6 @@ def test_cli_promotion_dry_run_status_and_policy(pg_db_url,monkeypatch):
     from pg_bank_sharding.cli import app
     monkeypatch.setenv('HINDSIGHT_API_DATABASE_URL',pg_db_url)
     monkeypatch.setenv('EXT_PG_BANK_SHARDING_MODE','none')
-    monkeypatch.setenv('EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS','0')
     monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
     monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
     async def setup():

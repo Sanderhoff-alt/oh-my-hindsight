@@ -540,7 +540,6 @@ async def _amain() -> None:
     args = _parse_args()
     os.environ["HINDSIGHT_API_DATABASE_URL"] = args.db_url
     os.environ["EXT_PG_BANK_SHARDING_MODE"] = "none"
-    os.environ["EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS"] = "0"
     os.environ["HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS"] = "0"
     clear_config_cache()
 
