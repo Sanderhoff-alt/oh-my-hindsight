@@ -22,8 +22,7 @@ All existing `/v1/default/banks/{bank_id}/*` endpoints (`PUT`, `DELETE`, `retain
 ### Operational Caveats Visible to API Callers
 
 1. **Deleting & Recreating the Same `bank_id`**:
-   - Under the default `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0`, route state is read directly on the active PostgreSQL connection with zero cross-replica staleness, so deleting any bank (`shared` or `sharded`) and recreating the same `bank_id` immediately follows the current sharding policy cleanly.
-   - Only if an operator explicitly sets `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0` (opt-in route caching for high-RTT links), deleted `'shared'` `bank_id`s stay pinned to `'shared'` and deleted `'sharded'` `bank_id`s should wait past the TTL window before reuse.
+   - Route state is read directly on the active PostgreSQL connection with zero cross-replica staleness, so deleting any bank (`shared` or `sharded`) and recreating the same `bank_id` immediately follows the current sharding policy cleanly.
 2. **Renaming a Bank (`rename-bank`)**:
    - Do **not** rename banks via raw SQL edits to core tables. Use the sharding-aware admin CLI (`hindsight-admin rename-bank --from <old> --to <new>`) so `<prefix>_*` rows and `_omh_pg_bank_sharding.bank_storage_routes` update together.
 
@@ -40,10 +39,9 @@ Default `auto` keeps small banks shared. Active `memory_units` below 10k use exa
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | Growing shared banks promote; explicit `none`, `allowlist`, `all_new` remain supported |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 60 seconds apart; `0` disables threshold admission |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | Online promotion rejects nonzero TTL before creating artifacts |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -60,9 +58,9 @@ The durable states are `preparing → backfilling → catching_up → cutting_ov
 
 ### Coordination and deployment contract
 
-Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; TTL 0 cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
+Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; direct route lookups alone cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
 
-A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing stale checkout memo and process cache. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
+A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing any stale checkout memo. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
 
 Delete and rename acquire ownership before sorted exclusive bank fences and core row locks. Full deletion cleans migration artifacts before recreation; rename requires neither key to be migrating. Ordinary shard maintenance coordinates through the same ownership namespace. Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication have separate five-second budgets and affect only that bank.
 

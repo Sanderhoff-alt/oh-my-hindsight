@@ -212,7 +212,7 @@ async def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
         async def list_tenants(self) -> list[Tenant]:
             return [Tenant(schema="public"), Tenant(schema="tenant_b")]
 
-    async with managed_engine(pg_db_url, dim=768, mode="all_new", ttl=0.0, tenant_extension=_TwoTenantExtension({})) as mem:
+    async with managed_engine(pg_db_url, dim=768, mode="all_new", tenant_extension=_TwoTenantExtension({})) as mem:
         mem._run_migrations = True
         ext = OmhLifecycleBridgeHttpExtension({}, manifests={"pg-bank-sharding": MANIFEST})
         ext.set_context(DefaultExtensionContext(database_url=pg_db_url, memory_engine=mem))
@@ -255,7 +255,7 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
     await migrate_core_and_ext(pg_db_url, ["public"], dim=384, store_owned=False)
     rc = RequestContext(internal=True)
 
-    async with managed_engine(pg_db_url, dim=768, mode="all_new", ttl=30.0) as mem:
+    async with managed_engine(pg_db_url, dim=768, mode="all_new") as mem:
         store = get_memories()
         assert isinstance(store, ShardedPostgresMemories)
         bank_id, unwritten_bank = "reg-bank-written", "reg-bank-unwritten"
@@ -290,7 +290,6 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
 
         monkeypatch.setattr(mem_mod, "provision_bank_tables", _counting_prov)
         await store.ensure_bank_storage(bank_id)
-        store._ensured_banks.clear()
         await store.ensure_bank_storage(bank_id)
         assert provision_calls == 0
         monkeypatch.undo()
@@ -339,13 +338,11 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
             await mem.list_documents(gone_bank, limit=10, offset=0, request_context=rc)
         assert gone_doc_exc.value.status_code == 404
 
-        store._route_store.cache.put(gone_route)
         await mem.ensure_bank_profile(gone_bank, request_context=rc)
         async with pg_conn(pg_db_url) as peer_conn2:
             await drop_bank_tables(peer_conn2, "public", gone_route.table_prefix)
             if (new_r := await store._resolve_route(gone_bank, schema="public", use_cache=False)) and new_r.table_prefix:
                 await drop_bank_tables(peer_conn2, "public", new_r.table_prefix)
-                store._route_store.cache.put(new_r)
             await peer_conn2.execute('DELETE FROM "public"."banks" WHERE bank_id = $1', gone_bank)
             await peer_conn2.execute(
                 "UPDATE _omh_pg_bank_sharding.bank_storage_routes SET backend = 'deleted', table_prefix = NULL WHERE tenant_schema = 'public' AND bank_id = $1",
@@ -355,7 +352,6 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
             await mem.recall_async(gone_bank, "Ephemeral", request_context=rc)
         assert gone_rec_exc.value.status_code == 404
 
-        store._route_store.cache.put(gone_route)
         await mem.delete_bank(gone_bank, delete_bank_profile=True, request_context=rc)
 
         assert any(b["bank_id"] == "partial-shard-bank" for b in (await mem.list_banks(limit=20, offset=0, request_context=rc))["banks"])
@@ -379,20 +375,17 @@ async def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_5
     await migrate_core_and_ext(pg_db_url, ["public"], dim=384)
     rc = RequestContext(internal=True)
 
-    for b_id, ttl_val in (("recreate-ttl0-bank", 0.0), ("recreate-ttl30-bank", 30.0)):
-        async with managed_engine(pg_db_url, mode="none", dim=384, ttl=ttl_val) as mem_none:
-            await mem_none.ensure_bank_profile(b_id, request_context=rc)
-            await mem_none.delete_bank(b_id, request_context=rc)
+    async with managed_engine(pg_db_url, mode="none", dim=384) as mem_none:
+        await mem_none.ensure_bank_profile("recreate-shared-bank", request_context=rc)
+        await mem_none.delete_bank("recreate-shared-bank", request_context=rc)
 
-    async with managed_engine(pg_db_url, mode="all_new", dim=384, ttl=0.0) as mem:
+    async with managed_engine(pg_db_url, mode="all_new", dim=384) as mem:
         store = get_memories()
         assert isinstance(store, ShardedPostgresMemories)
-        await mem.retain_batch_async("recreate-ttl0-bank", [{"content": "Deleted shared bank under TTL=0 re-shards cleanly on recreate."}], document_id="doc-ttl0", request_context=rc)
-        await mem.retain_batch_async("recreate-ttl30-bank", [{"content": "Deleted shared bank under TTL=30 stays shared on recreate."}], document_id="doc-ttl30", request_context=rc)
+        await mem.retain_batch_async("recreate-shared-bank", [{"content": "Deleted shared bank re-shards cleanly on recreate."}], document_id="doc-recreate", request_context=rc)
         backend = await mem._get_backend()
         async with backend.acquire() as conn:
-            assert await store.is_sharded_on_conn(conn, "public", "recreate-ttl0-bank") is True
-            assert await store.is_sharded_on_conn(conn, "public", "recreate-ttl30-bank") is False
+            assert await store.is_sharded_on_conn(conn, "public", "recreate-shared-bank") is True
 
         await mem.retain_batch_async("tombstone-bank", [{"content": "Initial sharded bank before deletion."}], document_id="doc-before-del", request_context=rc)
         await mem.delete_bank("tombstone-bank", request_context=rc)
@@ -421,7 +414,7 @@ async def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_5
         finally:
             await pool.close()
 
-    async with managed_engine(pg_db_url, mode="all_new", dim=768, ttl=0.0) as mem_768:
+    async with managed_engine(pg_db_url, mode="all_new", dim=768) as mem_768:
         with pytest.raises(StoreWriteUnavailable) as exc_info:
             await mem_768.retain_batch_async("tombstone-bank", [{"content": "Mismatched dimension write must fail cleanly with 503."}], document_id="doc-503", request_context=rc)
         assert exc_info.value.retry_after == 30 and "Cannot resize" in str(exc_info.value)

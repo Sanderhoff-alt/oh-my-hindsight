@@ -121,18 +121,16 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
 4. **跨进程路由一致性（API + Worker）**：
    - 见 [第 4.3 节](#43-复用活跃连接异步直查路由与可选高-rtt-缓存) 中默认 `TTL = 0.0` 同连接直查设计。
 
-### 4.3 复用活跃连接异步直查路由与可选高 RTT 缓存
+### 4.3 复用活跃连接异步直查路由
 
 由于 `ShardedPostgresMemories` 直接继承 `PostgresMemories` 且 `store_owned_for(bank_id)` 恒为 `False`，同步入口无需查库：
 
-1. **默认关闭跨请求缓存（`DEFAULT_ROUTE_CACHE_TTL_SECONDS = 0.0`）**：
-   - 彻底消除跨进程缓存滞后窗口、`psycopg2` 同步查库线程池以及已删 `'shared'` Bank 的同名复用限制。
-   - 删除 `'sharded'` Bank 时写入 `backend = 'deleted'` 墓碑（防止并发 Worker 将重建 Bank 误判为历史存量 `'shared'` Bank）；在默认 `TTL <= 0` 下删除 `'shared'` Bank 时同步移除其 `'shared'` 路由行，使后续同名重建直接遵循当前分流策略。
+1. **零跨进程路由缓存**：
+   - 彻底消除跨进程缓存滞后窗口、在线提升切流脑裂风险、`psycopg2` 同步查库线程池以及已删 `'shared'` Bank 的同名复用限制。
+   - 删除 `'sharded'` Bank 时写入 `backend = 'deleted'` 墓碑（防止并发 Worker 将重建 Bank 误判为历史存量 `'shared'` Bank）；删除 `'shared'` Bank 时同步移除其 `'shared'` 路由行，使后续同名重建直接遵循当前分流策略。
 2. **复用活跃 `conn`、单次检出去重与 `to_regclass` 事务安全探针**：
    - 每次异步 `PostgresMemories` 调用直接复用调用方传入的活跃 `DatabaseConnection` 执行主键点查（不额外占用连接池连接），并在该连接检出周期与嵌套同 Bank 调用（`shard_route_scope`）内 $O(1)$ 复用结果（`list_bank_rows` / `bank_page_rows` / `bank_fact_counts` 采用 `ANY($2)` 批量查询）。
    - 在 `_omh_pg_bank_sharding.bank_storage_routes` 尚未确认建好前（例如独立 Worker 早于 API 迁移启动），`RouteStore` 先执行 `SELECT to_regclass('_omh_pg_bank_sharding.bank_storage_routes') IS NOT NULL`，避免在外层未提交事务内触发 `UndefinedTableError` 污染事务。
-3. **高 RTT 场景按需开启（`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`）**：
-   - 仅跨地域高 RTT 链路可按需开启有界 `OrderedDict` LRU/TTL 缓存（此时已提交 `'shared'` 路由在删后保持不可变以防跨副本写裂）。
 
 ## 5. 单 Bank 8 张分表的生命周期（`<prefix>_*`）
 
@@ -178,7 +176,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 ### 5.3 删表回收（`drop_bank_storage`）
 删除 `'sharded'` Bank 时：
 1. 按依赖逆序执行 `DROP TABLE IF EXISTS "<schema>"."<prefix>_<table>" CASCADE`，物理空间秒级回收，无死元组和 `VACUUM` 残留压力。
-2. 将 `_omh_pg_bank_sharding.bank_storage_routes` 对应记录标记为 `backend = 'deleted'`（置空 `table_prefix` 与 `synced_core_revision`）并清理进程内缓存。
+2. 将 `_omh_pg_bank_sharding.bank_storage_routes` 对应记录标记为 `backend = 'deleted'`（置空 `table_prefix` 与 `synced_core_revision`）并清理本地可观测状态。
 
 ## 6. SQL 执行层与集中式运行时接缝（`_seams.py`）
 
@@ -247,7 +245,6 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
    - 规划环境变量：
      - `EXT_PG_BANK_SHARDING_MODE`：`auto` | `none` | `all_new` | `allowlist`（`auto` 也提升增长中的共享 Bank）
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下开启分流的租户 Schema 列表（逗号分隔）
-     - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`：可选进程内 `(tenant_schema, bank_id)` 路由缓存 TTL 秒数（默认 `0.0`，即复用活跃连接异步直查；仅高 RTT 链路按需设为 `> 0`）
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`：可选的路由元信息库覆盖地址（默认回退至 Hindsight 主库连接）
 
 ## 9. `oh-my-hindsight` 工程目录与合规约束
@@ -264,7 +261,7 @@ extensions/pg-bank-sharding/
 │   ├── __init__.py          # 导出 MANIFEST 与 ShardedPostgresMemories
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
 │   ├── _seams.py            # 集中隔离的 #7072 前运行时接缝与启动契约校验
-│   ├── router.py            # RouteStore、TTL=0 同连接异步直查（及可选 LRU/TTL 缓存）、存量兜底识别
+│   ├── router.py            # RouteStore、同连接异步直查、存量兜底识别
 │   ├── ddl.py               # LIKE 模板建表、组内外键补建、整表向量索引、删表
 │   ├── upgrade.py           # synced_core_revision 检查、分表定向步骤、维度对齐与 pg_catalog 模板 Diff
 │   ├── shard_steps.py       # 线性版本化 ShardStep 注册表与 VERIFIED_UPSTREAM_ALEMBIC_HEADS 审计基线
@@ -296,7 +293,7 @@ extensions/pg-bank-sharding/
 2. **分表创建与并发安全**：针对同一新建 `bank_id` 并发调用 `ensure_bank_storage`，能无报错建出 8 张 `<prefix>_*` 表、组内 `ON DELETE CASCADE` 外键与整表向量索引，且不建指向 `banks` 的外键、不在共享 `memory_units` 上残留空局部索引。
 3. **端到端完整生命周期**：分表 Bank 完成原生 SQL `retain` / 增量 `delta retain` → 4 路 `recall_unified`（语义 / BM25 / 图 / 时序）→ `count_consolidation_backlog` 与合并 → 原生 PostgreSQL `mental_models` 与 `reflect` → `apply_edit`、`invalidate_memory`、`restore_memory` → 删单条记忆与未引用附件回收 → `bank_transfer`（`stream_export_bank` / `import_bank_async`）→ 删 Bank（`drop_bank_storage` 物理删除 8 张分表并写 `'deleted'` 墓碑）。
 4. **非默认 Embedding 维度验证**：在 `store_owned = False` 下配合非默认维度（如 `FakeEmbeddings(dimension=768)`）执行初始化与 `migration_hook`，验证空模板表 `memory_units` 与 `<prefix>_memory_units` 均对齐到 `vector(768)`、`mental_models` 向量索引保留，且带数据分表维度不匹配时返回 `StoreWriteUnavailable`（HTTP 503）。
-5. **混排、多租户、双实例跨进程与 ASGI 生命周期**：同租户 Schema 内混排 `shared` 与 `sharded` Bank 时 `list_banks` 的 `fact_count` / `last_write_at` / `last_document_at` 准确；不同租户 Schema 下同名 `bank_id` 互不串表；通过两个独立 `ShardedPostgresMemories` / `RouteStore` 实例验证 `TTL=0` 跨进程直查、迁移前打开事务内 `to_regclass` 安全降级、`pg0://` 并发懒初始化连接池与 ASGI HTTP 生命周期迁移（`OmhLifecycleBridgeHttpExtension` / `migration_hook`）。
+5. **混排、多租户、双实例跨进程与 ASGI 生命周期**：同租户 Schema 内混排 `shared` 与 `sharded` Bank 时 `list_banks` 的 `fact_count` / `last_write_at` / `last_document_at` 准确；不同租户 Schema 下同名 `bank_id` 互不串表；通过两个独立 `ShardedPostgresMemories` / `RouteStore` 实例验证跨进程直查、迁移前打开事务内 `to_regclass` 安全降级、`pg0://` 并发懒初始化连接池与 ASGI HTTP 生命周期迁移（`OmhLifecycleBridgeHttpExtension` / `migration_hook`）。
 6. **滚动升级验证**：给模板表新增列/索引并推进 `alembic_version`，验证同步任务能自动更新 `<prefix>_*` 结构，且版本一致时直接跳过。
 7. **仓库 CI 门禁全部通过**：
    - `extensions/pg-bank-sharding` 下的 `uv run pytest`
@@ -320,7 +317,6 @@ extensions/pg-bank-sharding/
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | 非零 TTL 在创建任何迁移产物前被拒绝 |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -337,9 +333,9 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 
 ### 协调与部署契约
 
-开始提升前必须升级并重启**全部 API 和 Worker 节点**；TTL 0 无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
+开始提升前必须升级并重启**全部 API 和 Worker 节点**；仅靠直查路由无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
 
-逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任 检出连接 memo 或进程缓存。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
+逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任检出连接 memo。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
 
 删除、重命名按 ownership、排序后的排他 Bank fence、核心行锁的顺序执行。 完整删除先清除迁移产物再允许重建，重命名要求两个名字均无未完成迁移。 普通分片维护使用同一 ownership 命名空间。长请求或读者会延后切换，不会被强杀； 排他锁获取和发布事务各有 5 秒预算，仅影响该 Bank。
 
@@ -368,7 +364,7 @@ flowchart TD
 
 | 阶段（`migration_state`） | 核心操作 | 并发与锁边界 | 故障与恢复语义 |
 | --- | --- | --- | --- |
-| **1. 预检与准入**（`preparing`） | 校验同库拓扑、TTL=0、无跨 Bank 外键，`maintenance_work_mem <= 64MB` 打只读告警；预留唯一 `promotion_prefix` 与 `attempt_id` | 仅持会话 advisory 锁（`OWNER` / `SLOTS` / `ADMISSION`），零表锁 | 失败时未产生任何影子表或触发器，直接返回 |
+| **1. 预检与准入**（`preparing`） | 校验同库拓扑、无跨 Bank 外键，`maintenance_work_mem <= 64MB` 打只读告警；预留唯一 `promotion_prefix` 与 `attempt_id` | 仅持会话 advisory 锁（`OWNER` / `SLOTS` / `ADMISSION`），零表锁 | 失败时未产生任何影子表或触发器，直接返回 |
 | **2. 准备**（`preparing`） | 克隆 8 张影子表（仅建主键/唯一/检查/组内外键，延后非唯一/GIN 与向量索引）；安装/刷新内联活跃白名单的 BEFORE 捕获触发器 | `ddl()` 采用 `50ms` 锁超时 + 5s 随机退避重试 + 尽力取消阻塞的普通 `autovacuum`（绝不动防回卷）；短暂 `FENCE` 排空在途写 | 切流前异常保守回滚，共享表保持权威（DDL 锁超时退避 `60s`，其余 `900s`） |
 | **3. 历史直拷**（`backfilling`） | 按 32 MB `ctid` 块直接执行 `INSERT ... SELECT ... ON CONFLICT DO NOTHING`（`_copy_block`），附可空外键目标父表 `EXISTS` 过滤、`SET LOCAL synchronous_commit = off` 与 `relfilenode` 校验；同步自增序列 | 源表零 `FOR SHARE` 行锁；业务正常并发写入，变更主键写入 `promotion_deltas` | 按 `(table, block, relfilenode)` 落盘检查点；遇表重写自动从 block 0 重扫；切流前异常回滚 |
 | **4. 建索引与统计**（`backfilling → catching_up`） | 在 `15min` `statement_timeout` 内批量补建非唯一/GIN 二级索引并构建整表向量索引（非并发），随后对 8 张目标影子表执行 `ANALYZE (SKIP_LOCKED)` | 仅操作未切流的独占影子表，对共享源表零锁影响 | 超时或异常直接回滚并删除影子表，共享表保持权威 |

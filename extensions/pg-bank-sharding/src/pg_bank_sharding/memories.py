@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 import functools
 import inspect
 import logging
-import time
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -297,8 +296,6 @@ class ShardedPostgresMemories(PostgresMemories):
         self._route_pool: asyncpg.Pool | None = None
         self._init_lock: asyncio.Lock | None = None
         self._route_schema_ready = False
-        self._ensured_banks: OrderedDict[tuple[str, str], float] = OrderedDict()
-        self._ensured_banks_max = 4096
         self._route_epoch = 0
         self._conn_route_memo: WeakKeyDictionary[
             DatabaseConnection, tuple[int, dict[tuple[str, str], BankRoute | None]]
@@ -478,17 +475,13 @@ class ShardedPostgresMemories(PostgresMemories):
         use_cache: bool = True,
     ) -> BankRoute | None:
         tenant_schema = schema or self._schema()
-        if use_cache:
-            hit, cached = self._route_store.cache.get_entry(tenant_schema, bank_id)
-            if hit:
-                return cached
-            if isinstance(conn_or_pool, DatabaseConnection):
-                m_hit, m_route = self._memo_lookup(conn_or_pool, tenant_schema, bank_id)
-                if m_hit:
-                    return m_route
+        if use_cache and isinstance(conn_or_pool, DatabaseConnection):
+            m_hit, m_route = self._memo_lookup(conn_or_pool, tenant_schema, bank_id)
+            if m_hit:
+                return m_route
 
         async with self._acquire_route_conn(conn_or_pool, unwrap=False) as rconn:
-            route = await self._route_store.get_route(rconn, tenant_schema, bank_id, use_cache=use_cache)
+            route = await self._route_store.get_route(rconn, tenant_schema, bank_id)
 
         if use_cache and isinstance(conn_or_pool, DatabaseConnection) and not _is_in_transaction(conn_or_pool):
             self._memo_store(conn_or_pool, tenant_schema, bank_id, route)
@@ -510,7 +503,6 @@ class ShardedPostgresMemories(PostgresMemories):
 
     def _invalidate_bank_route_state(self, tenant_schema: str, bank_id: str) -> None:
         self._route_epoch += 1
-        self._ensured_banks.pop((tenant_schema, bank_id), None)
         self._route_store.invalidate_local(tenant_schema, bank_id)
 
     async def _handle_missing_shard_table(
@@ -572,7 +564,7 @@ class ShardedPostgresMemories(PostgresMemories):
                         await transaction_fence(caller,schema,bank)
                     route_source = caller if callable(getattr(caller,"fetchrow",None)) else conn
                     async with self._acquire_route_conn(route_source) as route_conn:
-                        lease.route = await self._route_store.get_route(route_conn, schema, bank, use_cache=False)
+                        lease.route = await self._route_store.get_route(route_conn, schema, bank)
                     yield lease
                 finally:
                     lease.live = False
@@ -703,26 +695,6 @@ class ShardedPostgresMemories(PostgresMemories):
             return int(explicit)
         return None
 
-    def _is_bank_ensured(self, tenant_schema: str, bank_id: str) -> bool:
-        ttl = float(self._sharding_config.route_cache_ttl_seconds)
-        key = (tenant_schema, bank_id)
-        if ttl <= 0 or (ts := self._ensured_banks.get(key)) is None:
-            return False
-        if (time.monotonic() - ts) >= ttl:
-            self._ensured_banks.pop(key, None)
-            return False
-        self._ensured_banks.move_to_end(key)
-        return True
-
-    def _mark_bank_ensured(self, tenant_schema: str, bank_id: str) -> None:
-        if float(self._sharding_config.route_cache_ttl_seconds) <= 0:
-            return
-        key = (tenant_schema, bank_id)
-        self._ensured_banks[key] = time.monotonic()
-        self._ensured_banks.move_to_end(key)
-        while len(self._ensured_banks) > self._ensured_banks_max:
-            self._ensured_banks.popitem(last=False)
-
     async def shutdown(self) -> None:
         self._promotion_stopping = True
         if self._promotion_task is not None:
@@ -737,7 +709,6 @@ class ShardedPostgresMemories(PostgresMemories):
                 self._coord_pool.terminate()
             self._coord_pool = None
         self._route_epoch += 1
-        self._ensured_banks.clear()
         self._conn_route_memo.clear()
         self._route_store.close()
         if self._route_pool is not None:
@@ -767,8 +738,6 @@ class ShardedPostgresMemories(PostgresMemories):
 
     async def ensure_bank_storage(self, bank_id: str) -> None:
         tenant_schema = self._schema()
-        if self._is_bank_ensured(tenant_schema, bank_id):
-            return
         backend = await self._ensure_core_backend()
         await self._ensure_route_table_ready()
 
@@ -791,7 +760,6 @@ class ShardedPostgresMemories(PostgresMemories):
                         lease.route = route
 
             if not route.is_sharded:
-                self._mark_bank_ensured(tenant_schema, bank_id)
                 return
 
             target_dim: int | None = int(
@@ -803,14 +771,12 @@ class ShardedPostgresMemories(PostgresMemories):
                 if await shard_tables_and_vector_index_ready(
                     raw_core, tenant_schema, route.table_prefix, expected_dimension=target_dim
                 ):
-                    self._mark_bank_ensured(tenant_schema, bank_id)
                     return
                 if await is_shard_reembed_active(raw_core, tenant_schema, f"{route.table_prefix}_memory_units"):
                     target_dim = None
                     if await shard_tables_and_vector_index_ready(
                         raw_core, tenant_schema, route.table_prefix, expected_dimension=None
                     ):
-                        self._mark_bank_ensured(tenant_schema, bank_id)
                         return
 
             try:
@@ -827,7 +793,6 @@ class ShardedPostgresMemories(PostgresMemories):
                         "Run `pg-bank-sharding-admin reembed` or retry once re-embedding completes."
                     ) from exc
                 raise
-            self._mark_bank_ensured(tenant_schema, bank_id)
 
     async def drop_bank_storage(self, bank_id: str) -> None:
         tenant_schema = self._schema()
@@ -839,7 +804,7 @@ class ShardedPostgresMemories(PostgresMemories):
                 same_conn = rconn is raw_core
                 delete_method: Callable[[Any, str, str], Awaitable[None]] | None = None
                 async with bank_xact_advisory_lock(raw_core, tenant_schema, bank_id):
-                    route = await self._route_store.get_route(rconn, tenant_schema, bank_id, use_cache=False)
+                    route = await self._route_store.get_route(rconn, tenant_schema, bank_id)
                     if route is None:
                         self._route_store.invalidate_local(tenant_schema, bank_id)
                         return

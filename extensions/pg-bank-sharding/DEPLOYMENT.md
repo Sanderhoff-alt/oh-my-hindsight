@@ -32,7 +32,6 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | `auto` starts banks shared and promotes after consecutive threshold samples. Explicit `all_new`, `none`, and `allowlist` retain their new-bank routing behavior; durable routes remain authoritative. |
 | `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | Comma-separated PostgreSQL tenant schema names enabled for sharding when `EXT_PG_BANK_SHARDING_MODE=allowlist` (for example, `tenant_acme,tenant_beta`). |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0.0` | Optional in-process `(tenant_schema, bank_id)` route cache TTL in seconds (`0.0` disables cross-request caching and queries the active async connection directly with per-checkout deduplication; set `> 0` only on high-RTT WAN links). |
 | `EXT_PG_BANK_SHARDING_DATABASE_URL` | Unset (uses primary PG) | Optional PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes`. |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | Unset | Optional high-privilege/direct PostgreSQL URL used when running `_omh_pg_bank_sharding` Alembic migrations (`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`). |
 
@@ -51,8 +50,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
    - `OmhLifecycleBridgeHttpExtension` runs `pg_bank_sharding.upgrade:run_migrations_and_sync` during `hindsight-api` startup (creating `_omh_pg_bank_sharding.bank_storage_routes`, reconciling embedding dimensions on empty core templates / `mental_models` indexes, and template-diff syncing existing `<prefix>_*` shard tables).
    - Standalone `hindsight-worker` does **not** load `HttpExtension`. In production, run a pre-deploy migration (`hindsight-admin run-db-migration`) or ensure `hindsight-api` initializes before workers process traffic. (If a worker briefly starts before `_omh_pg_bank_sharding.bank_storage_routes` exists, `RouteStore` probes `to_regclass` safely without aborting open transactions and treats banks as `shared` until the table is created.)
 3. **Multi-Replica Routing Consistency**:
-   - With the default `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS=0.0`, route lookups execute directly on the active PostgreSQL connection (memoized per checkout), so there is **no cross-replica route staleness window** and deleted `'shared'` or `'sharded'` `bank_id`s can be reused immediately according to the active sharding policy.
-   - If you explicitly opt into `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0` for high-RTT links: committed `'shared'` routes remain pinned across deletion/recreation to prevent cross-replica split-brain, and after deleting a `'sharded'` bank you should wait past the TTL window before recreating the same `bank_id`.
+   - Route lookups always execute directly on the active PostgreSQL connection (memoized per checkout), so there is **no cross-replica route staleness window** and deleted `'shared'` or `'sharded'` `bank_id`s can be reused immediately according to the active sharding policy.
 
 ## 4. Database Upgrades, Backups & Admin CLI Operations
 
@@ -95,7 +93,6 @@ Default `auto` keeps small banks shared. Active `memory_units` below 10k use exa
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | Online promotion rejects nonzero TTL before creating artifacts |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -112,9 +109,9 @@ The durable states are `preparing → backfilling → catching_up → cutting_ov
 
 ### Coordination and deployment contract
 
-Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; TTL 0 cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
+Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; direct route lookups alone cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
 
-A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing stale checkout memo and process cache. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
+A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing any stale checkout memo. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
 
 Delete and rename acquire ownership before sorted exclusive bank fences and core row locks. Full deletion cleans migration artifacts before recreation; rename requires neither key to be migrating. Ordinary shard maintenance coordinates through the same ownership namespace. Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication have separate five-second budgets and affect only that bank.
 

@@ -29,7 +29,6 @@ async def test_lazy_cold_native_startup_passive_until_backend_and_metadata(monke
     monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "auto")
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS", "1")
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS", "0")
     clear_config_cache()
     set_memories(None)
 

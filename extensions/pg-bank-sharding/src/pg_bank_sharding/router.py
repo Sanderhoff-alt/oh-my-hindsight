@@ -1,13 +1,11 @@
-"""Routing metadata store and optional bounded LRU/TTL cache for pg-bank-sharding."""
+"""Routing metadata store for pg-bank-sharding."""
 
 from __future__ import annotations
 
-import math
 import logging
 import os
 import secrets
 import threading
-import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,16 +28,12 @@ ROUTES_TABLE = f"{ROUTES_SCHEMA}.bank_storage_routes"
 
 ENV_MODE = "EXT_PG_BANK_SHARDING_MODE"
 ENV_TENANT_ALLOWLIST = "EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST"
-ENV_ROUTE_CACHE_TTL_SECONDS = "EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS"
 ENV_DATABASE_URL = "EXT_PG_BANK_SHARDING_DATABASE_URL"
 
 DEFAULT_MODE: Literal["auto", "none", "all_new", "allowlist"] = "auto"
-DEFAULT_ROUTE_CACHE_TTL_SECONDS = 0.0
-DEFAULT_ROUTE_CACHE_MAX_ENTRIES = 4096
-_DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS = 5.0
+_KNOWN_BACKEND_MAX_ENTRIES = 4096
 _VALID_MODES = frozenset({"auto", "none", "all_new", "allowlist"})
 _MAX_PREFIX_ATTEMPTS = 32
-_MISSING_ROUTE = object()
 
 
 def quote_ident(identifier: str) -> str:
@@ -142,20 +136,16 @@ def make_table_resolver(tenant_schema: str, table_prefix: str | None) -> Callabl
 
 @dataclass(frozen=True, slots=True)
 class ShardingConfig:
-    """Configuration controlling new-bank shard assignment and optional route cache."""
+    """Configuration controlling new-bank shard assignment and online promotion."""
 
     mode: Literal["auto", "none", "all_new", "allowlist"] = DEFAULT_MODE
     tenant_allowlist: frozenset[str] = frozenset()
-    route_cache_ttl_seconds: float = DEFAULT_ROUTE_CACHE_TTL_SECONDS
-    route_cache_max_entries: int = DEFAULT_ROUTE_CACHE_MAX_ENTRIES
     database_url: str | None = None
     promote_min_rows: int = 500000
     max_concurrent_migrations: int = 1
     max_sharded_banks: int = 2000
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.route_cache_ttl_seconds) or self.route_cache_ttl_seconds < 0:
-            raise ValueError("Route cache TTL must be finite and nonnegative")
         if self.promote_min_rows < 0 or min(self.max_concurrent_migrations, self.max_sharded_banks) <= 0:
             raise ValueError("Promotion threshold must be nonnegative and caps positive")
 
@@ -166,12 +156,9 @@ class ShardingConfig:
         if raw_mode not in _VALID_MODES:
             raise ValueError(f"Invalid {ENV_MODE}={raw_mode!r}; expected one of {sorted(_VALID_MODES)}")
         allowlist = frozenset(s for item in env.get(ENV_TENANT_ALLOWLIST, "").split(",") if (s := item.strip()))
-        raw_ttl = env.get(ENV_ROUTE_CACHE_TTL_SECONDS)
-        ttl = float(raw_ttl) if raw_ttl is not None and raw_ttl.strip() else DEFAULT_ROUTE_CACHE_TTL_SECONDS
         return cls(
             mode=cast(Literal["auto", "none", "all_new", "allowlist"], raw_mode),
             tenant_allowlist=allowlist,
-            route_cache_ttl_seconds=ttl,
             database_url=(env.get(ENV_DATABASE_URL) or "").strip() or None,
             promote_min_rows=int(env.get("EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS", "500000")),
             max_concurrent_migrations=int(env.get("EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS", "1")),
@@ -198,87 +185,18 @@ class BankRoute:
         return self.backend == "sharded" and bool(self.table_prefix)
 
 
-class RouteCache:
-    """Thread-safe per-process ``OrderedDict`` LRU + TTL cache keyed by ``(schema, bank_id)``."""
-
-    def __init__(
-        self,
-        *,
-        ttl_seconds: float = DEFAULT_ROUTE_CACHE_TTL_SECONDS,
-        max_entries: int = DEFAULT_ROUTE_CACHE_MAX_ENTRIES,
-        now_fn: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._ttl = float(ttl_seconds)
-        self._max_entries = max(0, int(max_entries))
-        self._now = now_fn
-        self._entries: OrderedDict[tuple[str, str], tuple[float, BankRoute | object]] = OrderedDict()
-        self._lock = threading.Lock()
-
-    @property
-    def enabled(self) -> bool:
-        return self._ttl > 0 and self._max_entries > 0
-
-    def get_entry(self, tenant_schema: str, bank_id: str) -> tuple[bool, BankRoute | None]:
-        """Return ``(cache_hit, route_or_none)`` supporting both positive and negative cache hits."""
-        if not self.enabled:
-            return False, None
-        key = (tenant_schema, bank_id)
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                return False, None
-            expires_at, value = entry
-            if expires_at <= self._now():
-                self._entries.pop(key, None)
-                return False, None
-            self._entries.move_to_end(key)
-            return (True, value) if isinstance(value, BankRoute) else (True, None)
-
-    def get(self, tenant_schema: str, bank_id: str) -> BankRoute | None:
-        return self.get_entry(tenant_schema, bank_id)[1]
-
-    def _put_raw(self, key: tuple[str, str], value: BankRoute | object, ttl: float) -> None:
-        if not self.enabled or ttl <= 0:
-            return
-        expires_at = self._now() + ttl
-        with self._lock:
-            self._entries[key] = (expires_at, value)
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-
-    def put(self, route: BankRoute) -> None:
-        self._put_raw((route.tenant_schema, route.bank_id), route, self._ttl)
-
-    def put_missing(self, tenant_schema: str, bank_id: str) -> None:
-        self._put_raw((tenant_schema, bank_id), _MISSING_ROUTE, min(self._ttl, _DEFAULT_NEGATIVE_CACHE_MAX_TTL_SECONDS))
-
-    def invalidate(self, tenant_schema: str, bank_id: str) -> None:
-        with self._lock:
-            self._entries.pop((tenant_schema, bank_id), None)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._entries.clear()
-
-
 class RouteStore:
     """Reads and atomically allocates per-bank storage routes in PostgreSQL."""
 
     def __init__(self, config: ShardingConfig) -> None:
         self.config = config
-        self.cache = RouteCache(
-            ttl_seconds=config.route_cache_ttl_seconds,
-            max_entries=config.route_cache_max_entries,
-        )
         self._routes_table_exists = False
         self._known_backends: OrderedDict[tuple[str, str], Literal["shared", "sharded"]] = OrderedDict()
         self._known_lock = threading.Lock()
-        self._known_max = max(256, int(config.route_cache_max_entries or DEFAULT_ROUTE_CACHE_MAX_ENTRIES))
+        self._known_max = _KNOWN_BACKEND_MAX_ENTRIES
 
     def close(self) -> None:
         self._routes_table_exists = False
-        self.cache.clear()
         with self._known_lock:
             self._known_backends.clear()
 
@@ -295,14 +213,10 @@ class RouteStore:
             self._known_backends.pop((tenant_schema, bank_id), None)
 
     def invalidate_local(self, tenant_schema: str, bank_id: str) -> None:
-        self.cache.invalidate(tenant_schema, bank_id)
         self._forget_known_backend(tenant_schema, bank_id)
 
     def known_backend(self, tenant_schema: str, bank_id: str) -> Literal["shared", "sharded"] | None:
         """Return last committed backend seen for observability labels (never used for SQL routing)."""
-        hit, cached = self.cache.get_entry(tenant_schema, bank_id)
-        if hit and cached is not None:
-            return cached.backend
         with self._known_lock:
             return self._known_backends.get((tenant_schema, bank_id))
 
@@ -310,7 +224,6 @@ class RouteStore:
         route = BankRoute(tenant_schema, bank_id, row["backend"], row["table_prefix"])
         # Never publish uncommitted transactional rows into process-wide state.
         if not _is_in_transaction(conn):
-            self.cache.put(route)
             self._record_known_backend(route)
         return route
 
@@ -338,13 +251,7 @@ class RouteStore:
         conn: Any,
         tenant_schema: str,
         bank_id: str,
-        *,
-        use_cache: bool = True,
     ) -> BankRoute | None:
-        if use_cache:
-            hit, cached = self.cache.get_entry(tenant_schema, bank_id)
-            if hit:
-                return cached
         row = await self._query_routes_table(
             conn,
             lambda: conn.fetchrow(
@@ -356,11 +263,7 @@ class RouteStore:
             None,
         )
         if row is None:
-            if use_cache and not _is_in_transaction(conn):
-                self.cache.put_missing(tenant_schema, bank_id)
-                self._forget_known_backend(tenant_schema, bank_id)
-            else:
-                self.invalidate_local(tenant_schema, bank_id)
+            self.invalidate_local(tenant_schema, bank_id)
             return None
         return self._publish_row(conn, tenant_schema, bank_id, row)
 
@@ -582,18 +485,17 @@ class RouteStore:
             self.invalidate_local(tenant_schema, bank_id)
 
     async def delete_shared_route(self, conn: Any, tenant_schema: str, bank_id: str) -> None:
-        """Remove ``'shared'`` route when ``TTL <= 0``, or keep it when ``TTL > 0`` to avoid split-brain."""
+        """Remove a committed ``'shared'`` route so a deleted bank can be recreated under the active policy."""
         try:
-            if self.config.route_cache_ttl_seconds <= 0:
-                await self._query_routes_table(
-                    conn,
-                    lambda: conn.execute(
-                        f"DELETE FROM {ROUTES_TABLE} "
-                        "WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'shared'",
-                        tenant_schema,
-                        bank_id,
-                    ),
-                    None,
-                )
+            await self._query_routes_table(
+                conn,
+                lambda: conn.execute(
+                    f"DELETE FROM {ROUTES_TABLE} "
+                    "WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'shared'",
+                    tenant_schema,
+                    bank_id,
+                ),
+                None,
+            )
         finally:
             self.invalidate_local(tenant_schema, bank_id)

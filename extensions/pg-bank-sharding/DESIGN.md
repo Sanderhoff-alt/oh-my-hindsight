@@ -122,18 +122,16 @@ CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.bank_storage_routes (
 4. **Cross-process routing consistency (API + Worker)**:
    - See [Section 4.3](#43-direct-async-routing-lookup--optional-high-rtt-cache) for direct async route resolution on the active `conn` (`TTL = 0.0` default).
 
-### 4.3 Direct Async Routing Lookup & Optional High-RTT Cache
+### 4.3 Direct Async Routing Lookup
 
 Because `ShardedPostgresMemories` subclasses `PostgresMemories` with `store_owned_for(bank_id) -> False`, synchronous `store_owned_for` never needs to query PostgreSQL:
 
-1. **Zero cross-process cache by default (`DEFAULT_ROUTE_CACHE_TTL_SECONDS = 0.0`)**:
-   - Eliminates cross-process staleness windows, sync `psycopg2` fallback thread pools, and deleted `'shared'` bank reuse restrictions.
-   - Deleting a `'sharded'` bank writes a `'deleted'` tombstone (`table_prefix = NULL`) so concurrent workers inserting into `banks` cannot mistake a recreated bank for a pre-sharding legacy `'shared'` bank; deleting a `'shared'` bank under `TTL <= 0` removes its `'shared'` route row so recreating that `bank_id` follows current policy cleanly.
+1. **Zero cross-process route cache**:
+   - Eliminates cross-process staleness windows, split-brain write risks during online promotion cutover, sync `psycopg2` fallback thread pools, and deleted `'shared'` bank reuse restrictions.
+   - Deleting a `'sharded'` bank writes a `'deleted'` tombstone (`table_prefix = NULL`) so concurrent workers inserting into `banks` cannot mistake a recreated bank for a pre-sharding legacy `'shared'` bank; deleting a `'shared'` bank removes its `'shared'` route row so recreating that `bank_id` follows current policy cleanly.
 2. **Active-`conn` reuse, per-checkout memoization & `to_regclass` open-tx safety**:
    - Each async `PostgresMemories` call resolves `(tenant_schema, bank_id)` directly on the caller's checked-out `DatabaseConnection` (zero extra pool `acquire`), memoizing the resolved `BankRoute` on that `DatabaseConnection` checkout and across nested same-bank calls (`shard_route_scope`) so an entire multi-step retain transaction pays only a single sub-millisecond PK lookup (`list_bank_rows` / `bank_page_rows` / `bank_fact_counts` use batched `WHERE tenant_schema = $1 AND bank_id = ANY($2)`).
    - Before `_omh_pg_bank_sharding.bank_storage_routes` is observed ready (e.g., standalone worker booting ahead of API migrations), `RouteStore` probes `SELECT to_regclass('_omh_pg_bank_sharding.bank_storage_routes') IS NOT NULL` first so missing-table checks never raise `UndefinedTableError` or abort an open caller transaction.
-3. **Optional high-RTT opt-in (`EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS > 0`)**:
-   - Deployments over high-RTT cross-region links may opt into bounded in-process LRU/TTL caching (`OrderedDict`, `max_entries = 4096`). When `TTL > 0` is enabled, deleted `'shared'` routes remain immutable to prevent cross-replica split-brain.
 
 ## 5. Per-Bank Table Lifecycle (`<prefix>_*`)
 
@@ -186,7 +184,7 @@ For `backend = 'sharded'`, `ensure_bank_storage(bank_id)` runs idempotently insi
 ### 5.3 Teardown (`drop_bank_storage`)
 When deleting a sharded bank, `drop_bank_storage(bank_id)`:
 1. Drops the 8 `<prefix>_*` tables in reverse dependency order (`DROP TABLE IF EXISTS "<schema>"."<prefix>_<table>" CASCADE`), reclaiming disk space immediately without dead-tuple bloat or `VACUUM` overhead.
-2. Marks the corresponding row in `_omh_pg_bank_sharding.bank_storage_routes` with `backend = 'deleted'` (`table_prefix = NULL`, `synced_core_revision = NULL`) and clears the in-process cache entry so subsequent recreation re-shards cleanly.
+2. Marks the corresponding row in `_omh_pg_bank_sharding.bank_storage_routes` with `backend = 'deleted'` (`table_prefix = NULL`, `synced_core_revision = NULL`) and clears local observability metadata so subsequent recreation re-shards cleanly.
 
 ## 6. SQL Execution Layer & Centralized Runtime Seams (`_seams.py`)
 
@@ -256,7 +254,6 @@ Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_rou
    - Proposed env vars:
      - `EXT_PG_BANK_SHARDING_MODE`: `auto` | `none` | `all_new` | `allowlist` (`auto` also promotes growing shared banks)
      - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated tenant schemas enabled for sharding when mode is `allowlist`
-     - `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS`: optional in-process `(tenant_schema, bank_id)` route cache TTL in seconds (default `0.0` — direct async lookup on active `conn`; set `> 0` only for high-RTT links)
      - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`: optional override for routing metadata DB (defaults to Hindsight's PG URL)
 
 ## 9. `oh-my-hindsight` Packaging & Hygiene Contract
@@ -273,7 +270,7 @@ extensions/pg-bank-sharding/
 │   ├── __init__.py          # Exports MANIFEST and ShardedPostgresMemories
 │   ├── manifest.py          # ExtensionPackageManifest(id="pg_bank_sharding", ...)
 │   ├── _seams.py            # Isolated pre-#7072 runtime seams + fail-fast contract checks
-│   ├── router.py            # RouteStore, TTL=0 async conn lookup (+ opt-in LRU/TTL cache), legacy detection
+│   ├── router.py            # RouteStore, direct async conn lookup, legacy detection
 │   ├── ddl.py               # LIKE template provisioning, intra-group FKs, vector index, drop
 │   ├── upgrade.py           # synced_core_revision check, shard steps, dim align, pg_catalog template-diff sync
 │   ├── shard_steps.py       # Linear versioned ShardStep registry & VERIFIED_UPSTREAM_ALEMBIC_HEADS audit baseline
@@ -306,7 +303,7 @@ Tests under `extensions/pg-bank-sharding/tests/` run against real PostgreSQL (`p
 2. **Sharded provisioning & concurrency**: Concurrent `ensure_bank_storage` calls for the same new `bank_id` create the 8 `<prefix>_*` tables cleanly with intra-group `ON DELETE CASCADE` FKs, a full-table vector index, zero FK to `banks`, and zero partial indexes added to shared `memory_units`.
 3. **End-to-end memory lifecycle on sharded banks**: Native SQL retain & delta-retain → 4-arm `recall_unified` (semantic, BM25, graph, temporal) → `count_consolidation_backlog` & consolidation → native PostgreSQL `mental_models` & `reflect` → `apply_edit`, `invalidate_memory`, `restore_memory` → single-unit delete & attachment sweep → `bank_transfer` (`stream_export_bank` / `import_bank_async`) → `delete_bank` (`drop_bank_storage` drops all 8 tables and marks route `'deleted'`).
 4. **Non-default embedding dimensions**: Run provisioning and `migration_hook` with a non-default dimension (e.g. `FakeEmbeddings(dimension=768)`) under `store_owned = False` to verify empty template `memory_units` and `<prefix>_memory_units` align to `vector(768)`, `mental_models` retains its vector index, and populated dimension mismatches return `StoreWriteUnavailable` (HTTP 503).
-5. **Mixed-tenant, multi-tenant, dual-process & ASGI lifecycle resilience**: Mixed `list_banks` (`shared` + `sharded` in one tenant) reports accurate `fact_count` / `last_write_at` / `last_document_at`; identical `bank_id` values in two tenant schemas resolve to independent routes and tables; dual independent `ShardedPostgresMemories` / `RouteStore` instances verify `TTL=0` cross-process routing, `to_regclass` open-transaction safety before API migrations, lazy pool init under `pg0://`, and ASGI HTTP lifecycle execution (`OmhLifecycleBridgeHttpExtension` / `migration_hook`).
+5. **Mixed-tenant, multi-tenant, dual-process & ASGI lifecycle resilience**: Mixed `list_banks` (`shared` + `sharded` in one tenant) reports accurate `fact_count` / `last_write_at` / `last_document_at`; identical `bank_id` values in two tenant schemas resolve to independent routes and tables; dual independent `ShardedPostgresMemories` / `RouteStore` instances verify cross-process direct routing, `to_regclass` open-transaction safety before API migrations, lazy pool init under `pg0://`, and ASGI HTTP lifecycle execution (`OmhLifecycleBridgeHttpExtension` / `migration_hook`).
 6. **Rolling schema upgrade**: Alter a core template table (e.g., add column + index + bump `alembic_version`), run template-diff sync, verify `<prefix>_*` receives the new column/index and subsequent runs short-circuit via `synced_core_revision`.
 7. **Repository CI gates pass**:
    - `uv run pytest` in `extensions/pg-bank-sharding`
@@ -330,7 +327,6 @@ Default `auto` keeps small banks shared. Active `memory_units` below 10k use exa
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
-| `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | Online promotion rejects nonzero TTL before creating artifacts |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -347,9 +343,9 @@ The durable states are `preparing → backfilling → catching_up → cutting_ov
 
 ### Coordination and deployment contract
 
-Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; TTL 0 cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
+Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; direct route lookups alone cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
 
-A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing stale checkout memo and process cache. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
+A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing any stale checkout memo. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
 
 Delete and rename acquire ownership before sorted exclusive bank fences and core row locks. Full deletion cleans migration artifacts before recreation; rename requires neither key to be migrating. Ordinary shard maintenance coordinates through the same ownership namespace. Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication have separate five-second budgets and affect only that bank.
 
@@ -378,7 +374,7 @@ flowchart TD
 
 | Phase (`migration_state`) | Core Operations | Concurrency & Locking Boundary | Failure / Crash Recovery |
 | --- | --- | --- | --- |
-| **1. Preflight & Admission** (`preparing`) | Validate single-DB topology, TTL=0, no cross-bank FKs, warn if `maintenance_work_mem <= 64MB`; reserve unique `promotion_prefix` and `attempt_id` | Session advisory locks (`OWNER`, `SLOTS`, `ADMISSION`); zero table locks | Rejects cleanly before creating any shadow tables or triggers |
+| **1. Preflight & Admission** (`preparing`) | Validate single-DB topology, no cross-bank FKs, warn if `maintenance_work_mem <= 64MB`; reserve unique `promotion_prefix` and `attempt_id` | Session advisory locks (`OWNER`, `SLOTS`, `ADMISSION`); zero table locks | Rejects cleanly before creating any shadow tables or triggers |
 | **2. Prepare** (`preparing`) | Clone 8 shadow tables (PK/UNIQUE/CHECK/intra-group FK only; defer non-unique/GIN & vector indexes); install/update BEFORE capture triggers with inlined active-bank allowlist | `ddl()` uses `50ms` `lock_timeout` + 5s jittered retry + best-effort cancel of blocking regular `autovacuum` (never wraparound); brief `FENCE` drains in-flight writes | Aborts safely from shared authority (`60s` backoff on DDL lock timeout, `900s` otherwise) |
 | **3. Historical Copy** (`backfilling`) | Direct 32 MB `ctid` block `INSERT ... SELECT ... ON CONFLICT DO NOTHING` (`_copy_block`) with nullable FK target-parent `EXISTS` guards, `SET LOCAL synchronous_commit = off`, and `relfilenode` rewrite check; sync identity sequences | Zero `FOR SHARE` row locks on source; concurrent writes continue normally and record dirty PKs in `promotion_deltas` | Checkpointed per `(table, block, relfilenode)`; restarts from block 0 if `relfilenode` changes; pre-cutover failure aborts cleanly |
 | **4. Index & Analyze** (`backfilling → catching_up`) | Bulk build deferred non-unique/GIN indexes and non-concurrent HNSW vector index on private shadow tables (`15min` `statement_timeout`), then `ANALYZE (SKIP_LOCKED)` all 8 shadow tables | Operates exclusively on unrouted shadow tables; zero locks on shared source tables | Timeout/error aborts attempt and drops shadow tables (shared route stays authoritative) |

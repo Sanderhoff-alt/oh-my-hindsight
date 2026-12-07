@@ -153,8 +153,6 @@ class Promotion:
         self.progress: dict = {}
 
     async def validate(self) -> str:
-        if self.config.route_cache_ttl_seconds != 0:
-            raise ValueError('Online promotion requires route cache TTL 0')
         await self.store._ensure_core_backend()
         core = self.store._core_dsn or self.store._resolve_core_db_url()
         if not core:

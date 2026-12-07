@@ -184,7 +184,6 @@ async def managed_engine(
     *,
     dim: int = 384,
     mode: str = "all_new",
-    ttl: float = 0.0,
     run_migrations: bool = False,
     tenant_extension: Any = None,
     schema: str | None = None,
@@ -193,7 +192,6 @@ async def managed_engine(
     updates = {
         "HINDSIGHT_API_DATABASE_URL": db_url,
         "EXT_PG_BANK_SHARDING_MODE": mode,
-        "EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS": str(ttl),
     }
     saved_env = {k: os.environ.get(k) for k in updates}
     mem: MemoryEngine | None = None

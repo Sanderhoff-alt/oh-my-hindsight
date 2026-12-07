@@ -336,9 +336,6 @@ async def test_separate_routing_and_migration_urls_reject_before_artifacts(pg_db
         store._sharding_config = replace(original, database_url=equivalent)
         monkeypatch.setenv('EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL', equivalent)
         assert await Promotion(store).validate()
-        store._sharding_config = replace(original, route_cache_ttl_seconds=1)
-        with pytest.raises(ValueError, match='TTL 0'):
-            await Promotion(store).run('missing')
         async with pg_conn(pg_db_url) as conn:
             assert await conn.fetchval(f'SELECT count(*) FROM {ROUTES_TABLE}') == 0
             assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname LIKE 'bank_%_memory_units')")
