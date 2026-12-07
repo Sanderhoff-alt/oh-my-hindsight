@@ -25,12 +25,14 @@ from hindsight_api.pg0 import resolve_database_url
 
 from pg_bank_sharding.coordination import ADMISSION, FENCE, OWNER, SLOTS, database_identity, session_lock
 from pg_bank_sharding.ddl import (SHARD_TABLE_ORDER, _advisory_key, _fetch_table_constraints,
-    drop_bank_tables, ensure_shard_vector_index, provision_bank_tables, shard_tables_and_vector_index_ready, safe_prefixed_ident)
+    drop_bank_tables, ensure_shard_vector_index, provision_bank_tables, safe_prefixed_ident,
+    shard_tables_and_vector_index_ready, sync_table_constraints_and_indexes)
 from pg_bank_sharding.router import BankRoute, ROUTES_TABLE, fq_ident, quote_ident
 
 logger = logging.getLogger(__name__)
 LEDGER = '_omh_pg_bank_sharding.promotion_deltas'
 BATCH_SIZE = 5000
+COPY_BLOCK_RANGE = 4096
 CLEANUP_BATCH_INITIAL = 1000
 CLEANUP_BATCH_MIN = 1
 CLEANUP_BATCH_STEP = 250
@@ -44,6 +46,7 @@ AUTO_SAMPLE_INTERVAL = 600
 STABILITY_GRACE = 1.0
 DDL_RETRIES = 40
 DDL_BUDGET = 5.0
+LOW_MAINTENANCE_WORK_MEM_BYTES = 64 * 1024 * 1024
 
 
 def decode(value: Any) -> Any:
@@ -233,6 +236,14 @@ class Promotion:
         if await conn.fetchval('''SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass
             AND tgname='hindsight_reembed' AND NOT tgisinternal)''', fq_ident(self.schema,'memory_units')):
             raise ValueError('Finish reembedding before online promotion')
+        mwm = await conn.fetchval("SELECT pg_size_bytes(current_setting('maintenance_work_mem'))")
+        if mwm is not None and int(mwm) <= LOW_MAINTENANCE_WORK_MEM_BYTES:
+            logger.warning(
+                'PostgreSQL maintenance_work_mem is %s (<= 64MB); large HNSW vector index builds during online '
+                'promotion may spill to disk and exceed the 15min timeout. Consider raising maintenance_work_mem '
+                '(e.g. 1GB-4GB) with a bounded autovacuum_work_mem (e.g. 64MB-256MB).',
+                await conn.fetchval('SHOW maintenance_work_mem'),
+            )
 
     @asynccontextmanager
     async def _acquire_slot(self, conn: Any) -> AsyncIterator[int]:
@@ -392,16 +403,71 @@ class Promotion:
         self.attempt = row['attempt_id'] or ''
         self.progress = decode(row['progress'])
 
-    async def ddl(self, conn: Any, sql: str) -> None:
+    async def _yield_blocking_autovacuum(self, conn: Any, relation: str | None) -> bool:
+        if not relation:
+            return False
+        try:
+            rows = await conn.fetch(
+                """SELECT DISTINCT a.pid, a.query
+                   FROM pg_locks l
+                   JOIN pg_stat_activity a ON a.pid = l.pid
+                   WHERE l.relation = $1::regclass
+                     AND l.granted
+                     AND a.backend_type = 'autovacuum worker'""",
+                relation,
+            )
+        except Exception:
+            return False
+        canceled = False
+        for r in rows:
+            query = r['query'] or ''
+            query_lower = query.lower()
+            if not query or '<insufficient privilege>' in query_lower or 'to prevent wraparound' in query_lower:
+                logger.warning(
+                    'Trigger DDL on %s blocked by anti-wraparound or uninspectable autovacuum (pid=%s); waiting',
+                    relation,
+                    r['pid'],
+                )
+                continue
+            try:
+                if await conn.fetchval('SELECT pg_cancel_backend($1)', r['pid']):
+                    canceled = True
+                    logger.warning('Canceled regular autovacuum (pid=%s) blocking trigger DDL on %s', r['pid'], relation)
+            except Exception as exc:
+                logger.warning('Trigger DDL on %s blocked by autovacuum (pid=%s); cancel skipped: %s', relation, r['pid'], exc)
+        return canceled
+
+    async def ddl(
+        self,
+        conn: Any,
+        sql: str,
+        *,
+        relation: str | None = None,
+        transactional: bool = True,
+        statement_timeout: str = '500ms',
+    ) -> None:
         deadline = time.monotonic() + DDL_BUDGET
+        autovacuum_checked = False
         for attempt in range(DDL_RETRIES):
             try:
-                async with conn.transaction():
-                    await conn.execute("SET LOCAL lock_timeout='50ms'")
-                    await conn.execute("SET LOCAL statement_timeout='500ms'")
-                    await conn.execute(sql)
+                if transactional:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL lock_timeout='50ms'")
+                        await conn.execute(f"SET LOCAL statement_timeout='{statement_timeout}'")
+                        await conn.execute(sql)
+                else:
+                    await conn.execute("SET lock_timeout='50ms'")
+                    await conn.execute(f"SET statement_timeout='{statement_timeout}'")
+                    try:
+                        await conn.execute(sql)
+                    finally:
+                        await conn.execute('RESET lock_timeout')
+                        await conn.execute('RESET statement_timeout')
                 return
-            except (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError):
+            except (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError) as exc:
+                if isinstance(exc, asyncpg.LockNotAvailableError) and not autovacuum_checked:
+                    autovacuum_checked = True
+                    await self._yield_blocking_autovacuum(conn, relation)
                 remaining = deadline - time.monotonic()
                 if attempt == DDL_RETRIES - 1 or remaining <= 0:
                     raise
@@ -507,7 +573,12 @@ class Promotion:
         return '\n'.join(lines) + "\nIF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;"
 
     async def prepare(self, conn: Any) -> None:
-        await provision_bank_tables(conn, BankRoute(self.schema, self.bank, 'sharded', self.prefix), defer_vector_index=True)
+        await provision_bank_tables(
+            conn,
+            BankRoute(self.schema, self.bank, 'sharded', self.prefix),
+            defer_vector_index=True,
+            defer_secondary_indexes=True,
+        )
         self.progress['schema_signature'] = await self.schema_signature(conn)
         if self.progress['schema_signature'] != await self.schema_signature(conn, target=True):
             raise RuntimeError('Source/shadow schema constraint parity failed')
@@ -526,6 +597,7 @@ class Promotion:
                         conn,
                         f'CREATE TRIGGER omh_promotion_capture BEFORE INSERT OR UPDATE OR DELETE '
                         f'ON {t.relation()} FOR EACH ROW EXECUTE FUNCTION {function}()',
+                        relation=t.relation(),
                     )
         async with session_lock(conn, FENCE, _advisory_key(self.schema, self.bank)):
             async with conn.transaction():
@@ -539,22 +611,61 @@ class Promotion:
 
     async def key_page(self, conn: Any, t: Table, cursor: Any, *, union: bool) -> list:
         pk = ','.join(quote_ident(c) for c in t.pk)
-        # Native typed tuple ordering; JSON only transports a primary key, never row data.
+        # Native typed tuple ordering; push cursor bounds into each indexed branch
+        # via LATERAL so PostgreSQL seeks directly to the cursor in O(log N) instead
+        # of rescanning from the beginning of the primary key on every page.
         order = t.ordering('s')
-        cur = t.ordering('c')
         predicate = t.predicate()
-        relation = f'(SELECT {pk} FROM {t.relation()} s WHERE {predicate}'
+        if cursor is None:
+            if union:
+                sql = f'''SELECT {t.key()} AS pk FROM (
+                    (SELECT {pk} FROM {t.relation()} s WHERE {predicate} ORDER BY {order} LIMIT $2)
+                    UNION
+                    (SELECT {pk} FROM {t.relation(True)} s ORDER BY {order} LIMIT $2)
+                ) s ORDER BY {order} LIMIT $2'''
+            else:
+                sql = f'SELECT {t.key()} AS pk FROM (SELECT {pk} FROM {t.relation()} s WHERE {predicate} ORDER BY {order} LIMIT $2) s'
+            rows = await conn.fetch(sql, self.bank, BATCH_SIZE)
+            return [decode(r['pk']) for r in rows]
+        after = f'ROW({order}) > ROW({t.ordering("c")})'
         if union:
-            relation += f' UNION SELECT {pk} FROM {t.relation(True)})'
+            body = f'''SELECT {pk} FROM (
+                (SELECT {pk} FROM {t.relation()} s WHERE {predicate} AND {after} ORDER BY {order} LIMIT $3)
+                UNION
+                (SELECT {pk} FROM {t.relation(True)} s WHERE {after} ORDER BY {order} LIMIT $3)
+            ) u ORDER BY {t.ordering("u")} LIMIT $3'''
         else:
-            relation += ')'
-        rows = await conn.fetch(f'''SELECT {t.key()} AS pk FROM {relation} s
-            CROSS JOIN jsonb_populate_record(NULL::{t.relation()}, $2::jsonb) c
-            WHERE $2::jsonb IS NULL OR ROW({order}) > ROW({cur}) ORDER BY {order} LIMIT $3''',
-            self.bank,json.dumps(cursor) if cursor else None,BATCH_SIZE)
+            body = f'SELECT {pk} FROM {t.relation()} s WHERE {predicate} AND {after} ORDER BY {order} LIMIT $3'
+        rows = await conn.fetch(
+            f'SELECT {t.key()} AS pk FROM jsonb_populate_record(NULL::{t.relation()}, $2::jsonb) c, LATERAL ({body}) s',
+            self.bank,
+            json.dumps(cursor),
+            BATCH_SIZE,
+        )
         return [decode(r['pk']) for r in rows]
 
-    async def reconcile(self, conn: Any, dirty: dict[str,list]) -> None:
+    async def _page_has_mismatch(self, conn: Any, t: Table, key_json: str) -> bool:
+        cols = ','.join(quote_ident(c) for c in t.columns)
+        return bool(
+            await conn.fetchval(
+                f'''SELECT EXISTS((SELECT {cols} FROM {t.relation()} s WHERE {t.match('s','$1')} AND {t.predicate('s','$2')}
+                EXCEPT SELECT {cols} FROM {t.relation(True)} s WHERE {t.match('s','$1')}) UNION ALL
+                (SELECT {cols} FROM {t.relation(True)} s WHERE {t.match('s','$1')}
+                EXCEPT SELECT {cols} FROM {t.relation()} s WHERE {t.match('s','$1')} AND {t.predicate('s','$2')}))''',
+                key_json,
+                self.bank,
+            )
+        )
+
+    async def _verify_reconciled(self, conn: Any, keys: dict[str, set[str]]) -> None:
+        for t in self.tables.values():
+            if not keys[t.name]:
+                continue
+            arg = '[' + ','.join(keys[t.name]) + ']'
+            if await self._page_has_mismatch(conn, t, arg):
+                raise RuntimeError(f'Reconciliation validation failed: {t.name}')
+
+    async def reconcile(self, conn: Any, dirty: dict[str, list]) -> None:
         keys = {n:{json.dumps(k,sort_keys=True) for k in dirty.get(n,[])} for n in self.tables}
         # Active/invalidated physical moves must be reconciled together.
         for name in ('memory_units','invalidated_memory_units'):
@@ -569,7 +680,14 @@ class Promotion:
                 for fk in t.fks:
                     p = self.tables[fk['ref_table']]
                     join = ' AND '.join(f's.{quote_ident(a)}=p.{quote_ident(b)}' for a,b in zip(fk['local_cols'],fk['ref_cols'],strict=True))
-                    found = await conn.fetch(f'SELECT DISTINCT {p.key("p")} pk FROM {t.relation()} s JOIN {p.relation()} p ON {join} WHERE {t.match("s","$1")} AND {t.predicate("s","$2")}',arg,self.bank)
+                    found = await conn.fetch(
+                        f'SELECT DISTINCT {p.key("p")} pk FROM {t.relation()} s '
+                        f'JOIN {p.relation()} p ON {join} '
+                        f'WHERE {t.match("s","$1")} AND {t.predicate("s","$2")} '
+                        f'AND NOT EXISTS (SELECT 1 FROM {p.relation(True)} tp WHERE {p.same_key("tp","p")})',
+                        arg,
+                        self.bank,
+                    )
                     before = len(keys[p.name])
                     keys[p.name].update(json.dumps(decode(r['pk']),sort_keys=True) for r in found)
                     changed |= len(keys[p.name])!=before
@@ -602,16 +720,7 @@ class Promotion:
                     await conn.fetchval(f"""SELECT setval($1::regclass,GREATEST(
                         (SELECT last_value FROM {sequence}),COALESCE((SELECT max({quote_ident(identity)})
                         FROM {t.relation()} s WHERE {t.match('s','$2')}),1)),true)""",sequence,arg)
-        for t in self.tables.values():
-            if not keys[t.name]:
-                continue
-            cols = ','.join(quote_ident(c) for c in t.columns)
-            arg = '['+','.join(keys[t.name])+']'
-            if await conn.fetchval(f'''SELECT EXISTS((SELECT {cols} FROM {t.relation()} s WHERE {t.match('s','$1')} AND {t.predicate('s','$2')}
-                EXCEPT SELECT {cols} FROM {t.relation(True)} s WHERE {t.match('s','$1')}) UNION ALL
-                (SELECT {cols} FROM {t.relation(True)} s WHERE {t.match('s','$1')}
-                EXCEPT SELECT {cols} FROM {t.relation()} s WHERE {t.match('s','$1')} AND {t.predicate('s','$2')}))''',arg,self.bank):
-                raise RuntimeError(f'Reconciliation validation failed: {t.name}')
+        await self._verify_reconciled(conn, keys)
 
     async def consume(self, conn: Any, *, final: bool = False) -> int:
         rows = await conn.fetch(f'''SELECT delta_id,table_name,row_pk FROM {LEDGER}
@@ -628,41 +737,246 @@ class Promotion:
                                [r['delta_id'] for r in rows],self.attempt)
         return len(rows)
 
-    async def copy_and_verify(self, conn: Any) -> None:
-        for stage in ('copy','verify'):
-            for t in self.tables.values():
-                cursor = self.progress.get(stage,{}).get(t.name)
-                if cursor=='done':
-                    continue
-                while True:
+    async def _table_blocks(self, conn: Any, t: Table) -> int:
+        blocks = await conn.fetchval(
+            "SELECT pg_relation_size($1::regclass) / current_setting('block_size')::bigint",
+            t.relation(),
+        )
+        return int(blocks or 0)
+
+    async def _table_relfilenode(self, conn: Any, t: Table) -> int:
+        node = await conn.fetchval(
+            'SELECT relfilenode::bigint FROM pg_class WHERE oid = $1::regclass',
+            t.relation(),
+        )
+        return int(node or 0)
+
+    def _ctid_scan_start(self, state: Any, current_node: int, table_name: str, phase: str) -> int:
+        if isinstance(state, dict):
+            saved_node = state.get('relfilenode')
+            if saved_node is not None and saved_node != current_node:
+                logger.warning(
+                    'Table %s relfilenode changed (%s -> %s); restarting %s ctid scan',
+                    table_name,
+                    saved_node,
+                    current_node,
+                    phase,
+                )
+                return 0
+            block = state.get('block', 0)
+            return block if isinstance(block, int) and not isinstance(block, bool) and block >= 0 else 0
+        return state if isinstance(state, int) and not isinstance(state, bool) and state >= 0 else 0
+
+    async def _target_key_page(self, conn: Any, t: Table, cursor: Any) -> list:
+        pk = ','.join(quote_ident(c) for c in t.pk)
+        order = t.ordering('s')
+        if cursor is None:
+            rows = await conn.fetch(
+                f'SELECT {t.key()} AS pk FROM (SELECT {pk} FROM {t.relation(True)} s ORDER BY {order} LIMIT $1) s',
+                BATCH_SIZE,
+            )
+            return [decode(r['pk']) for r in rows]
+        after = f'ROW({order}) > ROW({t.ordering("c")})'
+        rows = await conn.fetch(
+            f'SELECT {t.key()} AS pk FROM jsonb_populate_record(NULL::{t.relation(True)}, $1::jsonb) c, '
+            f'LATERAL (SELECT {pk} FROM {t.relation(True)} s WHERE {after} ORDER BY {order} LIMIT $2) s',
+            json.dumps(cursor),
+            BATCH_SIZE,
+        )
+        return [decode(r['pk']) for r in rows]
+
+    async def _copy_block(self, conn: Any, t: Table, block: int, end_block: int) -> None:
+        columns = ','.join(quote_ident(c) for c in t.columns)
+        s_cols = ','.join(f's.{quote_ident(c)}' for c in t.columns)
+        fk_guards = []
+        for fk in t.fks:
+            if fk['ref_table'] == t.name:
+                continue
+            p = self.tables[fk['ref_table']]
+            null_ok = ' OR '.join(f's.{quote_ident(a)} IS NULL' for a in fk['local_cols'])
+            join = ' AND '.join(
+                f'tp.{quote_ident(b)}=s.{quote_ident(a)}'
+                for a, b in zip(fk['local_cols'], fk['ref_cols'], strict=True)
+            )
+            fk_guards.append(f'({null_ok} OR EXISTS (SELECT 1 FROM {p.relation(True)} tp WHERE {join}))')
+        fk_sql = (' AND ' + ' AND '.join(fk_guards)) if fk_guards else ''
+        async with conn.transaction(isolation='repeatable_read'):
+            await conn.execute('SET LOCAL synchronous_commit = off')
+            await conn.execute(
+                f'''INSERT INTO {t.relation(True)} ({columns}) OVERRIDING SYSTEM VALUE
+                    SELECT {s_cols} FROM {t.relation()} s
+                    WHERE {t.predicate()}
+                      AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
+                      AND s.ctid < ('(' || $3::bigint || ',1)')::tid{fk_sql}
+                    ON CONFLICT DO NOTHING''',
+                self.bank,
+                block,
+                end_block,
+            )
+            await self.save(conn, 'backfilling')
+
+    async def _sync_target_identities(self, conn: Any, t: Table) -> None:
+        for identity in t.identities:
+            sequence = await conn.fetchval('SELECT pg_get_serial_sequence($1,$2)', t.relation(True), identity)
+            if sequence:
+                await conn.fetchval(
+                    f'SELECT setval($1::regclass, GREATEST((SELECT last_value FROM {sequence}), '
+                    f'COALESCE((SELECT max({quote_ident(identity)}) FROM {t.relation(True)}), 1)), true)',
+                    sequence,
+                )
+
+    async def _copy_table(self, conn: Any, t: Table) -> None:
+        state = self.progress.get('copy', {}).get(t.name)
+        if state == 'done':
+            return
+        relfilenode = await self._table_relfilenode(conn, t)
+        block = self._ctid_scan_start(state, relfilenode, t.name, 'copy')
+        while True:
+            total_blocks = await self._table_blocks(conn, t)
+            while block < total_blocks:
+                end_block = min(block + COPY_BLOCK_RANGE, total_blocks)
+                self.progress.setdefault('copy', {})[t.name] = {'block': end_block, 'relfilenode': relfilenode}
+                await self._copy_block(conn, t, block, end_block)
+                block = end_block
+                await asyncio.sleep(0)
+            current_node = await self._table_relfilenode(conn, t)
+            if current_node != relfilenode:
+                logger.warning(
+                    'Table %s relfilenode changed (%s -> %s) during copy; restarting ctid scan',
+                    t.name,
+                    relfilenode,
+                    current_node,
+                )
+                relfilenode, block = current_node, 0
+                self.progress.setdefault('copy', {})[t.name] = {'block': 0, 'relfilenode': relfilenode}
+                await self.save(conn, 'backfilling')
+                continue
+            await self._sync_target_identities(conn, t)
+            self.progress.setdefault('copy', {})[t.name] = 'done'
+            await self.save(conn, 'backfilling')
+            return
+
+    async def _verify_target_phantoms(self, conn: Any, t: Table, cursor: Any) -> None:
+        while True:
+            async with conn.transaction(isolation='repeatable_read'):
+                page = await self._target_key_page(conn, t, cursor)
+                if page:
+                    key_json = '[' + ','.join(json.dumps(k, sort_keys=True) for k in page) + ']'
+                    phantoms = await conn.fetch(
+                        f'''SELECT {t.key('dst')} AS pk
+                            FROM jsonb_populate_recordset(NULL::{t.relation(True)}, $1::jsonb) dst
+                            WHERE NOT EXISTS (SELECT 1 FROM {t.relation()} s WHERE {t.same_key('s', 'dst')})''',
+                        key_json,
+                    )
+                    if phantoms:
+                        await self.reconcile(conn, {t.name: [decode(r['pk']) for r in phantoms]})
+                    cursor = page[-1]
+                    self.progress.setdefault('verify', {})[t.name] = {'phase': 'target', 'cursor': cursor}
+                else:
+                    self.progress.setdefault('verify', {})[t.name] = {'phase': 'source_scan', 'block': 0}
+                await self.save(conn, 'catching_up')
+            if not page:
+                break
+            await asyncio.sleep(0)
+
+    async def _verify_source_blocks(self, conn: Any, t: Table) -> None:
+        s_cols = ','.join(f's.{quote_ident(c)}' for c in t.columns)
+        dst_cols = ','.join(f'dst.{quote_ident(c)}' for c in t.columns)
+        relfilenode = await self._table_relfilenode(conn, t)
+        state = self.progress.get('verify', {}).get(t.name)
+        block = self._ctid_scan_start(state, relfilenode, t.name, 'verify')
+        while True:
+            total_blocks = await self._table_blocks(conn, t)
+            while block < total_blocks:
+                end_block = min(block + COPY_BLOCK_RANGE, total_blocks)
+                rows = await conn.fetch(
+                    f'''SELECT {t.key('s')} AS pk FROM {t.relation()} s
+                        WHERE {t.predicate()}
+                          AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
+                          AND s.ctid < ('(' || $3::bigint || ',1)')::tid
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {t.relation(True)} dst
+                              WHERE {t.same_key('dst', 's')}
+                                AND NOT EXISTS (SELECT {s_cols} EXCEPT SELECT {dst_cols})
+                          )''',
+                    self.bank,
+                    block,
+                    end_block,
+                )
+                pks = [decode(r['pk']) for r in rows]
+                for i in range(0, len(pks), BATCH_SIZE):
                     async with conn.transaction(isolation='repeatable_read'):
-                        page = await self.key_page(conn,t,cursor,union=stage=='verify')
-                        if page:
-                            await self.reconcile(conn,{t.name:page})
-                            cursor = page[-1]
-                        else:
-                            cursor = 'done'
-                        self.progress.setdefault(stage,{})[t.name] = cursor
-                        await self.save(conn,'backfilling' if stage=='copy' else 'catching_up')
-                    if cursor=='done':
-                        break
+                        await self.reconcile(conn, {t.name: pks[i : i + BATCH_SIZE]})
+                        await self.save(conn, 'catching_up')
                     await asyncio.sleep(0)
-            if stage=='copy':
-                # Dedicated worker connection owns all target writes and index construction.
-                await conn.execute("SET statement_timeout='15min'")
-                try:
-                    await ensure_shard_vector_index(conn,self.schema,self.prefix,concurrently=True)
-                finally:
-                    await conn.execute('RESET statement_timeout')
-                self.progress['index_ready'] = await shard_tables_and_vector_index_ready(conn,self.schema,self.prefix)
-                if not self.progress['index_ready']:
-                    raise RuntimeError('Shard index readiness failed')
-                await self.save(conn,'catching_up')
-                for _ in range(100):
-                    async with conn.transaction(isolation='repeatable_read'):
-                        n = await self.consume(conn)
-                    if n<BATCH_SIZE:
-                        break
+                block = end_block
+                self.progress.setdefault('verify', {})[t.name] = {
+                    'phase': 'source_scan',
+                    'block': block,
+                    'relfilenode': relfilenode,
+                }
+                await self.save(conn, 'catching_up')
+            current_node = await self._table_relfilenode(conn, t)
+            if current_node != relfilenode:
+                logger.warning(
+                    'Table %s relfilenode changed (%s -> %s) during verify; restarting ctid scan',
+                    t.name,
+                    relfilenode,
+                    current_node,
+                )
+                relfilenode, block = current_node, 0
+                self.progress.setdefault('verify', {})[t.name] = {
+                    'phase': 'source_scan',
+                    'block': 0,
+                    'relfilenode': relfilenode,
+                }
+                await self.save(conn, 'catching_up')
+                continue
+            self.progress.setdefault('verify', {})[t.name] = 'done'
+            await self.save(conn, 'catching_up')
+            return
+
+    async def _verify_table(self, conn: Any, t: Table) -> None:
+        state = self.progress.get('verify', {}).get(t.name)
+        if state == 'done':
+            return
+        # Phase 1: check target PK pages for phantom rows deleted from source (PK Index-Only Scan).
+        if not isinstance(state, dict) or state.get('phase') not in ('source_scan', 'source_missing'):
+            cursor = state.get('cursor') if isinstance(state, dict) else state
+            await self._verify_target_phantoms(conn, t, cursor)
+        # Phase 2: sequentially scan source blocks via TID Range Scan to verify existence and full-column equality.
+        await self._verify_source_blocks(conn, t)
+
+    async def _drain_deltas(self, conn: Any, *, max_batches: int = 100) -> None:
+        for _ in range(max_batches):
+            async with conn.transaction(isolation='repeatable_read'):
+                n = await self.consume(conn)
+            if n < BATCH_SIZE:
+                break
+
+    async def copy_and_verify(self, conn: Any) -> None:
+        for t in self.tables.values():
+            await self._copy_table(conn, t)
+        # Dedicated worker connection owns all target writes and index construction.
+        await conn.execute("SET statement_timeout='15min'")
+        try:
+            for t in self.tables.values():
+                await sync_table_constraints_and_indexes(
+                    conn, self.schema, t.name, self.prefix, concurrently=False
+                )
+            await ensure_shard_vector_index(conn, self.schema, self.prefix, concurrently=False)
+        finally:
+            await conn.execute('RESET statement_timeout')
+        self.progress['index_ready'] = await shard_tables_and_vector_index_ready(conn, self.schema, self.prefix)
+        if not self.progress['index_ready']:
+            raise RuntimeError('Shard index readiness failed')
+        for t in self.tables.values():
+            await conn.execute(f'ANALYZE (SKIP_LOCKED) {t.relation(True)}')
+        await self.save(conn, 'catching_up')
+        await self._drain_deltas(conn)
+        for t in self.tables.values():
+            await self._verify_table(conn, t)
+        await self._drain_deltas(conn)
 
     async def cutover(self, conn: Any) -> None:
         for _ in range(3):
@@ -719,7 +1033,11 @@ class Promotion:
                     await self._install_trigger_function(conn, t, active_banks)
                 return
             for t in self.tables.values():
-                await self.ddl(conn, f'DROP TRIGGER IF EXISTS omh_promotion_capture ON {t.relation()}')
+                await self.ddl(
+                    conn,
+                    f'DROP TRIGGER IF EXISTS omh_promotion_capture ON {t.relation()}',
+                    relation=t.relation(),
+                )
                 function = fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', self.schema + '_' + t.name))
                 await conn.execute(f'DROP FUNCTION IF EXISTS {function}()')
 
@@ -742,25 +1060,21 @@ class Promotion:
         await conn.execute(f'''UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,attempt_id=NULL,progress='{{}}'
             WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' ''',self.schema,self.bank)
 
-    async def _cleanup_table(self, conn: Any, t: Table) -> None:
-        if self.progress.get('cleanup', {}).get(t.name):
-            return
-        batch = CLEANUP_BATCH_INITIAL
+    async def _delete_ctids(self, conn: Any, t: Table, ctids: list[Any], batch: int) -> int:
+        idx = 0
         min_failures = 0
-        while True:
+        while idx < len(ctids):
+            chunk = ctids[idx : idx + batch]
             started = time.monotonic()
             try:
                 async with conn.transaction():
                     await conn.execute("SET LOCAL lock_timeout='50ms'")
                     await conn.execute("SET LOCAL statement_timeout='5s'")
-                    status = await conn.execute(
-                        f'''DELETE FROM {t.relation()} WHERE ctid IN
-                            (SELECT s.ctid FROM {t.relation()} s WHERE {t.predicate()} LIMIT $2)''',
+                    await conn.execute(
+                        f'DELETE FROM {t.relation()} s WHERE s.ctid = ANY($1::tid[]) AND {t.predicate("s", "$2")}',
+                        chunk,
                         self.bank,
-                        batch,
                     )
-                    self.progress.setdefault('cleanup', {})[t.name] = status == 'DELETE 0'
-                    await self.save(conn)
             except (asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError):
                 if batch <= CLEANUP_BATCH_MIN:
                     min_failures += 1
@@ -772,11 +1086,56 @@ class Promotion:
                 await asyncio.sleep(0.05 + secrets.randbelow(100) / 1000)
                 continue
             min_failures = 0
-            if status == 'DELETE 0':
-                break
+            idx += len(chunk)
             if time.monotonic() - started < CLEANUP_FAST_THRESHOLD:
                 batch = min(batch + CLEANUP_BATCH_STEP, BATCH_SIZE)
             await asyncio.sleep(0.01)
+        return batch
+
+    async def _cleanup_table(self, conn: Any, t: Table) -> None:
+        state = self.progress.get('cleanup', {}).get(t.name)
+        if state is True:
+            return
+        if not await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {t.relation()} s WHERE {t.predicate()})', self.bank):
+            self.progress.setdefault('cleanup', {})[t.name] = True
+            await self.save(conn)
+            return
+        relfilenode = await self._table_relfilenode(conn, t)
+        block = self._ctid_scan_start(state, relfilenode, t.name, 'cleanup')
+        batch = CLEANUP_BATCH_INITIAL
+        while True:
+            total_blocks = await self._table_blocks(conn, t)
+            while block < total_blocks:
+                end_block = min(block + COPY_BLOCK_RANGE, total_blocks)
+                rows = await conn.fetch(
+                    f'''SELECT s.ctid FROM {t.relation()} s
+                        WHERE {t.predicate()}
+                          AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
+                          AND s.ctid < ('(' || $3::bigint || ',1)')::tid''',
+                    self.bank,
+                    block,
+                    end_block,
+                )
+                if rows:
+                    batch = await self._delete_ctids(conn, t, [r['ctid'] for r in rows], batch)
+                block = end_block
+                self.progress.setdefault('cleanup', {})[t.name] = {'block': block, 'relfilenode': relfilenode}
+                await self.save(conn)
+            current_node = await self._table_relfilenode(conn, t)
+            if current_node != relfilenode:
+                logger.warning(
+                    'Table %s relfilenode changed (%s -> %s) during cleanup; restarting ctid scan',
+                    t.name,
+                    relfilenode,
+                    current_node,
+                )
+                relfilenode, block = current_node, 0
+                self.progress.setdefault('cleanup', {})[t.name] = {'block': 0, 'relfilenode': relfilenode}
+                await self.save(conn)
+                continue
+            self.progress.setdefault('cleanup', {})[t.name] = True
+            await self.save(conn)
+            return
 
     async def cleanup(self, conn: Any) -> None:
         self.tables = await catalog(conn,self.schema,self.prefix)
@@ -800,13 +1159,13 @@ class Promotion:
         for idx in indexes:
             predicate = idx['predicate'] or ''
             if f"bank_id = {quote_literal(self.bank)}::text" in predicate and f"fact_type = {quote_literal(names[idx['relname']])}::text" in predicate:
-                await conn.execute("SET lock_timeout='50ms'")
-                await conn.execute("SET statement_timeout='5s'")
-                try:
-                    await conn.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(self.schema,idx["relname"])}')
-                finally:
-                    await conn.execute('RESET lock_timeout')
-                    await conn.execute('RESET statement_timeout')
+                await self.ddl(
+                    conn,
+                    f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(self.schema, idx["relname"])}',
+                    relation=fq_ident(self.schema, 'memory_units'),
+                    transactional=False,
+                    statement_timeout='5s',
+                )
         for t in reversed(list(self.tables.values())):
             await self._cleanup_table(conn, t)
         for t in self.tables.values():

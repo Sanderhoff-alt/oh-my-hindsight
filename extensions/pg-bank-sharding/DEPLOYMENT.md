@@ -92,7 +92,7 @@ Default `auto` keeps small banks shared. Active `memory_units` below 10k use exa
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | Growing shared banks promote; explicit `none`, `allowlist`, `all_new` remain supported |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 60 seconds apart; `0` disables threshold admission |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
 | `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | Online promotion rejects nonzero TTL before creating artifacts |
@@ -117,5 +117,34 @@ Upgrade and restart **every API and worker node** with protection-aware code bef
 A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing stale checkout memo and process cache. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
 
 Delete and rename acquire ownership before sorted exclusive bank fences and core row locks. Full deletion cleans migration artifacts before recreation; rename requires neither key to be migrating. Ordinary shard maintenance coordinates through the same ownership namespace. Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication have separate five-second budgets and affect only that bank.
+
+### PostgreSQL tuning for online promotion
+
+After copying a large bank (e.g., `>= 500,000` `memory_units`), online promotion builds the shard's full-table vector index under a `15min` `statement_timeout`. Unlike B-tree builds, `pgvector` HNSW constructs an in-memory random graph bounded by PostgreSQL's `maintenance_work_mem` (default `64MB`). If the graph exceeds `maintenance_work_mem`, index creation spills to random disk I/O and degrades by an order of magnitude.
+
+Recommended PostgreSQL server settings for production instances running online promotion:
+
+| PostgreSQL Setting | Default | Recommended | Why |
+| --- | --- | --- | --- |
+| `maintenance_work_mem` | `64MB` | `1GB`–`4GB` (sized to instance RAM) | Keeps 500k+ HNSW graph builds in memory and avoids 15-minute build timeouts |
+| `autovacuum_work_mem` | `-1` (inherits `maintenance_work_mem`) | `64MB`–`256MB` (explicit) | Prevents `autovacuum_max_workers` from each inheriting a multi-GB `maintenance_work_mem` |
+| Container `/dev/shm` (`--shm-size`) | `64MB` (Docker default) | `>= 2g`–`4g` (Docker / K8s) | Required for parallel `CREATE INDEX` (`max_parallel_maintenance_workers`); `64MB` causes `No space left on device` |
+| `max_parallel_maintenance_workers` | `2` | `2`–`4` (1/4–1/2 of vCPU, `<= max_parallel_workers`) | Speeds up CPU-bound parallel HNSW and B-tree index builds while leaving CPU headroom for live traffic |
+| `max_wal_size` | `1GB` | `4GB`–`16GB` | Reduces forced checkpoints and full-page-write WAL amplification during large copy, index build, and cleanup phases |
+| `work_mem` | `4MB` | `16MB`–`64MB` | Keeps 5,000-row batch `EXCEPT` / hash-join / sort operations in memory without excessive per-connection memory risk |
+| `shared_buffers` | `128MB` | ~25% of instance RAM | Caches hot pages while leaving remaining RAM for OS page cache and per-backend memory |
+
+Verify the key active settings before promoting large banks:
+
+```sql
+SHOW maintenance_work_mem;
+SHOW autovacuum_work_mem;
+SHOW max_parallel_maintenance_workers;
+SHOW max_wal_size;
+SHOW work_mem;
+SHOW shared_buffers;
+```
+
+`Promotion.preflight()` logs a warning (without blocking or modifying session memory) when `maintenance_work_mem <= 64MB`.
 
 The pending-key CDC, atomic cutover and resumable cleanup protocol is detailed in the [design document](DESIGN.md#online-promotion-and-recovery).

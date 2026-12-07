@@ -93,7 +93,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | 共享 Bank 增长后在线提升；保留显式 `none`、`allowlist`、`all_new` |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 60 秒的两次限额活跃行采样；`0` 关闭阈值准入 |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
 | `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | 非零 TTL 在创建任何迁移产物前被拒绝 |
@@ -118,5 +118,34 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任 检出连接 memo 或进程缓存。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
 
 删除、重命名按 ownership、排序后的排他 Bank fence、核心行锁的顺序执行。 完整删除先清除迁移产物再允许重建，重命名要求两个名字均无未完成迁移。 普通分片维护使用同一 ownership 命名空间。长请求或读者会延后切换，不会被强杀； 排他锁获取和发布事务各有 5 秒预算，仅影响该 Bank。
+
+### 在线提升的 PostgreSQL 调优
+
+大 Bank（如 `>= 500,000` 行 `memory_units`）完成数据拷贝后，在线提升会在 `15min` 的 `statement_timeout` 内构建专属表的全表向量索引。与 B-tree 外排不同，`pgvector` HNSW 会在内存中构建随机图，受 PostgreSQL 的 `maintenance_work_mem`（默认 `64MB`）约束；一旦图超过上限落盘，随机磁盘 I/O 会导致建索引速度下降一个数量级甚至触发超时。
+
+建议运维/DBA 在启用在线提升的生产 PostgreSQL 实例上核查并配置以下参数：
+
+| PostgreSQL 参数 | 内核默认值 | 建议值 | 原因 |
+| --- | --- | --- | --- |
+| `maintenance_work_mem` | `64MB` | `1GB`–`4GB`（按实例内存规格调整） | 让 50 万行及以上规模的 HNSW 图全程在内存中构建，避免 15 分钟超时 |
+| `autovacuum_work_mem` | `-1`（继承 `maintenance_work_mem`） | `64MB`–`256MB`（显式设置） | 防止 `autovacuum_max_workers` 继承数 GB 的 `maintenance_work_mem` 导致并发内存飙升 |
+| 容器 `/dev/shm`（`--shm-size`） | `64MB`（Docker 默认） | `>= 2g`–`4g`（Docker / K8s） | 并行建索引（`max_parallel_maintenance_workers`）需要共享内存段；`64MB` 会报 `No space left on device` |
+| `max_parallel_maintenance_workers` | `2` | `2`–`4`（约总核数 1/4–1/2，且 `<= max_parallel_workers`） | 加速 CPU 密集型的并行 HNSW / B-tree 建索引，同时为线上查询留出 CPU 余量 |
+| `max_wal_size` | `1GB` | `4GB`–`16GB` | 降低大批量拷贝、建索引和清理删除期间的频繁 Checkpoint 与全页写（FPW）写放大 |
+| `work_mem` | `4MB` | `16MB`–`64MB` | 让每批 5,000 行的 `EXCEPT` / 哈希连接 / 排序留在内存中，同时避免高并发连接内存放大失控 |
+| `shared_buffers` | `128MB` | 约实例物理内存的 25% | 缓存热数据页，同时将剩余内存留给操作系统 Page Cache 与各连接私有内存 |
+
+提升大 Bank 前可通过以下 SQL 核查当前生效值：
+
+```sql
+SHOW maintenance_work_mem;
+SHOW autovacuum_work_mem;
+SHOW max_parallel_maintenance_workers;
+SHOW max_wal_size;
+SHOW work_mem;
+SHOW shared_buffers;
+```
+
+当 `maintenance_work_mem <= 64MB` 时，`Promotion.preflight()` 会打印告警日志提醒调优（不阻断迁移，也不擅自修改数据库内存参数）。
 
 CDC 待处理键、原子切换及可恢复清理的完整协议见 [设计文档](DESIGN.zh-CN.md#在线提升与故障恢复)。
