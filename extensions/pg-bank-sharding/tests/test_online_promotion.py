@@ -224,16 +224,16 @@ async def test_native_writers_overlap_backfill_snapshot_and_control_tables_survi
         async with pg_conn(pg_db_url) as conn:
             job = await prepare_job(get_memories(),conn)
             snapshot, release = asyncio.Event(),asyncio.Event()
-            reconcile = job.reconcile
+            copy_block = job._copy_block
             first = True
-            async def barrier(c,dirty):
+            async def barrier(c,t,block,end_block):
                 nonlocal first
                 if first:
                     first = False
                     snapshot.set()
                     await release.wait()
-                await reconcile(c,dirty)
-            job.reconcile = barrier
+                await copy_block(c,t,block,end_block)
+            job._copy_block = barrier
             copying = asyncio.create_task(job.copy_and_verify(conn))
             await snapshot.wait()
             try:

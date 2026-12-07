@@ -405,6 +405,7 @@ async def sync_table_constraints_and_indexes(
     *,
     concurrently: bool = False,
     include_text_search_index: bool = True,
+    include_non_unique_indexes: bool = True,
 ) -> None:
     """Synchronize PK/UNIQUE/CHECK/intra-group FK constraints and non-vector indexes from template."""
     shard_table = f"{prefix}_{logical_table}"
@@ -435,6 +436,7 @@ async def sync_table_constraints_and_indexes(
         idx_name = idx["index_name"]
         if (
             idx["indisprimary"]
+            or (not include_non_unique_indexes and not idx["indisunique"])
             or idx_name.startswith(("idx_mu_emb_", "hindsight_reembed_todo_"))
             or idx["amname"] in _VECTOR_AM_NAMES
             or (not include_text_search_index and logical_table == "memory_units" and idx_name == "idx_memory_units_text_search")
@@ -783,6 +785,7 @@ async def provision_bank_tables(
     embedding_dimension: int | None = None,
     vector_extension: str | None = None,
     defer_vector_index: bool = False,
+    defer_secondary_indexes: bool = False,
 ) -> None:
     """Provision the 8 ``<prefix>_*`` shard tables, intra-group FKs, and full-table vector index."""
     if not route.is_sharded or route.table_prefix is None:
@@ -812,7 +815,14 @@ async def provision_bank_tables(
             )
 
         for logical_table in SHARD_TABLE_ORDER:
-            await sync_table_constraints_and_indexes(conn, schema, logical_table, prefix, concurrently=False)
+            await sync_table_constraints_and_indexes(
+                conn,
+                schema,
+                logical_table,
+                prefix,
+                concurrently=False,
+                include_non_unique_indexes=not defer_secondary_indexes,
+            )
 
         if not defer_vector_index and not await is_shard_reembed_active(conn, schema, f"{prefix}_memory_units"):
             await ensure_shard_vector_index(

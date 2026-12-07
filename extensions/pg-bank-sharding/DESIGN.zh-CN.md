@@ -317,7 +317,7 @@ extensions/pg-bank-sharding/
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | 共享 Bank 增长后在线提升；保留显式 `none`、`allowlist`、`all_new` |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 60 秒的两次限额活跃行采样；`0` 关闭阈值准入 |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
 | `EXT_PG_BANK_SHARDING_ROUTE_CACHE_TTL_SECONDS` | `0` | 非零 TTL 在创建任何迁移产物前被拒绝 |
@@ -343,12 +343,51 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 
 删除、重命名按 ownership、排序后的排他 Bank fence、核心行锁的顺序执行。 完整删除先清除迁移产物再允许重建，重命名要求两个名字均无未完成迁移。 普通分片维护使用同一 ownership 命名空间。长请求或读者会延后切换，不会被强杀； 排他锁获取和发布事务各有 5 秒预算，仅影响该 Bank。
 
-### CDC 正确性与清理
+### 在线提升全流程与分阶段协议
 
-按需在全部 8 张共享表安装 BEFORE 捕获触发器。每次触发器 DDL 使用 50ms 锁超时 及有界随机退避，避免长期排队阻塞其他共享 Bank。全部触发器覆盖后短暂取得 Bank fence，排空跨越安装阶段的操作，再开始历史复制。父行 BEFORE 触发器在 OLD 父行 尚存在时记录子行键及 Bank，覆盖无 bank_id 的 `unit_entities`、 `entity_cooccurrences` 和真实 FK cascade。跨 Bank FK 边在预检查中被拒绝。
+```mermaid
+flowchart TD
+    S0["1. preflight() 与准入\n校验拓扑/跨 Bank 外键，低 maintenance_work_mem 告警；\n获取 OWNER + 并发槽位 + ADMISSION，预留 promotion_prefix"]
+    S1["2. prepare() [preparing]\n建 8 张影子表（仅 PK/UNIQUE/CHECK/FK）；\n安装内联 bank_id 白名单的 BEFORE 捕获触发器；短暂 FENCE 排空"]
+    S2["3. 历史直拷 [backfilling]\n32 MB 源表顺序 ctid TID Range Scan 单条 SQL 直拷\n（可空外键目标父表 EXISTS + relfilenode 保护 + synchronous_commit=off）"]
+    S3["4. 建索引与统计 [backfilling -> catching_up]\n批量补建 18 个非唯一/GIN 索引 + 独占影子表非并发 HNSW（15min 超时）；\n对 8 张目标影子表执行 ANALYZE (SKIP_LOCKED)"]
+    S4["5. 复核与追平 [catching_up]\n排空增量 -> 阶段 1 目标主键查幽灵行 ->\n阶段 2 源表 32 MB ctid 顺序全列 EXCEPT（relfilenode 保护）-> 再次排空增量"]
+    S5["6. cutover() [cutting_over -> cleaning_up]\n获取排他 FENCE（5s 预算），ACCESS SHARE NOWAIT 锁定表结构，\n协调最终小尾部并原子发布 backend='sharded'"]
+    S6["7. cleanup() [cleaning_up -> idle]\n短暂稳定期 -> 卸载/收缩触发器 -> 清本轮账本 ->\n非事务 ddl() DROP INDEX CONCURRENTLY 删原生局部 HNSW -> 32 MB ctid AIMD 清理 -> ANALYZE 源表"]
+    DEF["CutoverDeferred\n保留触发器与相等证明；\n60s 后重试切流"]
+    FAIL["发布前保守回滚 [failed]\n摘触发器、清账本、\nDROP 影子表，退避 60s/900s"]
 
-CDC 账本保存**待处理脏键**，不回放行镜像，也不使用序列水位。每批选择当前可见的 待处理 ID，不依赖 ID 大小证明提交顺序；在同一个 REPEATABLE READ 源快照中查询 当前行、补齐仍存在的 FK 父行、协调活跃/归档移动，反向 FK 删除目标缺失行，再按 父子顺序 upsert。源缺失父行使用目标原生 cascade 和显式子行脏事件，无需遍历 热门实体的整个图。目标写入与精确删除所选 ID 在同一事务提交，晚提交的小 ID、 回滚序列间隙不会遗漏，回放/确认崩溃一起回滚。生成列不参与写入，主键及普通/ 表达式唯一键由 PostgreSQL 目录推导，历史复制后才构建整表 HNSW。
+    S0 --> S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S5 -->|"尾部过大或锁预算超时"| DEF
+    DEF --> S4
+    S1 -.->|"切流前任意异常"| FAIL
+    S2 -.->|"切流前任意异常"| FAIL
+    S3 -.->|"切流前任意异常"| FAIL
+    S4 -.->|"切流前任意异常"| FAIL
+```
 
-源/目标 UNION 键范围扫描有界修复并验证全部 8 张表及目标独有键，持久化游标。 这个相等证明配合持续捕获，使排他 fence 内只需验证小尾部。取得 fence 后开启新 事务，协调并确认尾部、原子发布路由与 `cleaning_up`，提交后才解锁。尾部过大或 预算不足时保持共享表权威并重试。正常预算让步保留捕获和已完成证明，以同一前缀继续；没有这个安全检查点的发布前进程中断仍保守回滚。
+| 阶段（`migration_state`） | 核心操作 | 并发与锁边界 | 故障与恢复语义 |
+| --- | --- | --- | --- |
+| **1. 预检与准入**（`preparing`） | 校验同库拓扑、TTL=0、无跨 Bank 外键，`maintenance_work_mem <= 64MB` 打只读告警；预留唯一 `promotion_prefix` 与 `attempt_id` | 仅持会话 advisory 锁（`OWNER` / `SLOTS` / `ADMISSION`），零表锁 | 失败时未产生任何影子表或触发器，直接返回 |
+| **2. 准备**（`preparing`） | 克隆 8 张影子表（仅建主键/唯一/检查/组内外键，延后非唯一/GIN 与向量索引）；安装/刷新内联活跃白名单的 BEFORE 捕获触发器 | `ddl()` 采用 `50ms` 锁超时 + 5s 随机退避重试 + 尽力取消阻塞的普通 `autovacuum`（绝不动防回卷）；短暂 `FENCE` 排空在途写 | 切流前异常保守回滚，共享表保持权威（DDL 锁超时退避 `60s`，其余 `900s`） |
+| **3. 历史直拷**（`backfilling`） | 按 32 MB `ctid` 块直接执行 `INSERT ... SELECT ... ON CONFLICT DO NOTHING`（`_copy_block`），附可空外键目标父表 `EXISTS` 过滤、`SET LOCAL synchronous_commit = off` 与 `relfilenode` 校验；同步自增序列 | 源表零 `FOR SHARE` 行锁；业务正常并发写入，变更主键写入 `promotion_deltas` | 按 `(table, block, relfilenode)` 落盘检查点；遇表重写自动从 block 0 重扫；切流前异常回滚 |
+| **4. 建索引与统计**（`backfilling → catching_up`） | 在 `15min` `statement_timeout` 内批量补建非唯一/GIN 二级索引并构建整表向量索引（非并发），随后对 8 张目标影子表执行 `ANALYZE (SKIP_LOCKED)` | 仅操作未切流的独占影子表，对共享源表零锁影响 | 超时或异常直接回滚并删除影子表，共享表保持权威 |
+| **5. 复核与追平**（`catching_up`） | 排空增量；阶段 1 遍历目标主键分页并用源表主键 `NOT EXISTS` 查幽灵行；阶段 2 按 32 MB 源表 `ctid` 顺序扫并做全列 `EXCEPT`（带 `relfilenode` 保护）；再次排空增量 | 只读快路径：行完全一致时跳过 `reconcile()` 零写入；并发写继续进 `promotion_deltas` | 按阶段/游标/块号落盘；遇 `relfilenode` 变更自动重扫阶段 2 |
+| **6. 原子切流**（`cutting_over → cleaning_up`） | 取得排他 `FENCE`（5s 预算），`ACCESS SHARE NOWAIT` 校验表结构签名与索引就绪，协调最终有界脏尾并原子切换 `backend='sharded'` 与 `table_prefix=promotion_prefix` | 仅短暂阻塞目标 Bank（实测 ~50ms），绝不强杀长读者；超时抛出 `CutoverDeferred` 60s 后重试 | 单事务原子提交：要么进入 `cleaning_up`（不可逆发布点），要么共享表保持权威 |
+| **7. 清理回收**（`cleaning_up → idle`） | 短暂稳定期；卸载/收缩触发器；清本轮账本；经非事务 `ddl()` `DROP INDEX CONCURRENTLY` 删除原生局部 HNSW 索引；32 MB `ctid` 扫描 + AIMD `DELETE WHERE ctid = ANY(...)` 删源表旧行（带 `relfilenode` 保护）；对源表 `ANALYZE (SKIP_LOCKED)` | `50ms` 锁超时 + `5s` 语句超时，遇超时自动批量减半、快速成功则温和爬坡，保护无关共享业务延迟 | 发布后仅正向断点续跑，绝不回滚；异常由后台 Worker 自动续清直至 `idle` |
 
-清理可重复执行并恢复：短暂稳定检查，仅在无其他捕获任务时移除触发器，只清本次 attempt 的账本，CONCURRENTLY 删除已验证的原生 Bank 局部向量索引，按反向 FK 小批删除共享行，最后 ANALYZE (SKIP_LOCKED)。不 TRUNCATE 共享账本，不自动 VACUUM FULL、VACUUM 或 REINDEX；控制面表仍留在租户 Schema 内。
+### CDC 正确性、`ctid` 扫描与清理
+
+准入提升前，`preflight()` 会拒绝跨 Bank 外键边，并在 `maintenance_work_mem <= 64MB` 时打印只读告警（不阻断迁移，也不修改数据库内存参数）。按需在全部 8 张共享表安装 BEFORE 捕获触发器，触发器函数内联当前活跃迁移的 `bank_id` 白名单，使无关共享 Bank 的写入立即短路返回、不产生任何账本开销。每次触发器 DDL 使用 `50ms` 锁超时、5 秒预算内的有界随机退避重试，并在遇锁冲突时尽力取消阻塞的普通 `autovacuum`（绝不取消 `to prevent wraparound` 防回卷清理，无 `pg_signal_backend` 权限时优雅降级）。全部触发器覆盖后短暂取得 Bank fence，排空跨越安装阶段的操作，再开始历史复制。父行 BEFORE 触发器在 OLD 父行尚存在时记录子行键及 Bank，覆盖无 `bank_id` 的 `unit_entities`、`entity_cooccurrences` 和真实 FK cascade。
+
+`prepare()` 阶段创建影子表时仅建主键、唯一、检查和组内外键约束，将非唯一/GIN 二级索引与整表向量索引延后到数据拷完后一次性构建。历史复制（`_copy_table`）按 32 MB 块通过源表顺序 `ctid` `TID Range Scan` 执行单条 SQL 直拷（`_copy_block`：`INSERT ... SELECT ... ON CONFLICT DO NOTHING`），批次内使用 `SET LOCAL synchronous_commit = off` 并附加可空外键的目标父表 `EXISTS` 过滤（消除 PK JSON 往返、源表 `FOR SHARE` 行锁与外键冲突回退；并发新插入的父子行由 `promotion_deltas` 追平）。8 张表复制完毕后，在 `15min` `statement_timeout` 内批量补建非唯一/GIN 二级索引并在独占影子表上非并发构建整表向量索引，随后对全部 8 张目标影子表执行 `ANALYZE (SKIP_LOCKED)`，使后续复核与切流后的首波查询立刻命中最新统计信息。
+
+CDC 账本保存**待处理脏键**，不回放行镜像，也不使用序列水位。每批选择当前可见的待处理 ID，不依赖 ID 大小证明提交顺序；在同一个 REPEATABLE READ 源快照中查询当前行、补齐目标尚缺失的 FK 父行（通过 `NOT EXISTS` 跳过已存在的父行）、协调活跃/归档移动，反向 FK 删除目标缺失行，再按父子顺序 upsert。源缺失父行使用目标原生 cascade 和显式子行脏事件，无需遍历热门实体的整个图。目标写入与精确删除所选 ID 在同一事务提交，晚提交的小 ID、回滚序列间隙不会遗漏，回放/确认崩溃一起回滚。生成列不参与写入，主键及普通/表达式唯一键由 PostgreSQL 目录推导。
+
+一致性复核（`_verify_table`）在再次排空增量前分两阶段验证全部 8 张表：
+1. **阶段 1（目标幽灵行检查）**：通过 `LATERAL` 游标下推遍历较小的目标表主键分页，仅对源表主键执行 `NOT EXISTS` 索引检查（不回读大源表堆页），仅发现源表已删的幽灵行时才调用 `reconcile()` 删除。
+2. **阶段 2（源表顺序 `ctid` 全列 `EXCEPT` 扫描）**：按 32 MB 块顺序扫描源表，单趟同时检查目标缺失行与全列内容差异，仅存在差异时才调用 `reconcile()` 修复（完全一致时零写入）。
+
+三处 `ctid` 块级顺序扫描（`_copy_table`、`_verify_source_blocks`、`_cleanup_table`）在开始前记录 `pg_class.relfilenode`，并在断点续跑及单趟扫完时复核；若中途发生 `VACUUM FULL` / `CLUSTER` 等物理表重写导致 `relfilenode` 变更，会自动重置为 `block = 0` 重扫，杜绝静默行因物理重排被跳过。该相等证明配合持续捕获，使排他 fence 内只需验证有界小尾部。取得 fence 后开启新事务，协调并确认尾部、原子发布路由与 `cleaning_up`，提交后才解锁。尾部过大或预算不足时保持共享表权威并重试。正常预算让步保留捕获和已完成证明，以同一前缀继续；没有这个安全检查点的发布前进程中断仍保守回滚。
+
+清理可重复执行并恢复：短暂稳定检查，仅在无其他捕获任务时移除或收缩触发器白名单，只清本次 attempt 的账本，经非事务 `ddl()`（`DROP INDEX CONCURRENTLY`，`50ms` 锁超时、`5s` 语句超时、有界重试与普通 `autovacuum` 取消）删除已验证的原生 Bank 局部向量索引，按反向 FK 顺序通过 32 MB `ctid` 块扫描与 AIMD 自适应 `DELETE WHERE ctid = ANY(...)` 批量删除共享行（带空表 `EXISTS` 快路径与 `relfilenode` 重写保护），最后对源表执行 `ANALYZE (SKIP_LOCKED)`。不 TRUNCATE 共享账本，不自动 VACUUM FULL、VACUUM 或 REINDEX；控制面表仍留在租户 Schema 内。
