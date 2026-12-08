@@ -220,7 +220,17 @@ PostgreSQL 18 提交 [`c4d5cb71d2`](https://github.com/postgres/postgres/commit/
      - 现有的 `500k` 大象在线 Promotion 保持正交，继续负责隔离极少数巨型 bank 对共享 GIN/B-tree/`autovacuum` 和 `pg_stats`/BM25 统计的吵闹邻居干扰。
    - **配套配置与演进清单**：
      - **应用与扩展侧**：`HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000`、`EXT_PG_BANK_SHARDING_MODE=auto`、`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS=500000`、`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`（`#67` 落地后），并优先落实 [#76](https://github.com/Sanderhoff-alt/oh-my-hindsight/issues/76) 为 `PromotionWorker` 增加集群选主锁与 `pg_stat_user_tables` 粗筛，避免多副本每分钟唤醒冷租户 `relcache`。
-     - **云 PG 17 参数组**：`max_locks_per_transaction = 256`（多租户共享 `LOCK` 余量 + 未来大版本 `pg_upgrade` 准备）、`max_files_per_process = 2048`（若云参数组允许；保持默认 `1000` 在 `200` 下也安全）、`autovacuum_max_workers = 6–8`、`autovacuum_work_mem = 128MB–256MB`、`maintenance_work_mem = 2GB–4GB`，并关闭针对 3 万+ 表的单表级 Prometheus/exporter 采集。
+     - **云 PG 17 参数组建议值与原理解析**：
+
+| 参数 / 运维项 | PG 默认值 | 建议值 | 配置原因与底层机制 |
+| :--- | :--- | :--- | :--- |
+| `max_locks_per_transaction` | `64` | **`256`** *(大版本升级前核对 `mlpt × max_connections >> 总表数`)* | 静态参数（需重启生效）。以极低内存代价（约 10–50 MB）将共享 `LOCK`/`PROCLOCK` 表扩容 4 倍，应对多租户并发；同时防止原地大版本升级（`pg_upgrade` 内部执行 `pg_dump --schema-only` 单事务锁全库 ~3 万张表）报 `out of shared memory`。*（注：3 万表 / 12 万 `pg_class` 对象升级需要几到十几分钟维护窗口，是元数据重放本身的线性耗时，与 `max_locks_per_transaction` 无关。）* |
+| `maintenance_work_mem` | `64MB` | **`2GB–4GB`** | `pgvector` 构建 HNSW 索引依赖该内存，超限溢写磁盘会导致建索引暴慢 10–50 倍。50 万行 1024 维仅原始向量就占 ~2.0 GB，加图边约需 **2.5–3.0 GB**；设为 `4GB` 可确保在线 Promote 建 HNSW 全程在内存中完成，不触发 15 分钟超时。 |
+| `autovacuum_work_mem` | `-1` *(继承 `maintenance_work_mem`)* | **`128MB–256MB`** | **必须与 `maintenance_work_mem` 成对配置**：默认 `-1` 会让每个后台 autovacuum 进程继承 `4GB` 上限（8 个 worker 峰值可达 32 GB），显式封顶可防止后台并发清理突发吃干内存。 |
+| `autovacuum_max_workers` | `3` | **`6–8`** | 3 万张表规模下，避免 2–3 张大 `memory_units` 表做长耗时清理（如 Promote `cleanup()` 或大批量删除后）占满默认 3 个槽位，导致高频更新的队列表（`async_operations`、`graph_maintenance_queue`、`banks`）被饿死膨胀。 |
+| `max_files_per_process` | `1000` | **`2048`** *(若云参数组允许；默认 `1000` 在 `pool_max_banks=200` 下亦安全)* | 为单连接跨多个活跃租户 Schema 访问提供额外 VFD 缓存余量，避免触发 VFD LRU 击穿。 |
+| 监控 / exporter | 开启单表采集 | **关闭单表级采集** | 避免每 15–60 秒全量扫描 3 万+ `pg_stat_user_tables` / 10 万+ `pg_stat_user_indexes` 引发采集超时与 Prometheus 时序基数爆炸。 |
+
      - **横向分库线**：当单实例总租户 Schema 逼近 ~2,000–3,000（系统目录与发版迁移窗口变重）或活跃向量热工作集接近单机 RAM/IOPS 时，再按 Tenant-Cell 水平拆库。
 4. **通用调优与本地压测注意事项**：
    - **`pool_max_banks` 弹性调整**：若未来引入 1536/3072 维大向量导致单个中等 bank 局部 HNSW 超 1 GB，或出现极高频纯 DB 写入，可下调至 **`100`**；若大租户由数万个不建索引的小 bank 组成，可配合 `max_locks_per_transaction >= 256` 放宽至 **`500`** 以压低 `8 × 池数` 的表数量。
