@@ -174,9 +174,18 @@ PostgreSQL 18 提交 [`c4d5cb71d2`](https://github.com/postgres/postgres/commit/
 **为何常规 Hindsight 负载下 `LWLock:LockManager` 为次要因素：**
 - 4 核下彻底清零 `LWLock:LockManager`（PG 18 `mlpt=1024`: `30.9% -> 0.1%`）后，吞吐仅变化 ~5%（`conc=8`: `664 -> 696`），`conc=32` 甚至持平（`473 -> 467`），说明 30–40% 的等待读数主要是 32 进程抢 4 核时的持锁者被 OS 抢占。
 - 社区多核实测一致印证：Tomas Vondra 在 96 核 AMD EPYC 上测试纯内存查询（[`pgsql-hackers`](https://postgr.es/m/510b887e-c0ce-4a0c-a17a-2c6abb8d9a5c@enterprisedb.com)），`<= 16` 并发客户端仅提升 `1.1–1.2×`（即便达 ~25 万 TPS），严重倒挂发生在 `>= 32–64` 并发活跃连接（`2.0× -> 8.8×`）；生产故障也集中在超高 QPS 场景（GitLab **60,000 QPS/副本** [GitLab #2301](https://gitlab.com/gitlab-com/gl-infra/scalability/-/issues/2301)、[pganalyze E91](https://pganalyze.com/blog/5mins-postgres-lwlock-lock-manager-contention)；Midjourney **8,000–10,000 QPS** [ArdentPerf](https://ardentperf.com/2024/03/03/postgres-indexes-partitioning-and-lwlocklockmanager-scalability/)）。
-- **分池（`<= 200` banks/池）在 PG 17 与 PG 18 上均能根治 `#3485` 锁表宕机**：单池查询与 `DELETE bank` 仅持 ~615 把锁（不到默认 6,400 槽的 1/10），只需配合两条工程守则：
+- **多租户并发 `LOCK` vs `PROCLOCK` 累加实测（PG 17.12，默认 `mlpt=64`、`max_connections=100`）**：PostgreSQL 共享内存中的 `LOCK` 表按**不同对象 OID** 计数（默认约 ~1.2 万条上限），而 `PROCLOCK` 表按**（连接 × 对象）**计数（默认约 ~3.1 万条上限）。当多个并发事务访问**不同租户 Schema**（或不同池）时，索引 OID 互不重合导致 `LOCK` 表线性累加，比单租户并发提前约 **2.6×** 触发 `out of shared memory`：
+
+| 并发未提交事务场景（PG 17，`mlpt=64`） | 成功并发数 | 主锁表 `PROCLOCK` 数 | 不同对象 `LOCK` OID 数 | 结果 |
+|---|---:|---:|---:| :--- |
+| 单租户（`1 × 500` 已建索引 bank） | 21 | 31,206 | 1,486 *(共享)* | 第 22 个事务 OOM（打爆 `PROCLOCK`） |
+| **多租户（`N × 500` 已建索引 bank）** | **8** | 11,888 | **11,888** *(累加)* | **第 9 个事务即 OOM**（打爆 `LOCK` 表） |
+| 单租户（`1 × 200` 已建索引 bank） | 40+ | 23,440 | 586 *(共享)* | 40 并发全部通过 |
+| **多租户（`N × 200` 已建索引 bank）** | **21** | 12,306 | **12,306** *(累加)* | 第 22 个事务才 OOM（安全余量是 `500` 的 **2.6×**） |
+
+- **分池（`<= 200` banks/池）在 PG 17 与 PG 18 上均能根治 `#3485` 锁表宕机**：单池查询与 `DELETE bank` 仅持 ~615 把锁（不到默认锁表上限的 1/10），只需配合两条工程守则：
   1. **跨池查询守则**：`list_banks`、`bank_fact_counts`、consolidation 巡检必须按池（或极小批次）以 **autocommit 独立短语句**执行，禁止将数十个满载池拼入同一事务的大 `UNION ALL`。
-  2. **极端多池并发兜底**：若同时有 >12 个未提交事务访问 >12 个不同满载池，调大 `max_locks_per_transaction` 在 **PG 17 与 PG 18 上均可扩容共享锁表**（PG 18 同时顺带通过 Fast-Path 清零 `LWLock:LockManager`）。
+  2. **多租户主锁表扩容**：调大 `max_locks_per_transaction`（如 `64 -> 256`，仅多占 ~10–50 MB 内存）在 **PG 17 与 PG 18 上均能线性扩容共享 `LOCK`/`PROCLOCK` 表**（PG 18 同时顺带扩容 Fast-Path 槽）。
 
 ---
 
@@ -203,8 +212,17 @@ PostgreSQL 18 提交 [`c4d5cb71d2`](https://github.com/postgres/postgres/commit/
    - **只保留单一横向阈值 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS = 200`**（按活跃池存活 bank 数封池），并**全共享池复用 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS > 0`**。按 *bank 数* 而非当前局部索引数封池，既防止大量空 bank 挤入 `pool 0` 后同期长大击穿 VFD/锁表红线，又把新建 bank 引发的 `sinval` 缓存失效隔离在活跃池内，不打冷历史已封池。
 2. **保留正交的大象独立 Promote（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS = 500000`）**：
    - 50 万行 `memory_units`（384 维 ~1.2–1.5 GB、1536 维 ~5–6 GB）及早拎出独立分片，可隔离共享 GIN/B-tree/`autovacuum` 吵闹邻居与 `pg_stats`/BM25 统计污染，恢复 `DROP TABLE` 秒级回收空间，并保证在线 HNSW 重建稳在 `maintenance_work_mem` 与 15 分钟超时内完成。
-3. **调优与排期建议**：
-   - **Linux 生产默认配置（`mfp=1000`, `mlpt=64`）**：`pool_max_banks = 200` 在 **PG 17 与 PG 18** 上均开箱即用（未调大 `max_files_per_process` 前勿超过 `250`）。
-   - **何时下调 `pool_max_banks` 至 `100`**：大量 1536/3072 维中等 bank 导致单 HNSW 索引超 1 GB（多段 `.1/.2` 文件）、单连接池跨多租户 Schema 高频混用，或极高频纯 DB 写入场景。
+3. **参考生产画像落地建议（`64 核` 云 PG 17、`~1,000` 租户 Schema、`<= 1024` 维向量）**：
+   - **业务形态**：约 1,000 个租户 Schema（绝大部分休眠且 `<= 10` 个 bank），少数大租户拥有几百至 ~1,000 个需要建局部向量索引的中等 bank（`10k–400k` 行）以及极少数巨型 bank（`>= 500k` 行）；云数据库自带物理快照 / PITR，并已安装 `public.schemas_with_pending_work()`。
+   - **为何单台 64 核云 PG 17 可稳健承载（~3 万张基础表，大多为冷表）**：未访问的冷 Schema 不占 `relcache` 和 `shared_buffers`；云物理备份绕开了 `pg_dump` 表锁上限；向量维度 `<= 1024` 使 400k 行的中等 bank 单局部 HNSW 索引保持在 1 GB 以内，不触发多段 `.1/.2` 文件膨胀。
+   - **为何 `#67`（`pool_max_banks = 200`）与现有 `auto` Promotion（`500k`）应当并存**：
+     - 95%+ 的小租户（`<= 10` bank）停留在原生 `pool 0`，**新增 0 张表**；每个 1,000-bank 大租户拆为 5 个池仅多 40 张表（相对 3 万张基础表仅增 ~1–3%），即可将单表局部索引压低 5 倍，避开 64 核 PG 17 下的高并发 `LWLock:LockManager` 风险与 `#3485` 锁表红线。
+     - 现有的 `500k` 大象在线 Promotion 保持正交，继续负责隔离极少数巨型 bank 对共享 GIN/B-tree/`autovacuum` 和 `pg_stats`/BM25 统计的吵闹邻居干扰。
+   - **配套配置与演进清单**：
+     - **应用与扩展侧**：`HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000`、`EXT_PG_BANK_SHARDING_MODE=auto`、`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS=500000`、`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`（`#67` 落地后），并优先落实 [#76](https://github.com/Sanderhoff-alt/oh-my-hindsight/issues/76) 为 `PromotionWorker` 增加集群选主锁与 `pg_stat_user_tables` 粗筛，避免多副本每分钟唤醒冷租户 `relcache`。
+     - **云 PG 17 参数组**：`max_locks_per_transaction = 256`（多租户共享 `LOCK` 余量 + 未来大版本 `pg_upgrade` 准备）、`max_files_per_process = 2048`（若云参数组允许；保持默认 `1000` 在 `200` 下也安全）、`autovacuum_max_workers = 6–8`、`autovacuum_work_mem = 128MB–256MB`、`maintenance_work_mem = 2GB–4GB`，并关闭针对 3 万+ 表的单表级 Prometheus/exporter 采集。
+     - **横向分库线**：当单实例总租户 Schema 逼近 ~2,000–3,000（系统目录与发版迁移窗口变重）或活跃向量热工作集接近单机 RAM/IOPS 时，再按 Tenant-Cell 水平拆库。
+4. **通用调优与本地压测注意事项**：
+   - **`pool_max_banks` 弹性调整**：若未来引入 1536/3072 维大向量导致单个中等 bank 局部 HNSW 超 1 GB，或出现极高频纯 DB 写入，可下调至 **`100`**；若大租户由数万个不建索引的小 bank 组成，可配合 `max_locks_per_transaction >= 256` 放宽至 **`500`** 以压低 `8 × 池数` 的表数量。
    - **macOS 本地压测**：务必先执行 `ulimit -n 8192` 或使用 Docker（`--ulimit nofile=65536:65536`），避免提前撞上 macOS 默认 `nofile = 256`（~75 banks）断崖与 8.4× APFS `open()` 放大效应。
-   - **实施时机**：继续保持 `#67` 为 Deferred RFC，待生产单租户实际超过 ~200 个已建索引中等 bank、且优先等待上游提供表名感知的 `vector_index_health` 钩子（[vectorize-io/hindsight#7072](https://github.com/vectorize-io/hindsight/issues/7072)）后再落地。
+   - **实施顺序**：先落地改动小、收益立竿见影的 [#76](https://github.com/Sanderhoff-alt/oh-my-hindsight/issues/76)，再在大租户中等 bank 规模逼近 >200–500 前推进 `#67`（优先配合上游 [vectorize-io/hindsight#7072](https://github.com/vectorize-io/hindsight/issues/7072) 的表名感知 `vector_index_health` 钩子）。
