@@ -2,7 +2,7 @@
 
 [简体中文](control-plane-seams.zh-CN.md)
 
-Baseline: Hindsight `v1.3.0` (`upstream/hindsight/hindsight-control-plane`).
+Baseline: Hindsight `v1.3.1` (`upstream/hindsight/hindsight-control-plane`).
 
 ## 1. Why Build-Time Seams + Overlay
 

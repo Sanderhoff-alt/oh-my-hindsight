@@ -28,7 +28,7 @@ class ShardRouteInactiveError(RuntimeError):
 
 
 # Audited upstream Hindsight core Alembic head revision(s).
-VERIFIED_UPSTREAM_ALEMBIC_HEADS: tuple[str, ...] = ("kbtok1a2b3c4",)
+VERIFIED_UPSTREAM_ALEMBIC_HEADS: tuple[str, ...] = ("d4f8b2e6a1c9",)
 
 ShardStepFn = Callable[[asyncpg.Connection, "BankRoute"], Awaitable[None]]
 

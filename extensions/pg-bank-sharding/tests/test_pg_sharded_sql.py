@@ -239,9 +239,9 @@ async def test_seams_concurrent_gather_asyncgen_bm25_and_entity_resolver_isolati
         observed_tables: list[str] = []
         orig_sel = getattr(bts_mod, "_orig_select_selective_bm25_tokens", _seams._orig_select_selective_bm25_tokens)
 
-        async def _spy_sel(c, tokens, *, schema, table, language, max_terms):
+        async def _spy_sel(c, tokens, *, schema, table, language, max_terms, **kwargs):
             observed_tables.append(table)
-            return await orig_sel(c, tokens, schema=schema, table=table, language=language, max_terms=max_terms)
+            return await orig_sel(c, tokens, schema=schema, table=table, language=language, max_terms=max_terms, **kwargs)
 
         long_q = " ".join(f"tok{i:02d}" for i in range(25)) + " Alice Berlin"
         with patch.object(bts_mod, "select_selective_bm25_tokens", side_effect=_spy_sel):

@@ -44,7 +44,7 @@
     <rect x="242" y="150" width="242" height="84" rx="10" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.2"/>
     <circle cx="260" cy="169" r="3.2" fill="#059669"/>
     <text x="270" y="172.5" font-size="9.5" font-weight="600" letter-spacing="0.6" fill="#52525B">UNMODIFIED SUBMODULE</text>
-    <text x="363" y="201" text-anchor="middle" font-size="14.5" font-weight="600" fill="#09090B">Hindsight v1.3.0 Core</text>
+    <text x="363" y="201" text-anchor="middle" font-size="14.5" font-weight="600" fill="#09090B">Hindsight v1.3.1 Core</text>
     <text x="363" y="220" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">upstream/hindsight/</text>
 
     <rect x="242" y="258" width="242" height="90" rx="10" fill="#FFFFFF" stroke="#D4D4D8"/>

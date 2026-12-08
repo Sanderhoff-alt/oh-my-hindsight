@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/Sanderhoff-alt/oh-my-hindsight/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Sanderhoff-alt/oh-my-hindsight/ci.yml?branch=main&style=flat-square&label=CI&labelColor=21262d&color=059669"></a>&nbsp;
-  <a href="https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0"><img alt="Hindsight 基线" src="https://img.shields.io/badge/Hindsight-v1.3.0-2563eb?style=flat-square&labelColor=21262d"></a>&nbsp;
+  <a href="https://github.com/vectorize-io/hindsight/releases/tag/v1.3.1"><img alt="Hindsight 基线" src="https://img.shields.io/badge/Hindsight-v1.3.1-2563eb?style=flat-square&labelColor=21262d"></a>&nbsp;
   <a href="#工程原则"><img alt="上游改动" src="https://img.shields.io/badge/%E4%B8%8A%E6%B8%B8%E6%94%B9%E5%8A%A8-0-059669?style=flat-square&labelColor=21262d"></a>&nbsp;
   <a href="docker/Dockerfile"><img alt="Docker" src="https://img.shields.io/badge/docker-multi--stage-0284c7?style=flat-square&labelColor=21262d"></a>
 </p>
@@ -53,7 +53,7 @@
 ## 当前状态
 
 > [!NOTE]
-> **适配基线**：Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0)。
+> **适配基线**：Hindsight [`v1.3.1`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.1)。
 >
 > **升级兼容性**：承诺正式稳定版（Stable Release）之间的平滑升级（如 `v0.1.0 → v0.2.0` 或直接跳升 `v0.1.0 → v1.0.0`，每次发版通过 Submodule 同时锁定内核与全部扩展版本）；不保证未发版（`main` / nightly）及预发布/候选版（`alpha`/`beta`/`rc`）的升级兼容性。
 
@@ -170,5 +170,5 @@ build/                   构建时生成的隔离工作区（Git 忽略）
 ---
 
 <p align="center">
-  基于 Hindsight v1.3.0 非侵入式构建 &nbsp;·&nbsp; <a href="#top">返回顶部 ↑</a>
+  基于 Hindsight v1.3.1 非侵入式构建 &nbsp;·&nbsp; <a href="#top">返回顶部 ↑</a>
 </p>

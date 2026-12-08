@@ -19,7 +19,7 @@ vi.mock("@/lib/bank-context", () => ({
   useBank: () => ({ currentBank: "alpha", currentBankName: "Alpha Bank", setCurrentBank: vi.fn(), loadBanks: vi.fn() }),
 }));
 vi.mock("@/lib/api", () => ({
-  client: { getVersion: () => Promise.resolve({ api_version: "1.3.0" }), getBankConfig: () => Promise.resolve({ config: {} }) },
+  client: { getVersion: () => Promise.resolve({ api_version: "1.3.1" }), getBankConfig: () => Promise.resolve({ config: {} }) },
 }));
 vi.mock("@/components/bank-selector", () => ({ BankSelector: () => <div data-testid="bank-selector" /> }));
 vi.mock("@/components/sidebar", () => ({

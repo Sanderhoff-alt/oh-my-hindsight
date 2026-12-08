@@ -2,7 +2,7 @@
 
 [简体中文](extension-points.zh-CN.md)
 
-Baseline: Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0) (`937886199e0e3443f41f4d8180a16b12cc95c547`).
+Baseline: Hindsight [`v1.3.1`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.1) (`931ace5ed911be6e988ed388f115823eb25109f6`).
 
 ## 1. Non-Invasive Boundary
 
@@ -21,7 +21,7 @@ HINDSIGHT_API_<TYPE>_EXTENSION=mypackage.module:MyExtensionClass
 - **Auto-collected config**: Any env var matching `HINDSIGHT_API_<TYPE>_*` (except `*_EXTENSION`) is stripped of its prefix, lowercased, and passed as `config: dict[str, str]` to `__init__(self, config)`.
 - **Lifecycle & Migrations**:
   - `async def on_startup(self) -> None` / `async def on_shutdown(self) -> None`.
-  - Upstream `v1.3.0` only invokes `on_startup()`/`on_shutdown()` directly on `TenantExtension` and `HttpExtension` (in HTTP API lifespan, after `pg0` starts) and on `LLMRequestExtension` and `ModelCallExtension` (in `MemoryEngine.initialize()`/`close()`, *before* `pg0` starts). `OperationValidatorExtension` and `MemoryDefenseExtension` are bridged via `OmhLifecycleBridgeHttpExtension` in the API process (use lazy initialization in standalone workers), while `MCPExtension` receives neither `ExtensionContext` nor `on_startup()`/`on_shutdown()` from upstream.
+  - Upstream `v1.3.1` only invokes `on_startup()`/`on_shutdown()` directly on `TenantExtension` and `HttpExtension` (in HTTP API lifespan, after `pg0` starts) and on `LLMRequestExtension` and `ModelCallExtension` (in `MemoryEngine.initialize()`/`close()`, *before* `pg0` starts). `OperationValidatorExtension` and `MemoryDefenseExtension` are bridged via `OmhLifecycleBridgeHttpExtension` in the API process (use lazy initialization in standalone workers), while `MCPExtension` receives neither `ExtensionContext` nor `on_startup()`/`on_shutdown()` from upstream.
   - `@classmethod def alembic_version_locations(cls) -> list[str]` exists on `Extension`, but pluggable `oh-my-hindsight` extensions **must not** register into core's `alembic_version` (removing an extension later triggers `ResolutionError` in `migrations.py` and causes core/sibling migrations to be skipped). Instead, declare `migration_versions` / `migration_script_location` / `migration_hook` on `ExtensionPackageManifest` (executed after `pg0`/DB startup via `OmhLifecycleBridgeHttpExtension` with an isolated `version_table`, see [Multi-Package Composition](extension-composition.md)).
 - **System Context (`ExtensionContext`)**:
   - `await self.context.run_migration(schema)`: Creates and migrates a PostgreSQL schema (including extension Alembic branches).

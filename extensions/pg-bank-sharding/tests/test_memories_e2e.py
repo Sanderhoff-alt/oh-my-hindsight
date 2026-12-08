@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import asyncpg
 import httpx
@@ -116,6 +116,22 @@ async def test_e2e_sharded_full_lifecycle_delta_retain_consolidation_pages_expor
         async with backend.acquire() as conn:
             assert await conn.fetchval("SELECT COUNT(*) FROM public.memory_units WHERE bank_id = $1", bank_id) == 0
             assert (await store.count_memories(conn=conn, fq_table=None, bank_id=bank_id)).get("observation", 0) >= 1
+            assert await store.record_consolidation_outage(
+                conn=conn, fq_table=None, bank_id=bank_id, unit_id=flat_ids[0], now=now, min_interval=timedelta(minutes=5)
+            ) == 1
+            assert await store.record_consolidation_outage(
+                conn=conn, fq_table=None, bank_id=bank_id, unit_id=flat_ids[0], now=now + timedelta(minutes=1), min_interval=timedelta(minutes=5)
+            ) == 1
+            assert await store.record_consolidation_outage(
+                conn=conn, fq_table=None, bank_id=bank_id, unit_id=flat_ids[0], now=now + timedelta(minutes=6), min_interval=timedelta(minutes=5)
+            ) == 2
+
+        summary = await mem.get_stats_summary(
+            bank_id, start=now - timedelta(days=1), end=now + timedelta(days=1), request_context=rc
+        )
+        assert summary.aggregates.documents == 1 and summary.aggregates.first_memory is not None
+        assert summary.aggregates.strongest_observation is not None
+        assert any(e.name == "Alice" for e in (summary.aggregates.entities or []))
 
         assert await store.record_document_file(
             backend=backend, fq_table=None, bank_id=bank_id, document_id="doc-propulsion",

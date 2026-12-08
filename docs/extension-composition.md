@@ -2,7 +2,7 @@
 
 [简体中文](extension-composition.zh-CN.md)
 
-Baseline: Hindsight `v1.3.0` (`hindsight_api/extensions/loader.py`, `hindsight_api/migrations.py`).
+Baseline: Hindsight `v1.3.1` (`hindsight_api/extensions/loader.py`, `hindsight_api/migrations.py`).
 
 ## 1. Problem
 
