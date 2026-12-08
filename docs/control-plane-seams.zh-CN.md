@@ -2,7 +2,7 @@
 
 [English](control-plane-seams.md)
 
-基线版本：Hindsight `v1.3.0`（`upstream/hindsight/hindsight-control-plane`）。
+基线版本：Hindsight `v1.3.1`（`upstream/hindsight/hindsight-control-plane`）。
 
 ## 1. 为什么采用编译期切口 + Overlay
 

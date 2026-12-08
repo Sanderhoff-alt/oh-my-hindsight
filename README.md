@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/Sanderhoff-alt/oh-my-hindsight/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Sanderhoff-alt/oh-my-hindsight/ci.yml?branch=main&style=flat-square&label=CI&labelColor=21262d&color=059669"></a>&nbsp;
-  <a href="https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0"><img alt="Hindsight Baseline" src="https://img.shields.io/badge/Hindsight-v1.3.0-2563eb?style=flat-square&labelColor=21262d"></a>&nbsp;
+  <a href="https://github.com/vectorize-io/hindsight/releases/tag/v1.3.1"><img alt="Hindsight Baseline" src="https://img.shields.io/badge/Hindsight-v1.3.1-2563eb?style=flat-square&labelColor=21262d"></a>&nbsp;
   <a href="#engineering-principles"><img alt="Upstream Edits" src="https://img.shields.io/badge/upstream%20edits-0-059669?style=flat-square&labelColor=21262d"></a>&nbsp;
   <a href="docker/Dockerfile"><img alt="Docker" src="https://img.shields.io/badge/docker-multi--stage-0284c7?style=flat-square&labelColor=21262d"></a>
 </p>
@@ -53,7 +53,7 @@ Layered non-invasive wiring from Control Plane and clients through `omh-bootstra
 ## Current Status
 
 > [!NOTE]
-> **Upstream Baseline**: Hindsight [`v1.3.0`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0).
+> **Upstream Baseline**: Hindsight [`v1.3.1`](https://github.com/vectorize-io/hindsight/releases/tag/v1.3.1).
 >
 > **Upgrade Compatibility**: Guaranteed across stable releases (e.g., `v0.1.0 → v0.2.0` or directly `v0.1.0 → v1.0.0`, where each release pins both the core Hindsight submodule and all extensions); unreleased `main`, nightly, and pre-release / RC tags (`alpha`/`beta`/`rc`) do not carry upgrade-compatibility guarantees.
 
@@ -131,7 +131,7 @@ docs/                    Shared architecture conventions and vector diagram asse
 docker/                  Unified multi-stage Dockerfile, bake config, and /app/omh-bin wrappers
 ci/                      CI scripts, compliance checks, and test helpers
 scripts/                 Workspace assembly, hygiene gates, and packaging scripts
-upstream/hindsight/      Read-only official Hindsight submodule pinned to v1.3.0
+upstream/hindsight/      Read-only official Hindsight submodule pinned to v1.3.1
 build/                   Generated build workspace (git-ignored)
 ```
 
@@ -170,5 +170,5 @@ Write issue titles, pull request titles/descriptions, and git commit messages in
 ---
 
 <p align="center">
-  Built non-invasively on Hindsight v1.3.0 &nbsp;·&nbsp; <a href="#top">Back to top ↑</a>
+  Built non-invasively on Hindsight v1.3.1 &nbsp;·&nbsp; <a href="#top">Back to top ↑</a>
 </p>
