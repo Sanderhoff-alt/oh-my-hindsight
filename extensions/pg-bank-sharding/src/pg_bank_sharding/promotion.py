@@ -13,7 +13,7 @@ import os
 import re
 import secrets
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ import asyncpg
 from hindsight_api.config import DEFAULT_DATABASE_SCHEMA, get_config
 from hindsight_api.pg0 import resolve_database_url
 
-from pg_bank_sharding.coordination import ADMISSION, FENCE, OWNER, SLOTS, database_identity, session_lock
+from pg_bank_sharding.coordination import ADMISSION, FENCE, OWNER, SCANNER, SLOTS, database_identity, session_lock
 from pg_bank_sharding.ddl import (SHARD_TABLE_ORDER, _advisory_key, _fetch_table_constraints,
     drop_bank_tables, ensure_shard_vector_index, provision_bank_tables, safe_prefixed_ident,
     shard_tables_and_vector_index_ready, sync_table_constraints_and_indexes)
@@ -43,6 +43,8 @@ FAILURE_BACKOFF = 900
 DDL_FAILURE_BACKOFF = 60
 WORKER_TICK_INTERVAL = 60
 AUTO_SAMPLE_INTERVAL = 600
+COLD_SCHEMA_MIN_BYTES_PER_ROW = 128
+BELOW_THRESHOLD_CACHE_MAX = 4096
 STABILITY_GRACE = 1.0
 DDL_RETRIES = 40
 DDL_BUDGET = 5.0
@@ -1334,48 +1336,81 @@ class PromotionWorker:
     def __init__(self, store: Any):
         self.store = store
         self.cursors: dict[str,str] = {}
+        self._below_threshold_until: OrderedDict[tuple[str, str], float] = OrderedDict()
 
-    async def _recover_pending(self, pool: Any) -> bool:
-        async with pool.acquire(timeout=5) as conn:
-            rows = await conn.fetch(
-                f'''SELECT tenant_schema,bank_id FROM {ROUTES_TABLE}
-                    WHERE migration_state<>'idle' AND (retry_after IS NULL OR retry_after<=clock_timestamp())
-                    ORDER BY updated_at LIMIT 32'''
+    @staticmethod
+    @asynccontextmanager
+    async def _acquire_conn(conn_or_pool: Any) -> AsyncIterator[Any]:
+        if hasattr(conn_or_pool, 'acquire'):
+            async with conn_or_pool.acquire(timeout=5) as conn:
+                yield conn
+        else:
+            yield conn_or_pool
+
+    async def _query_pending_work(self, conn: Any) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        rows = await conn.fetch(
+            f'''SELECT tenant_schema,bank_id FROM {ROUTES_TABLE}
+                WHERE migration_state<>'idle' AND (retry_after IS NULL OR retry_after<=clock_timestamp())
+                ORDER BY updated_at LIMIT 32'''
+        )
+        recoveries: list[tuple[str, str]] = []
+        if rows:
+            # Skip promotions whose OWNER advisory lock is currently held by a live backend
+            # so other replicas do not stall 5s on OWNER timeouts while a promotion runs.
+            held_owner_rows = await conn.fetch(
+                "SELECT objid::bigint AS objid FROM pg_locks "
+                "WHERE locktype = 'advisory' AND classid = $1::oid AND granted",
+                OWNER & 0xFFFFFFFF,
             )
-        for row in rows:
+            held_owners = {int(r['objid']) for r in held_owner_rows}
+            for r in rows:
+                schema, bank_id = str(r['tenant_schema']), str(r['bank_id'])
+                if (_advisory_key(schema, bank_id) & 0xFFFFFFFF) not in held_owners:
+                    recoveries.append((schema, bank_id))
+        gc_buckets: list[tuple[str, str]] = []
+        if callable(getattr(self.store, '_try_gc_empty_sealed_pool', None)):
+            if await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', BUCKETS_TABLE):
+                buckets = await conn.fetch(
+                    f'''SELECT tenant_schema, table_prefix FROM {BUCKETS_TABLE}
+                        WHERE table_prefix <> '' AND state IN ('sealed', 'dropping')
+                        ORDER BY tenant_schema, table_prefix'''
+                )
+                gc_buckets = [(str(b['tenant_schema']), str(b['table_prefix'])) for b in buckets]
+        return recoveries, gc_buckets
+
+    async def _gc_sealed_buckets(
+        self,
+        gc_buckets: list[tuple[str, str]],
+        conn_or_pool: Any,
+    ) -> bool:
+        if not gc_buckets or not callable(getattr(self.store, '_try_gc_empty_sealed_pool', None)):
+            return True
+        for schema, prefix in gc_buckets:
             if self.store._promotion_stopping:
                 return False
             try:
-                await Promotion(self.store).run(row['bank_id'], row['tenant_schema'])
+                async with self._acquire_conn(conn_or_pool) as conn:
+                    await self.store._try_gc_empty_sealed_pool(conn, schema, prefix, budget=1.0)
+            except Exception as exc:
+                logger.warning(
+                    'Sealed pool GC sweep deferred for %s.%s: %s',
+                    schema,
+                    prefix,
+                    exc,
+                )
+        return True
+
+    async def _recover_pending(self, conn_or_pool: Any) -> bool:
+        async with self._acquire_conn(conn_or_pool) as conn:
+            recoveries, gc_buckets = await self._query_pending_work(conn)
+        for schema, bank_id in recoveries:
+            if self.store._promotion_stopping:
+                return False
+            try:
+                await Promotion(self.store).run(bank_id, schema)
             except Exception as exc:
                 logger.warning('Promotion recovery deferred: %s', exc)
-        # Sweep sealed/dropping rollover pools for crash-resumable empty-pool GC.
-        if callable(getattr(self.store, '_try_gc_empty_sealed_pool', None)):
-            async with pool.acquire(timeout=5) as conn:
-                if await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', BUCKETS_TABLE):
-                    buckets = await conn.fetch(
-                        f'''SELECT tenant_schema, table_prefix FROM {BUCKETS_TABLE}
-                            WHERE table_prefix <> '' AND state IN ('sealed', 'dropping')
-                            ORDER BY tenant_schema, table_prefix'''
-                    )
-                else:
-                    buckets = []
-            for bucket in buckets:
-                if self.store._promotion_stopping:
-                    return False
-                try:
-                    async with pool.acquire(timeout=5) as conn:
-                        await self.store._try_gc_empty_sealed_pool(
-                            conn, bucket['tenant_schema'], bucket['table_prefix'], budget=1.0
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        'Sealed pool GC sweep deferred for %s.%s: %s',
-                        bucket['tenant_schema'],
-                        bucket['table_prefix'],
-                        exc,
-                    )
-        return True
+        return await self._gc_sealed_buckets(gc_buckets, conn_or_pool)
 
     async def _discover_schemas(self) -> list[str]:
         engine = self.store._resolve_engine()
@@ -1385,42 +1420,132 @@ class PromotionWorker:
             schemas.update(t.schema for t in await tenant.list_tenants() if t.schema)
         return sorted(schemas)
 
+    async def _prefilter_active_schemas(self, conn: Any, schemas: list[str], config: Any) -> list[str]:
+        """Filter tenant schemas via lock-free O(1) catalog/stats & route metadata before probing banks/memory_units."""
+        if not schemas:
+            return []
+        if config.mode == 'auto' and config.promote_min_rows > 0:
+            # Tiny thresholds (e.g. tests with promote_min_rows=1) have no safe stats-lag margin
+            # against PostgreSQL's async pgstat flush window, so scan candidate schemas directly.
+            if config.promote_min_rows <= 64:
+                return list(schemas)
+            row_floor = max(1, config.promote_min_rows // 2)
+            # Lock-free pg_class.relpages floor (accounting for TOASTed embeddings) handles
+            # pg_stat_reset() without acquiring AccessShareLock on every cold tenant table.
+            byte_floor = config.promote_min_rows * COLD_SCHEMA_MIN_BYTES_PER_ROW
+            rows = await conn.fetch(
+                f'''SELECT DISTINCT tenant_schema
+                    FROM (
+                        SELECT n.nspname AS tenant_schema
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = ANY($1::text[])
+                          AND c.relkind IN ('r', 'p')
+                          AND (c.relname = 'memory_units' OR c.relname ~ '^pool_[0-9]+_memory_units$')
+                          AND (
+                              GREATEST(pg_stat_get_live_tuples(c.oid), c.reltuples::bigint, 0) >= $2
+                              OR GREATEST(pg_stat_get_tuples_inserted(c.oid) - pg_stat_get_tuples_deleted(c.oid), 0) >= $2
+                              OR c.relpages::bigint * current_setting('block_size')::bigint >= $3
+                          )
+                        UNION
+                        SELECT DISTINCT tenant_schema
+                        FROM {ROUTES_TABLE}
+                        WHERE tenant_schema = ANY($1::text[])
+                          AND (policy = 'pinned_sharded' OR migration_state <> 'idle')
+                    ) active
+                    ORDER BY tenant_schema''',
+                schemas,
+                row_floor,
+                byte_floor,
+            )
+        else:
+            rows = await conn.fetch(
+                f'''SELECT DISTINCT tenant_schema
+                    FROM {ROUTES_TABLE}
+                    WHERE tenant_schema = ANY($1::text[])
+                      AND (policy = 'pinned_sharded' OR migration_state <> 'idle')
+                    ORDER BY tenant_schema''',
+                schemas,
+            )
+        return [str(r['tenant_schema']) for r in rows]
+
+    def _record_below_threshold(self, key: tuple[str, str], now_mono: float) -> None:
+        self._below_threshold_until[key] = now_mono + AUTO_SAMPLE_INTERVAL
+        self._below_threshold_until.move_to_end(key)
+        while len(self._below_threshold_until) > BELOW_THRESHOLD_CACHE_MAX:
+            self._below_threshold_until.popitem(last=False)
+
     async def _evaluate_candidate(self, conn: Any, schema: str, bank: str, config: Any) -> bool:
-        async with conn.transaction():
-            await conn.execute(
-                f"INSERT INTO {ROUTES_TABLE}(tenant_schema,bank_id,backend) VALUES($1,$2,'shared') ON CONFLICT DO NOTHING",
-                schema,
-                bank,
-            )
-            row = await conn.fetchrow(
-                f'''SELECT *,clock_timestamp() AS sampled_now FROM {ROUTES_TABLE}
-                    WHERE tenant_schema=$1 AND bank_id=$2 FOR UPDATE''',
-                schema,
-                bank,
-            )
+        now_mono = time.monotonic()
+        # Read-only fast-path check before writing bank_storage_routes so tiny banks never
+        # create or churn route rows solely to stamp sampled_at.
+        row = await conn.fetchrow(
+            f'''SELECT backend, table_prefix, policy, migration_state, retry_after,
+                       threshold_samples, sampled_at, clock_timestamp() AS sampled_now
+                FROM {ROUTES_TABLE}
+                WHERE tenant_schema=$1 AND bank_id=$2''',
+            schema,
+            bank,
+        )
+        if row is not None:
             if row['backend'] not in {'shared', 'pooled'} or row['policy'] == 'pinned_shared' or row['migration_state'] != 'idle':
                 return False
             if row['retry_after'] and row['retry_after'] > row['sampled_now']:
                 return False
             if row['policy'] == 'pinned_sharded':
                 return True
-            if config.mode != 'auto' or config.promote_min_rows == 0:
-                return False
-            if row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
-                return False
-            mu_name = f"{row['table_prefix']}_memory_units" if row['backend'] == 'pooled' and row['table_prefix'] else 'memory_units'
-            n = await conn.fetchval(
-                f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE bank_id=$1 LIMIT $2) s',
+        if config.mode != 'auto' or config.promote_min_rows == 0:
+            return False
+        if self._below_threshold_until.get((schema, bank), 0.0) > now_mono:
+            return False
+        if row is not None and row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
+            return False
+
+        mu_name = f"{row['table_prefix']}_memory_units" if row and row['backend'] == 'pooled' and row['table_prefix'] else 'memory_units'
+        n = await conn.fetchval(
+            f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE bank_id=$1 LIMIT $2) s',
+            bank,
+            config.promote_min_rows,
+        )
+        if n < config.promote_min_rows and (row is None or int(row['threshold_samples'] or 0) == 0):
+            self._record_below_threshold((schema, bank), now_mono)
+            return False
+
+        async with conn.transaction():
+            await conn.execute(
+                f"INSERT INTO {ROUTES_TABLE}(tenant_schema,bank_id,backend) VALUES($1,$2,'shared') ON CONFLICT DO NOTHING",
+                schema,
                 bank,
-                config.promote_min_rows,
             )
-            samples = row['threshold_samples'] + 1 if n >= config.promote_min_rows else 0
+            locked = await conn.fetchrow(
+                f'''SELECT *,clock_timestamp() AS sampled_now FROM {ROUTES_TABLE}
+                    WHERE tenant_schema=$1 AND bank_id=$2 FOR UPDATE''',
+                schema,
+                bank,
+            )
+            if locked['backend'] not in {'shared', 'pooled'} or locked['policy'] == 'pinned_shared' or locked['migration_state'] != 'idle':
+                return False
+            if locked['retry_after'] and locked['retry_after'] > locked['sampled_now']:
+                return False
+            if locked['policy'] == 'pinned_sharded':
+                return True
+            if locked['sampled_at'] and (locked['sampled_now'] - locked['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
+                return False
+            locked_mu = f"{locked['table_prefix']}_memory_units" if locked['backend'] == 'pooled' and locked['table_prefix'] else 'memory_units'
+            if locked_mu != mu_name:
+                n = await conn.fetchval(
+                    f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, locked_mu)} WHERE bank_id=$1 LIMIT $2) s',
+                    bank,
+                    config.promote_min_rows,
+                )
+            samples = locked['threshold_samples'] + 1 if n >= config.promote_min_rows else 0
             await conn.execute(
                 f'UPDATE {ROUTES_TABLE} SET threshold_samples=$3,sampled_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2',
                 schema,
                 bank,
                 samples,
             )
+            self._below_threshold_until.pop((schema, bank), None)
             return samples >= 2
 
     @staticmethod
@@ -1440,9 +1565,10 @@ class PromotionWorker:
             and (row['now_ts'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL
         )
 
-    async def _collect_due_banks(self, pool: Any, schema: str, config: Any) -> list[str]:
+    async def _collect_due_banks(self, conn_or_pool: Any, schema: str, config: Any) -> list[str]:
         due: list[str] = []
-        async with pool.acquire(timeout=5) as conn:
+        now_mono = time.monotonic()
+        async with self._acquire_conn(conn_or_pool) as conn:
             if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', fq_ident(schema, 'banks')):
                 return due
             auto_enabled = config.mode == 'auto' and config.promote_min_rows > 0
@@ -1461,9 +1587,49 @@ class PromotionWorker:
             for b in candidates:
                 if not self._should_evaluate_candidate(b, auto_enabled=auto_enabled):
                     continue
+                if b['policy'] != 'pinned_sharded' and self._below_threshold_until.get((schema, b['bank_id']), 0.0) > now_mono:
+                    continue
                 if await self._evaluate_candidate(conn, schema, b['bank_id'], config):
                     due.append(b['bank_id'])
         return due
+
+    async def _scan_under_scanner_lock(
+        self, dsn: str
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]] | None:
+        # Hold cluster SCANNER(0) on a short-lived dedicated connection strictly for fast
+        # discovery/sampling, then release and close before running long Promotion jobs so
+        # multi-replica max_concurrent_migrations > 1 and crash recovery are never blocked.
+        recoveries: list[tuple[str, str]] = []
+        due_promotions: list[tuple[str, str]] = []
+        scanner_conn = await asyncpg.connect(dsn, statement_cache_size=0, timeout=5)
+        acquired = False
+        try:
+            acquired = bool(await scanner_conn.fetchval('SELECT pg_try_advisory_lock($1,$2)', SCANNER, 0))
+            if not acquired:
+                return None
+            recoveries, gc_buckets = await self._query_pending_work(scanner_conn)
+            # Run fast empty-pool GC on scanner_conn (respecting SCANNER -> BUCKET lock order)
+            # so _coord_pool is never created or polluted with sealed-pool relcache entries.
+            if not await self._gc_sealed_buckets(gc_buckets, scanner_conn):
+                return None
+            config = self.store._sharding_config
+            # Explicit intent and recovery run in all modes; threshold admissions only in auto.
+            all_schemas = await self._discover_schemas()
+            active_schemas = await self._prefilter_active_schemas(scanner_conn, all_schemas, config)
+            for schema in active_schemas:
+                if self.store._promotion_stopping:
+                    return None
+                for bank in await self._collect_due_banks(scanner_conn, schema, config):
+                    due_promotions.append((schema, bank))
+            return recoveries, due_promotions
+        finally:
+            if acquired and not scanner_conn.is_closed():
+                try:
+                    await scanner_conn.fetchval('SELECT pg_advisory_unlock($1,$2)', SCANNER, 0)
+                except Exception:
+                    pass
+            if not scanner_conn.is_closed():
+                await scanner_conn.close()
 
     async def tick(self) -> None:
         backend = self.store._ready_core_backend()
@@ -1472,20 +1638,25 @@ class PromotionWorker:
         async with backend.acquire() as conn:
             if not await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', LEDGER):
                 return  # metadata migration is owned by the normal startup bridge
-        await Promotion(self.store).validate()
-        pool = await self.store._ensure_coord_pool()
-        if not await self._recover_pending(pool):
+        dsn = await Promotion(self.store).validate()
+        work = await self._scan_under_scanner_lock(dsn)
+        if work is None:
             return
-        config = self.store._sharding_config
-        # Explicit intent and recovery run in all modes; threshold admissions only in auto.
-        for schema in await self._discover_schemas():
-            for bank in await self._collect_due_banks(pool, schema, config):
-                if self.store._promotion_stopping:
-                    return
-                try:
-                    await Promotion(self.store).run(bank, schema, automatic=True)
-                except Exception as exc:
-                    logger.warning('Automatic promotion deferred for %s/%s: %s', schema, bank, exc)
+        recoveries, due_promotions = work
+        for schema, bank_id in recoveries:
+            if self.store._promotion_stopping:
+                return
+            try:
+                await Promotion(self.store).run(bank_id, schema)
+            except Exception as exc:
+                logger.warning('Promotion recovery deferred: %s', exc)
+        for schema, bank in due_promotions:
+            if self.store._promotion_stopping:
+                return
+            try:
+                await Promotion(self.store).run(bank, schema, automatic=True)
+            except Exception as exc:
+                logger.warning('Automatic promotion deferred for %s/%s: %s', schema, bank, exc)
 
     async def run(self) -> None:
         while not self.store._promotion_stopping:

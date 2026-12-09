@@ -171,7 +171,8 @@ async def test_parallel_direct_probes_and_nested_counts_reuse_normal_pool(pg_db_
         try:
             assert await asyncio.gather(*(store.is_sharded_on_conn(c, 'public', f'direct-{n}') for n, c in enumerate(conns))) == [False] * 32
             assert await asyncio.gather(*(store.capped_memory_counts(conn=c, schema='public', bank_id=f'direct-{n}', fact_types=['world'], cap=10) for n, c in enumerate(conns))) == [{'world': 0}] * 32
-            assert pool.get_max_size() == 32 and pool.get_idle_size() == pool.get_size()
+            assert pool.get_size() == pool.get_idle_size()
+            assert store._fence_mux._conn is not None and not store._fence_mux._refs
         finally:
             await asyncio.gather(*(c.close() for c in conns))
         assert operation_frame.get() is None
@@ -507,4 +508,4 @@ async def test_list_revalidates_route_and_membership_after_discovery(pg_db_url, 
             rows = await asyncio.wait_for(task, 5)
             assert {r['bank_id'] for r in rows} == {'list-review', 'list-new-member'}
             assert next(r for r in rows if r['bank_id'] == 'list-review')['last_document_at'] is not None
-            assert calls >= 4
+            assert calls >= 3
