@@ -55,6 +55,21 @@ def decode(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
 
 
+def _prefixed_name(prefix: str | None, table_name: str) -> str:
+    return f'{prefix}_{table_name}' if prefix else table_name
+
+
+def _fk_join(fk: Any, left: str, right: str) -> str:
+    return ' AND '.join(
+        f'{left}.{quote_ident(a)}={right}.{quote_ident(b)}'
+        for a, b in zip(fk['local_cols'], fk['ref_cols'], strict=True)
+    )
+
+
+def _json_array(items: Any) -> str:
+    return '[' + ','.join(items) + ']'
+
+
 @dataclass
 class Table:
     name: str
@@ -81,10 +96,7 @@ class Table:
         return ",".join(self.key_expressions(alias))
 
     def relation(self, target: bool = False) -> str:
-        if target:
-            return fq_ident(self.schema, f'{self.prefix}_{self.name}')
-        src_name = f'{self.source_prefix}_{self.name}' if self.source_prefix else self.name
-        return fq_ident(self.schema, src_name)
+        return fq_ident(self.schema, _prefixed_name(self.prefix if target else self.source_prefix, self.name))
 
     def key(self, alias: str = 's') -> str:
         args = ','.join(f"'{c}',{alias}.{quote_ident(c)}" for c in self.pk)
@@ -110,11 +122,8 @@ class Table:
     def predicate(self, alias: str = 's', bank: str = '$1') -> str:
         if self.direct:
             return f'{alias}.bank_id = {bank}'
-        if self.name == 'unit_entities':
-            mu = f'{self.source_prefix}_memory_units' if self.source_prefix else 'memory_units'
-            return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, mu)} owner_bank WHERE owner_bank.id={alias}.unit_id AND owner_bank.bank_id={bank})'
-        ent = f'{self.source_prefix}_entities' if self.source_prefix else 'entities'
-        return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, ent)} owner_bank WHERE owner_bank.id={alias}.entity_id_1 AND owner_bank.bank_id={bank})'
+        owner_tbl, fk_col = ('memory_units', 'unit_id') if self.name == 'unit_entities' else ('entities', 'entity_id_1')
+        return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, _prefixed_name(self.source_prefix, owner_tbl))} owner_bank WHERE owner_bank.id={alias}.{fk_col} AND owner_bank.bank_id={bank})'
 
 
 async def catalog(conn: Any, schema: str, prefix: str, *, source_prefix: str | None = None) -> dict[str, Table]:
@@ -176,9 +185,16 @@ class Promotion:
     def _source_prefix_key(self) -> str:
         return self.source_prefix or ''
 
+    def _active_route_filter(self, alias: str = 'r') -> str:
+        src_filter = quote_literal(self._source_prefix_key())
+        return (
+            f"{alias}.backend IN ('shared','pooled') "
+            f"AND COALESCE({alias}.promotion_source_prefix, COALESCE({alias}.table_prefix, ''))={src_filter} "
+            f"AND {alias}.migration_state IN ('preparing','backfilling','catching_up','cutting_over')"
+        )
+
     def _capture_function(self, table_name: str) -> str:
-        suffix = f'{self.schema}_{self.source_prefix}_{table_name}' if self.source_prefix else f'{self.schema}_{table_name}'
-        return fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', suffix))
+        return fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', f'{self.schema}_{_prefixed_name(self.source_prefix, table_name)}'))
 
     async def validate(self) -> str:
         await self.store._ensure_core_backend()
@@ -269,14 +285,13 @@ class Promotion:
         for t in self.tables.values():
             for fk in t.fks:
                 parent = self.tables[fk['ref_table']]
-                join = ' AND '.join(f's.{quote_ident(a)}=p.{quote_ident(b)}' for a,b in zip(fk['local_cols'],fk['ref_cols'],strict=True))
                 if await conn.fetchval(f'''SELECT EXISTS(SELECT 1 FROM {t.relation()} s
-                    JOIN {parent.relation()} p ON {join} WHERE {t.predicate()} AND NOT ({parent.predicate('p')}))''', self.bank):
+                    JOIN {parent.relation()} p ON {_fk_join(fk, 's', 'p')} WHERE {t.predicate()} AND NOT ({parent.predicate('p')}))''', self.bank):
                     raise ValueError(f'Cross-bank foreign key in {t.name} cannot be isolated')
         mu_rel = (
             self.tables['memory_units'].relation()
             if 'memory_units' in self.tables
-            else fq_ident(self.schema, f'{self.source_prefix}_memory_units' if self.source_prefix else 'memory_units')
+            else fq_ident(self.schema, _prefixed_name(self.source_prefix, 'memory_units'))
         )
         if await conn.fetchval('''SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass
             AND tgname='hindsight_reembed' AND NOT tgisinternal)''', mu_rel):
@@ -554,17 +569,14 @@ class Promotion:
         return function
 
     def emit(self, table: Table, alias: str, bank_expr: str, op: str) -> str:
-        src_filter = quote_literal(self._source_prefix_key())
         return f'''INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
             SELECT TG_TABLE_SCHEMA,r.bank_id,r.attempt_id,'{table.name}','{op}',{table.key(alias)}
             FROM {ROUTES_TABLE} r WHERE r.tenant_schema=TG_TABLE_SCHEMA AND r.bank_id={bank_expr}
-              AND r.backend IN ('shared','pooled')
-              AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter}
-              AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over');'''
+              AND {self._active_route_filter('r')};'''
 
     def _indirect_emit_lines(self, t: Table, alias: str, active_array: str | None) -> list[str]:
         parent_base, col = ('memory_units', 'unit_id') if t.name == 'unit_entities' else ('entities', 'entity_id_1')
-        parent_rel = fq_ident(self.schema, f'{self.source_prefix}_{parent_base}' if self.source_prefix else parent_base)
+        parent_rel = fq_ident(self.schema, _prefixed_name(self.source_prefix, parent_base))
         op = 'D' if alias == 'OLD' else 'U'
         src_filter = quote_literal(self._source_prefix_key())
         parent_lookup = f'(SELECT p.bank_id FROM {parent_rel} p WHERE p.id={alias}.{col})'
@@ -604,7 +616,6 @@ class Promotion:
             if active_banks
             else None
         )
-        src_filter = quote_literal(self._source_prefix_key())
         lines: list[str] = []
         if t.direct and active_array:
             lines.append(
@@ -627,15 +638,12 @@ class Promotion:
                     for fk in child.fks:
                         if fk['ref_table'] != t.name:
                             continue
-                        predicate = ' AND '.join(f'c.{quote_ident(a)}=OLD.{quote_ident(b)}' for a, b in zip(fk['local_cols'], fk['ref_cols'], strict=True))
                         changed = ' OR '.join(f'OLD.{quote_ident(c)} IS DISTINCT FROM NEW.{quote_ident(c)}' for c in set(fk['ref_cols']) | {'bank_id'})
                         lines.append(f'''IF TG_OP='DELETE' OR ({changed}) THEN
                           INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
                           SELECT TG_TABLE_SCHEMA,r.bank_id,r.attempt_id,'{child.name}','D',{child.key('c')}
                           FROM {child.relation()} c JOIN {ROUTES_TABLE} r ON r.tenant_schema=TG_TABLE_SCHEMA
-                          AND r.bank_id=OLD.bank_id AND r.backend IN ('shared','pooled')
-                          AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter}
-                          AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over') WHERE {predicate};
+                          AND r.bank_id=OLD.bank_id AND {self._active_route_filter('r')} WHERE {_fk_join(fk, 'c', 'OLD')};
                           END IF;''')
             lines.append('END IF;')
         return '\n'.join(lines) + "\nIF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;"
@@ -727,10 +735,7 @@ class Promotion:
 
     async def _verify_reconciled(self, conn: Any, keys: dict[str, set[str]]) -> None:
         for t in self.tables.values():
-            if not keys[t.name]:
-                continue
-            arg = '[' + ','.join(keys[t.name]) + ']'
-            if await self._page_has_mismatch(conn, t, arg):
+            if keys[t.name] and await self._page_has_mismatch(conn, t, _json_array(keys[t.name])):
                 raise RuntimeError(f'Reconciliation validation failed: {t.name}')
 
     async def reconcile(self, conn: Any, dirty: dict[str, list]) -> None:
@@ -744,13 +749,12 @@ class Promotion:
             for name,t in self.tables.items():
                 if not keys[name]:
                     continue
-                arg = '['+','.join(keys[name])+']'
+                arg = _json_array(keys[name])
                 for fk in t.fks:
                     p = self.tables[fk['ref_table']]
-                    join = ' AND '.join(f's.{quote_ident(a)}=p.{quote_ident(b)}' for a,b in zip(fk['local_cols'],fk['ref_cols'],strict=True))
                     found = await conn.fetch(
                         f'SELECT DISTINCT {p.key("p")} pk FROM {t.relation()} s '
-                        f'JOIN {p.relation()} p ON {join} '
+                        f'JOIN {p.relation()} p ON {_fk_join(fk, "s", "p")} '
                         f'WHERE {t.match("s","$1")} AND {t.predicate("s","$2")} '
                         f'AND NOT EXISTS (SELECT 1 FROM {p.relation(True)} tp WHERE {p.same_key("tp","p")})',
                         arg,
@@ -768,13 +772,15 @@ class Promotion:
         # Delete source-absent children before parents; upsert present parents before children.
         for t in reversed(list(self.tables.values())):
             if keys[t.name]:
-                arg = '['+','.join(keys[t.name])+']'
-                await conn.execute(f'''DELETE FROM {t.relation(True)} s WHERE {t.match('s','$1')}
-                    AND NOT EXISTS(SELECT 1 FROM {t.relation()} p WHERE {t.same_key('p','s')} AND {t.predicate('p','$2')})''',arg,self.bank)
+                await conn.execute(
+                    f'''DELETE FROM {t.relation(True)} s WHERE {t.match('s','$1')}
+                    AND NOT EXISTS(SELECT 1 FROM {t.relation()} p WHERE {t.same_key('p','s')} AND {t.predicate('p','$2')})''',
+                    _json_array(keys[t.name]), self.bank,
+                )
         for t in self.tables.values():
             if not keys[t.name]:
                 continue
-            arg = '['+','.join(keys[t.name])+']'
+            arg = _json_array(keys[t.name])
             columns = ','.join(quote_ident(c) for c in t.columns)
             pk = ','.join('('+e+')' for e in t.index_keys)
             updates = ','.join(f'{quote_ident(c)}=EXCLUDED.{quote_ident(c)}' for c in t.columns if c not in t.pk)
@@ -1435,6 +1441,10 @@ class PromotionWorker:
         """Filter tenant schemas via lock-free O(1) catalog/stats & route metadata before probing banks/memory_units."""
         if not schemas:
             return []
+        active_routes_sql = (
+            f"SELECT DISTINCT tenant_schema FROM {ROUTES_TABLE} "
+            "WHERE tenant_schema = ANY($1::text[]) AND (policy = 'pinned_sharded' OR migration_state <> 'idle')"
+        )
         if config.mode == 'auto' and config.promote_min_rows > 0:
             # Tiny thresholds (e.g. tests with promote_min_rows=1) have no safe stats-lag margin
             # against PostgreSQL's async pgstat flush window, so scan candidate schemas directly.
@@ -1459,10 +1469,7 @@ class PromotionWorker:
                               OR c.relpages::bigint * current_setting('block_size')::bigint >= $3
                           )
                         UNION
-                        SELECT DISTINCT tenant_schema
-                        FROM {ROUTES_TABLE}
-                        WHERE tenant_schema = ANY($1::text[])
-                          AND (policy = 'pinned_sharded' OR migration_state <> 'idle')
+                        {active_routes_sql}
                     ) active
                     ORDER BY tenant_schema''',
                 schemas,
@@ -1470,14 +1477,7 @@ class PromotionWorker:
                 byte_floor,
             )
         else:
-            rows = await conn.fetch(
-                f'''SELECT DISTINCT tenant_schema
-                    FROM {ROUTES_TABLE}
-                    WHERE tenant_schema = ANY($1::text[])
-                      AND (policy = 'pinned_sharded' OR migration_state <> 'idle')
-                    ORDER BY tenant_schema''',
-                schemas,
-            )
+            rows = await conn.fetch(f'{active_routes_sql} ORDER BY tenant_schema', schemas)
         return [str(r['tenant_schema']) for r in rows]
 
     def _record_below_threshold(self, key: tuple[str, str], now_mono: float) -> None:

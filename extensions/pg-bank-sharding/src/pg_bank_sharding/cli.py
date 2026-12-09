@@ -68,7 +68,7 @@ from pg_bank_sharding.ddl import (
     bucket_advisory_lock,
     get_column_vector_dimension,
     is_shard_reembed_active,
-    provision_pool_tables,
+    seal_and_provision_next_pool,
     table_exists,
 )
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
@@ -79,7 +79,6 @@ from pg_bank_sharding.router import (
     RouteStore,
     ShardingConfig,
     StorageBucket,
-    fetch_core_alembic_revisions,
     fq_ident,
     run_ignoring_missing_table,
 )
@@ -1259,22 +1258,10 @@ async def _run_seal_pool(config: HindsightConfig, schema: str) -> dict[str, Any]
                             cap["total"],
                             cfg.max_sharded_banks,
                         )
-                    next_prefix = await route_store.next_pool_prefix(conn, schema)
                     target_dim = await get_column_vector_dimension(conn, schema, "memory_units")
-                    revs = await fetch_core_alembic_revisions(conn, schema)
-                    core_rev = ",".join(revs) if revs else None
-                    initial_shard_ver = await route_store._resolve_initial_shard_version(conn, schema)
-
-                    async with conn.transaction():
-                        await provision_pool_tables(conn, schema, next_prefix, embedding_dimension=target_dim)
-                        opened = await route_store.seal_and_open_pool(
-                            conn,
-                            schema,
-                            current_prefix=bucket.table_prefix,
-                            next_prefix=next_prefix,
-                            shard_schema_version=initial_shard_ver,
-                            core_revision=core_rev,
-                        )
+                    opened, _ = await seal_and_provision_next_pool(
+                        conn, route_store, schema, bucket.table_prefix, embedding_dimension=target_dim
+                    )
         return {
             "tenant_schema": schema,
             "sealed_prefix": bucket.table_prefix,

@@ -31,10 +31,6 @@ from pg_bank_sharding._vector_indexes import (
 from pg_bank_sharding.router import fq_ident, quote_ident
 
 _active_shard_prefix: ContextVar[str | None] = ContextVar("omh_pg_bank_sharding_active_prefix", default=None)
-_active_route_ctx: ContextVar[tuple[str, str, str | None] | None] = ContextVar(
-    "omh_pg_bank_sharding_active_route_ctx",
-    default=None,
-)
 
 _REQUIRED_PG_HOLDOUT_MODULES = ("entity_resolver", "links", "recall", "link_expansion")
 _install_lock = threading.Lock()
@@ -56,35 +52,20 @@ def get_active_shard_prefix() -> str | None:
     return _active_shard_prefix.get()
 
 
-def get_active_route_ctx() -> tuple[str, str, str | None] | None:
-    """Return ``(schema, bank_id, prefix)`` for the active routed bank call, or None."""
-    return _active_route_ctx.get()
-
-
-@contextmanager
-def _scope_vars(prefix: str | None, route_ctx: tuple[str, str, str | None] | None) -> Iterator[None]:
-    p_tok = _active_shard_prefix.set(prefix or None)
-    r_tok = _active_route_ctx.set(route_ctx)
-    try:
-        yield
-    finally:
-        _active_route_ctx.reset(r_tok)
-        _active_shard_prefix.reset(p_tok)
-
-
 @contextmanager
 def shard_prefix_scope(prefix: str | None) -> Iterator[None]:
     """Scope ``STORE_TABLES`` SQL resolution in the current task to ``prefix``."""
-    with _scope_vars(prefix, None):
+    tok = _active_shard_prefix.set(prefix or None)
+    try:
         yield
+    finally:
+        _active_shard_prefix.reset(tok)
 
 
-@contextmanager
-def shard_route_scope(schema: str, bank_id: str, prefix: str | None) -> Iterator[None]:
+def shard_route_scope(schema: str, bank_id: str, prefix: str | None) -> Any:
     """Scope ``STORE_TABLES`` SQL resolution to ``(schema, bank_id, prefix)``."""
-    normalized = prefix or None
-    with _scope_vars(normalized, (schema, bank_id, normalized)):
-        yield
+    del schema, bank_id
+    return shard_prefix_scope(prefix)
 
 
 @functools.wraps(_orig_fq_store_table)
@@ -308,25 +289,17 @@ def _verify_module_rebindings(pg_mods: dict[str, ModuleType]) -> None:
                 f"Seam contract violation: pg.{mod_name}.fq_table was not rebound to sharded resolver"
             )
 
-    for mod, attr, expected, label in (
-        (_schema_mod, "fq_store_table", _sharded_fq_store_table, "schema.fq_store_table"),
-        (_schema_mod, "fq_store_table_explicit", _sharded_fq_store_table_explicit, "schema.fq_store_table_explicit"),
-        (_postgres_mod, "fq_store_table", _sharded_fq_store_table, "postgres.fq_store_table"),
-        (_postgres_mod, "fq_store_table_explicit", _sharded_fq_store_table_explicit, "postgres.fq_store_table_explicit"),
-        (_bm25_mod, "build_bm25_query_text", _sharded_build_bm25_query_text, "bm25_term_selection.build_bm25_query_text"),
-        (
-            _bm25_mod,
-            "select_selective_bm25_tokens",
-            _sharded_select_selective_bm25_tokens,
-            "bm25_term_selection.select_selective_bm25_tokens",
-        ),
-        (pg_mods["recall"], "build_bm25_query_text", _sharded_build_bm25_query_text, "pg.recall.build_bm25_query_text"),
-        (_vih_mod, "plan_bank_vector_indexes", _sharded_plan_bank_vector_indexes, "vector_index_health.plan_bank_vector_indexes"),
-        (_vih_mod, "apply_bank_index_plan", _sharded_apply_bank_index_plan, "vector_index_health.apply_bank_index_plan"),
-        (_vih_mod, "drop_orphaned_bank_indexes", _sharded_drop_orphaned_bank_indexes, "vector_index_health.drop_orphaned_bank_indexes"),
+    for mod, attrs in (
+        (_schema_mod, ("fq_store_table", "fq_store_table_explicit")),
+        (_postgres_mod, ("fq_store_table", "fq_store_table_explicit")),
+        (_bm25_mod, ("build_bm25_query_text", "select_selective_bm25_tokens")),
+        (pg_mods["recall"], ("build_bm25_query_text",)),
+        (_vih_mod, ("plan_bank_vector_indexes", "apply_bank_index_plan", "drop_orphaned_bank_indexes")),
     ):
-        if getattr(mod, attr, None) is not expected:
-            raise RuntimeError(f"Seam contract violation: {label} is not bound")
+        expected_by_name = {orig.__name__: sharded for orig, sharded in _SEAM_PAIRS}
+        for attr in attrs:
+            if getattr(mod, attr, None) is not expected_by_name[attr]:
+                raise RuntimeError(f"Seam contract violation: {mod.__name__}.{attr} is not bound")
 
 
 def _verify_original_signatures() -> None:

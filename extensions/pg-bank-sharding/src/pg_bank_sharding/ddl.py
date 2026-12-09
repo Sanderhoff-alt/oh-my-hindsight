@@ -20,7 +20,14 @@ from hindsight_api._vector_index import (
 )
 from hindsight_api.config import get_config
 
-from pg_bank_sharding.router import BankRoute, fq_ident, quote_ident
+from pg_bank_sharding.router import (
+    BankRoute,
+    RouteStore,
+    StorageBucket,
+    fetch_core_alembic_revisions,
+    fq_ident,
+    quote_ident,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -887,6 +894,41 @@ async def provision_pool_tables(
         create_full_vector_index=False,
         defer_secondary_indexes=False,
     )
+
+
+async def seal_and_provision_next_pool(
+    conn: asyncpg.Connection,
+    route_store: RouteStore,
+    schema: str,
+    current_prefix: str,
+    *,
+    embedding_dimension: int | None,
+    admit_bank_id: str | None = None,
+) -> tuple[StorageBucket, BankRoute | None]:
+    """Provision the next ``pool_NNNN`` bucket, seal ``current_prefix``, and optionally admit ``admit_bank_id``."""
+    next_prefix = await route_store.next_pool_prefix(conn, schema)
+    revs = await fetch_core_alembic_revisions(conn, schema)
+    core_rev = ",".join(revs) if revs else None
+    initial_shard_ver = await route_store._resolve_initial_shard_version(conn, schema)
+
+    async with conn.transaction():
+        await provision_pool_tables(conn, schema, next_prefix, embedding_dimension=embedding_dimension)
+        opened = await route_store.seal_and_open_pool(
+            conn,
+            schema,
+            current_prefix=current_prefix,
+            next_prefix=next_prefix,
+            shard_schema_version=initial_shard_ver,
+            core_revision=core_rev,
+        )
+        route = (
+            await route_store.insert_pooled_route(conn, schema, admit_bank_id, next_prefix)
+            if admit_bank_id is not None
+            else None
+        )
+    if route is not None:
+        route_store._record_known_backend(route)
+    return opened, route
 
 
 async def drop_bank_tables(conn: asyncpg.Connection, tenant_schema: str, table_prefix: str) -> None:
