@@ -7,9 +7,6 @@ import pytest
 from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.db.postgresql import PostgreSQLBackend
 from hindsight_api.engine.memories import get_memories, set_memories
-from hindsight_api.engine.memory_engine import MemoryEngine
-from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
-from hindsight_api.engine.task_backend import SyncTaskBackend
 from hindsight_api.pg0 import EmbeddedPostgres
 from hindsight_ext_composite import OmhLifecycleBridgeHttpExtension
 
@@ -18,7 +15,7 @@ from pg_bank_sharding.memories import ShardedPostgresMemories
 from pg_bank_sharding.promotion import Promotion, PromotionWorker
 from pg_bank_sharding.router import ROUTES_TABLE
 
-from conftest import FakeCrossEncoder, FakeEmbeddings
+from conftest import make_mock_engine
 
 
 async def test_lazy_cold_native_startup_passive_until_backend_and_metadata(monkeypatch):
@@ -84,19 +81,7 @@ async def test_lazy_cold_native_startup_passive_until_backend_and_metadata(monke
     monkeypatch.setattr(OmhLifecycleBridgeHttpExtension, "_prepare_runtime", prepare)
     # The queue controls tick boundaries; no elapsed boot delay controls readiness.
     monkeypatch.setattr("pg_bank_sharding.promotion.WORKER_TICK_INTERVAL", 0)
-    mem = MemoryEngine(
-        db_url=f"pg0://{name}",
-        memory_llm_provider="mock",
-        memory_llm_api_key="",
-        memory_llm_model="mock",
-        embeddings=FakeEmbeddings(),
-        cross_encoder=FakeCrossEncoder(),
-        query_analyzer=DateparserQueryAnalyzer(),
-        pool_min_size=1,
-        pool_max_size=6,
-        task_backend=SyncTaskBackend(),
-        run_migrations=True,
-    )
+    mem = make_mock_engine(f"pg0://{name}", run_migrations=True)
     bridge = OmhLifecycleBridgeHttpExtension(
         {"enabled_extensions": MANIFEST.id}, manifests={MANIFEST.id: MANIFEST}
     )

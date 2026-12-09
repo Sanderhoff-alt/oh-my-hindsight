@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import asyncpg
 import pytest
-from _omh_sharding_conftest import col_names, migrate_core_and_ext, pg_conn, temp_db
+from _omh_sharding_conftest import SqlSpyConn, col_names, migrate_core_and_ext, pg_conn, route_store, temp_db
 from hindsight_api.config import HindsightConfig, clear_config_cache
 from hindsight_api.engine.retain.types import embedding_to_pgvector
 from hindsight_api.migrations import run_migrations_for_schemas
@@ -28,7 +28,7 @@ from pg_bank_sharding.ddl import (
     shard_tables_and_vector_index_ready,
 )
 from pg_bank_sharding.manifest import MANIFEST
-from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, RouteStore, ShardingConfig, fq_ident
+from pg_bank_sharding.router import ROUTES_TABLE, BankRoute, fq_ident
 from pg_bank_sharding.upgrade import (
     reconcile_schema_templates_and_shards,
     reconcile_shard_vector_indexes,
@@ -53,8 +53,7 @@ def test_safe_prefixed_ident_respects_63_byte_limit() -> None:
 
 async def test_provision_concurrency_fks_cascade_and_drop(pg_db_url: str) -> None:
     await migrate_core_and_ext(pg_db_url, dim=384, store_owned=True)
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store:
         async with pg_conn(pg_db_url) as conn1, pg_conn(pg_db_url) as conn2:
             route = await store.ensure_route(conn1, "public", "bank_ddl_1")
             assert route.is_sharded and route.table_prefix is not None
@@ -126,8 +125,6 @@ async def test_provision_concurrency_fks_cascade_and_drop(pg_db_url: str) -> Non
             await drop_bank_tables(conn1, "public", prefix)
             await store.delete_route(conn1, "public", bank_id)
             assert await list_shard_tables_for_prefix(conn1, "public", prefix) == []
-    finally:
-        store.close()
 
 
 async def test_non_default_embedding_dimension_and_template_diff_upgrade(
@@ -143,8 +140,7 @@ async def test_non_default_embedding_dimension_and_template_diff_upgrade(
     await run_migrations_and_sync(ctx, MANIFEST)
     assert await _async_dim(pg_db_url, "public", "memory_units") == 768
 
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store:
         async with pg_conn(pg_db_url) as conn:
             assert await conn.fetchval(
                 "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'mental_models' AND indexname LIKE 'idx_mental_models_embedding_%'"
@@ -199,8 +195,6 @@ async def test_non_default_embedding_dimension_and_template_diff_upgrade(
                 "JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_class ci ON ci.oid = ix.indexrelid "
                 "JOIN pg_am am ON am.oid = ci.relam WHERE n.nspname = 'public' AND t.relname = 'mental_models' AND am.amname = 'hnsw'"
             ) == 1
-    finally:
-        store.close()
 
 
 async def test_run_migrations_and_sync_with_separate_routing_db_and_tenant_ext(
@@ -255,12 +249,9 @@ async def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_v
         assert "embedding_next" in await col_names(conn, "bank_reembed1_memory_units")
         await conn.execute('ALTER TABLE "public"."bank_reembed1_memory_units" DROP COLUMN embedding_next')
 
-        populated_router = RouteStore(ShardingConfig(mode="all_new"))
-        try:
+        with route_store("all_new") as populated_router:
             pop_route = await populated_router.ensure_route(conn, "public", "populated-384-bank")
             empty_route = await populated_router.ensure_route(conn, "public", "empty-384-bank")
-        finally:
-            populated_router.close()
         await provision_bank_tables(conn, pop_route, embedding_dimension=384)
         await provision_bank_tables(conn, empty_route, embedding_dimension=384)
         await conn.execute(
@@ -276,11 +267,8 @@ async def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_v
         await conn.execute('DROP INDEX IF EXISTS "public"."hindsight_reembed_todo_test"')
         await conn.execute('ALTER TABLE "public"."memory_units" DROP COLUMN IF EXISTS embedding_next')
         await conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING', "shared-eager-bank")
-        shared_router = RouteStore(ShardingConfig(mode="none"))
-        try:
+        with route_store("none") as shared_router:
             await shared_router.ensure_route(conn, "public", "shared-eager-bank")
-        finally:
-            shared_router.close()
 
         await reconcile_schema_templates_and_shards(conn, schemas=["public"], embedding_dimension=768)
         assert await get_column_vector_dimension(conn, "public", "memory_units") == 768
@@ -335,8 +323,7 @@ async def test_shard_text_search_extension_reconcile_parity(
         assert _infer_text_search_extension(col, am, is_pg_search=is_pg_search) == expected
 
     await migrate_core_and_ext(pg_db_url, dim=384)
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store:
         async with pg_conn(pg_db_url) as conn:
             empty_route = await store.ensure_route(conn, "public", "fts-empty-bank")
             pop_route = await store.ensure_route(conn, "public", "fts-pop-bank")
@@ -411,71 +398,56 @@ async def test_shard_text_search_extension_reconcile_parity(
                 await ensure_shard_text_search_reconciled(
                     _PgTextSearchConn(conn), "public", pop_route.table_prefix, bank_id="fts-pop-bank", text_search_extension="pg_search"  # type: ignore[arg-type]
                 )
-    finally:
-        store.close()
 
 
 async def test_scann_deferred_index_stays_off_write_path_and_reconciles_concurrently(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await migrate_core_and_ext(pg_db_url, dim=384)
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
-        async with pg_conn(pg_db_url) as conn:
-            route = await store.ensure_route(conn, "public", "scann-bank-1")
-            route2 = await store.ensure_route(conn, "public", "scann-bank-2")
-            assert route.table_prefix and route2.table_prefix
+    with route_store("all_new") as store:
+        try:
+            async with pg_conn(pg_db_url) as conn:
+                route = await store.ensure_route(conn, "public", "scann-bank-1")
+                route2 = await store.ensure_route(conn, "public", "scann-bank-2")
+                assert route.table_prefix and route2.table_prefix
 
-            async def _fake_detect(*_a, **_kw) -> str:
-                return "scann"
+                async def _fake_detect(*_a, **_kw) -> str:
+                    return "scann"
 
-            for mod in ("pg_bank_sharding.ddl", "pg_bank_sharding.upgrade"):
-                monkeypatch.setattr(f"{mod}.detect_vector_extension_async", _fake_detect)
-                monkeypatch.setattr(f"{mod}.minimum_rows_for_index", lambda _ext: 2)
-            monkeypatch.setattr("pg_bank_sharding.ddl.should_defer_index_creation", lambda _ext, n: n < 2)
-            monkeypatch.setattr("pg_bank_sharding.ddl.index_using_clause", lambda _ext: "USING hnsw (embedding vector_cosine_ops)")
-            monkeypatch.setattr("pg_bank_sharding.ddl.index_type_keyword", lambda _ext: "scann")
+                for mod in ("pg_bank_sharding.ddl", "pg_bank_sharding.upgrade"):
+                    monkeypatch.setattr(f"{mod}.detect_vector_extension_async", _fake_detect)
+                    monkeypatch.setattr(f"{mod}.minimum_rows_for_index", lambda _ext: 2)
+                monkeypatch.setattr("pg_bank_sharding.ddl.should_defer_index_creation", lambda _ext, n: n < 2)
+                monkeypatch.setattr("pg_bank_sharding.ddl.index_using_clause", lambda _ext: "USING hnsw (embedding vector_cosine_ops)")
+                monkeypatch.setattr("pg_bank_sharding.ddl.index_type_keyword", lambda _ext: "scann")
 
-            await provision_bank_tables(conn, route, embedding_dimension=384, vector_extension="scann")
-            await provision_bank_tables(conn, route2, embedding_dimension=384, vector_extension="scann")
-            assert await ensure_shard_vector_index(conn, "public", route.table_prefix, vector_extension="scann") is False
-            assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], vector_extension="scann") == 2
-            assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], vector_extension="scann") == 0
+                await provision_bank_tables(conn, route, embedding_dimension=384, vector_extension="scann")
+                await provision_bank_tables(conn, route2, embedding_dimension=384, vector_extension="scann")
+                assert await ensure_shard_vector_index(conn, "public", route.table_prefix, vector_extension="scann") is False
+                assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], vector_extension="scann") == 2
+                assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], vector_extension="scann") == 0
 
-            for i in range(2):
-                await conn.execute(
-                    f'INSERT INTO "public"."{route.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) VALUES ($1, \'scann-bank-1\', $2, \'world\', $3)',
-                    uuid.uuid4(), f"row {i}", embedding_to_pgvector([0.05] * 384),
+                for i in range(2):
+                    await conn.execute(
+                        f'INSERT INTO "public"."{route.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) VALUES ($1, \'scann-bank-1\', $2, \'world\', $3)',
+                        uuid.uuid4(), f"row {i}", embedding_to_pgvector([0.05] * 384),
+                    )
+
+                assert await shard_tables_and_vector_index_ready(conn, "public", route.table_prefix, expected_dimension=384) is True
+                spy = SqlSpyConn(conn)
+                reconciled = await reconcile_schema_templates_and_shards(
+                    spy, route_conn=conn, schemas=["public"], vector_extension="scann"  # type: ignore[arg-type]
                 )
+                assert reconciled == 1 and any("CREATE INDEX CONCURRENTLY" in q for q in spy.sqls)
 
-            assert await shard_tables_and_vector_index_ready(conn, "public", route.table_prefix, expected_dimension=384) is True
-            executed_sql: list[str] = []
-
-            class _SpyConn:
-                def __init__(self, inner: asyncpg.Connection) -> None:
-                    self._inner = inner
-
-                async def execute(self, query: str, *args, **kwargs):
-                    executed_sql.append(query)
-                    return await self._inner.execute(query, *args, **kwargs)
-
-                def __getattr__(self, name: str):
-                    return getattr(self._inner, name)
-
-            reconciled = await reconcile_schema_templates_and_shards(
-                _SpyConn(conn), route_conn=conn, schemas=["public"], vector_extension="scann"  # type: ignore[arg-type]
-            )
-            assert reconciled == 1 and any("CREATE INDEX CONCURRENTLY" in q for q in executed_sql)
-
-            for i in range(2):
-                await conn.execute(
-                    f'INSERT INTO "public"."{route2.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) VALUES ($1, \'scann-bank-2\', $2, \'world\', $3)',
-                    uuid.uuid4(), f"row2 {i}", embedding_to_pgvector([0.07] * 384),
-                )
-            monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+                for i in range(2):
+                    await conn.execute(
+                        f'INSERT INTO "public"."{route2.table_prefix}_memory_units" (id, bank_id, text, fact_type, embedding) VALUES ($1, \'scann-bank-2\', $2, \'world\', $3)',
+                        uuid.uuid4(), f"row2 {i}", embedding_to_pgvector([0.07] * 384),
+                    )
+                monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+                clear_config_cache()
+                assert await _run_cli_repair_vector_indexes(HindsightConfig.from_env(), schema="public") == 1
+                assert await reconcile_shard_vector_indexes(conn, schemas=["public"], vector_extension="scann") == 0
+        finally:
             clear_config_cache()
-            assert await _run_cli_repair_vector_indexes(HindsightConfig.from_env(), schema="public") == 1
-            assert await reconcile_shard_vector_indexes(conn, schemas=["public"], vector_extension="scann") == 0
-    finally:
-        clear_config_cache()
-        store.close()

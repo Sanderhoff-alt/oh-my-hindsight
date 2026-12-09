@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from _omh_sharding_conftest import pg_conn
+from _omh_sharding_conftest import pg_conn, route_store
 from hindsight_ext_composite.migrations import run_extension_migrations
 
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.router import (
     BankRoute,
-    RouteStore,
     ShardingConfig,
     make_table_resolver,
 )
@@ -86,8 +85,7 @@ async def test_route_store_lifecycle_legacy_isolation_and_open_tx_safety(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. Worker degradation check before extension migration runs (including inside open PG transactions)
-    store_unmigrated = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store_unmigrated:
         async with pg_conn(pg_db_url) as conn:
             assert await store_unmigrated.get_route(conn, "public", "any_bank") is None
             assert await store_unmigrated.get_routes_many(conn, "public", ["any_bank"]) == {}
@@ -99,8 +97,6 @@ async def test_route_store_lifecycle_legacy_isolation_and_open_tx_safety(
                 await store_unmigrated.delete_route(conn, "public", "any_bank")
                 await store_unmigrated.delete_shared_route(conn, "public", "any_bank")
                 assert await conn.fetchval("SELECT 1") == 1
-    finally:
-        store_unmigrated.close()
 
     # 2. Run isolated Alembic migration for _omh_pg_bank_sharding.bank_storage_routes
     version_table = await run_extension_migrations(
@@ -108,9 +104,7 @@ async def test_route_store_lifecycle_legacy_isolation_and_open_tx_safety(
     )
     assert version_table == "alembic_version_ext_pg_bank_sharding"
 
-    store_a = RouteStore(ShardingConfig(mode="all_new"))
-    store_b = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store_a, route_store("all_new") as store_b:
         async with pg_conn(pg_db_url) as conn:
             for schema in ("tenant_a", "tenant_b"):
                 await conn.execute(f'CREATE SCHEMA "{schema}"')
@@ -130,11 +124,8 @@ async def test_route_store_lifecycle_legacy_isolation_and_open_tx_safety(
             assert store_a.known_backend("tenant_a", "shared_name") == "sharded"
 
             # Policy flip to 'none' does not re-route committed sharded bank
-            store_none = RouteStore(ShardingConfig(mode="none"))
-            try:
+            with route_store("none") as store_none:
                 assert await store_none.ensure_route(conn, "tenant_a", "shared_name") == route_a
-            finally:
-                store_none.close()
 
             # Prefix collision retry
             tokens = iter([route_a.table_prefix.removeprefix("bank_"), "cafebabe"])
@@ -187,16 +178,10 @@ async def test_route_store_lifecycle_legacy_isolation_and_open_tx_safety(
             assert await store_a.get_route_or_tombstone(conn, "tenant_a", "shared_name") == (route_a, False)
 
             # delete_shared_route removes committed 'shared' row for clean re-routing
-            store_none_tmp = RouteStore(ShardingConfig(mode="none"))
-            try:
+            with route_store("none") as store_none_tmp:
                 shared_reusable = await store_none_tmp.ensure_route(conn, "tenant_a", "reusable_shared", in_core_banks=False)
                 assert shared_reusable.backend == "shared"
-            finally:
-                store_none_tmp.close()
 
             await store_b.delete_shared_route(conn, "tenant_a", "reusable_shared")
             resharded = await store_b.ensure_route(conn, "tenant_a", "reusable_shared", in_core_banks=False)
             assert resharded.is_sharded and resharded.table_prefix is not None
-    finally:
-        store_a.close()
-        store_b.close()

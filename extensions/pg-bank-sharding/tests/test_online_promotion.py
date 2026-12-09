@@ -7,42 +7,30 @@ import pytest
 from hindsight_api.engine.memories import get_memories
 from hindsight_api.models import RequestContext
 
-from pg_bank_sharding.coordination import FENCE, session_lock
-from pg_bank_sharding.ddl import SHARD_TABLE_ORDER, _advisory_key
+from pg_bank_sharding.coordination import session_lock
+from pg_bank_sharding.ddl import SHARD_TABLE_ORDER
 from pg_bank_sharding.memories import ShardedPostgresMemories
 from pg_bank_sharding.promotion import Promotion, catalog
 from pg_bank_sharding.router import ROUTES_TABLE
-from conftest import managed_engine, migrate_core_and_ext, pg_conn
+from conftest import (
+    assert_fence_blocked,
+    assert_fence_free,
+    assert_promotion_equal as assert_equal,
+    managed_engine,
+    migrate_core_and_ext,
+    pause_promotion_at_copy,
+    pg_conn,
+    prepare_promotion_job as prepare_job,
+    setup_sharding_db,
+)
 
 
 async def seeded(db_url):
     await migrate_core_and_ext(db_url,dim=384)
 
 
-async def assert_equal(conn, job):
-    for t in job.tables.values():
-        cols = ','.join('"'+c+'"' for c in t.columns)
-        assert not await conn.fetchval(f'''SELECT EXISTS((SELECT {cols} FROM {t.relation()} s WHERE {t.predicate()}
-            EXCEPT SELECT {cols} FROM {t.relation(True)}) UNION ALL
-            (SELECT {cols} FROM {t.relation(True)} EXCEPT SELECT {cols} FROM {t.relation()} s WHERE {t.predicate()}))''',job.bank),t.name
-
-
-async def prepare_job(store, conn, bank='promote'):
-    job = Promotion(store)
-    await job.validate()
-    job.bank,job.schema,job.prefix,job.attempt = bank,'public','bank_test26','attempt-test'
-    job.tables = await catalog(conn,'public',job.prefix)
-    await conn.execute(f'''UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$2,attempt_id=$3
-        WHERE bank_id=$1''',bank,job.prefix,job.attempt)
-    await job.preflight(conn)
-    await job.prepare(conn)
-    return job
-
-
 async def test_manual_promotion_native_flows_exact_eight_tables(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         rc = RequestContext(internal=True)
         ids = (await mem.retain_batch_async('promote',[{'content':'Alice builds rockets in Munich. Bob tests valves in Bremen.'}],document_id='doc',request_context=rc))[0]
@@ -77,9 +65,7 @@ async def test_manual_promotion_native_flows_exact_eight_tables(pg_db_url,monkey
 
 
 async def test_late_lower_delta_and_rollback_ack_atomicity(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         rc = RequestContext(internal=True)
         await mem.retain_batch_async('promote',[{'content':'Alice and Bob build rockets.'}],document_id='first',request_context=rc)
@@ -126,28 +112,19 @@ async def test_operation_transaction_and_stream_fences(pg_db_url,monkeypatch):
             async with backend.acquire() as conn:
                 async with conn.transaction():
                     await store.count_memories(conn=conn,fq_table=None,bank_id='promote')
-                    with pytest.raises(TimeoutError):
-                        async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                            pass
-                    async with session_lock(fence,FENCE,_advisory_key('public','other'),budget=.08):
-                        pass
-                async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                    pass
+                    await assert_fence_blocked(fence, 'promote')
+                    await assert_fence_free(fence, 'other', budget=.08)
+                await assert_fence_free(fence, 'promote', budget=.08)
             async with store.operation():
                 async with store._scoped_bank_route('promote'):
                     pass
-                with pytest.raises(TimeoutError):
-                    async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                        pass
+                await assert_fence_blocked(fence, 'promote')
             stream = store.iter_transfer_documents(backend=backend,fq_table=None,bank_id='promote',
                 document_ids=None,include_lifecycle=True,batch_size=1)
             await anext(stream)
-            with pytest.raises(TimeoutError):
-                async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                    pass
+            await assert_fence_blocked(fence, 'promote')
             await stream.aclose()
-            async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                pass
+            await assert_fence_free(fence, 'promote', budget=.08)
             # A stale pre-protection repeatable-read snapshot is rejected explicitly.
             async with backend.acquire() as conn:
                 async with conn._conn.transaction(isolation='repeatable_read'):
@@ -157,9 +134,7 @@ async def test_operation_transaction_and_stream_fences(pg_db_url,monkeypatch):
 
 
 async def test_recovery_before_and_after_publication_and_no_artifact_rejection(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         rc = RequestContext(internal=True)
         await mem.retain_batch_async('promote',[{'content':'Alice builds rockets.'}],document_id='doc',request_context=rc)
@@ -182,9 +157,7 @@ async def test_recovery_before_and_after_publication_and_no_artifact_rejection(p
 
 
 async def test_generated_pk_changes_and_real_entity_cascade(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         await mem.retain_batch_async('promote',[{'content':'Alice and Bob build rockets in Munich.'}],document_id='doc',request_context=RequestContext(internal=True))
         async with pg_conn(pg_db_url) as conn:
@@ -209,9 +182,7 @@ async def test_generated_pk_changes_and_real_entity_cascade(pg_db_url,monkeypatc
 
 
 async def test_native_writers_overlap_backfill_snapshot_and_control_tables_survive(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         rc = RequestContext(internal=True)
         ids = (await mem.retain_batch_async('promote',[{'content':'Alice builds rockets in Munich.'}],document_id='doc',request_context=rc))[0]
@@ -311,9 +282,7 @@ async def test_trigger_ddl_yields_to_unrelated_writer_and_coverage_barrier(pg_db
 
 
 async def test_faults_index_final_tail_and_post_publication_cleanup(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         await mem.retain_batch_async('promote',[{'content':'Alice builds rockets.'}],document_id='doc',request_context=RequestContext(internal=True))
         store = get_memories()
@@ -358,9 +327,7 @@ async def test_cluster_slots_capacity_threshold_samples_and_policy(pg_db_url,mon
     from pg_bank_sharding.promotion import PromotionWorker
     from pg_bank_sharding.cli import _set_policy
     from hindsight_api.config import HindsightConfig
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         rc = RequestContext(internal=True)
         await mem.retain_batch_async('promote',[{'content':'Alice builds rockets.'}],document_id='doc',request_context=rc)
@@ -413,18 +380,14 @@ async def test_direct_buffers_nested_children_and_cancellation_hold_live_lease(p
         async with pg_conn(pg_db_url) as fence:
             await resolver.resolve_entities_batch('promote',[{'text':'DirectBuffered'}],'context',None)
             assert resolver._pending_stats
-            with pytest.raises(TimeoutError):
-                async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                    pass
+            await assert_fence_blocked(fence, 'promote')
             await resolver.flush_pending_stats()
-            async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                pass
+            await assert_fence_free(fence, 'promote', budget=.08)
             await resolver.resolve_entities_batch('promote',[{'text':'DiscardedBuffered'}],'context',None)
             resolver.discard_pending_stats()
             if resolver._release_tasks:
                 await asyncio.gather(*resolver._release_tasks)
-            async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                pass
+            await assert_fence_free(fence, 'promote', budget=.08)
             entered,release = asyncio.Event(),asyncio.Event()
             async def sibling():
                 async with store._scoped_bank_route('promote'):
@@ -440,14 +403,11 @@ async def test_direct_buffers_nested_children_and_cancellation_hold_live_lease(p
             await entered.wait()
             await asyncio.sleep(.02)
             assert not task.done()
-            with pytest.raises(TimeoutError):
-                async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                    pass
+            await assert_fence_blocked(fence, 'promote')
             release.set()
             with pytest.raises(RuntimeError):
                 await task
-            async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                pass
+            await assert_fence_free(fence, 'promote', budget=.08)
             started = asyncio.Event()
             async def cancel_operation():
                 async with store.operation():
@@ -459,25 +419,16 @@ async def test_direct_buffers_nested_children_and_cancellation_hold_live_lease(p
             pending.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await pending
-            async with session_lock(fence,FENCE,_advisory_key('public','promote'),budget=.08):
-                pass
+            await assert_fence_free(fence, 'promote', budget=.08)
 
 
 async def test_cutover_budget_yields_durable_certificate_and_resumes(pg_db_url,monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
     monkeypatch.setattr('pg_bank_sharding.promotion.CUTOVER_BUDGET',.05)
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         await mem.retain_batch_async('promote',[{'content':'Alice builds rockets.'}],document_id='doc',request_context=RequestContext(internal=True))
         store = get_memories()
-        ready,advance = asyncio.Event(),asyncio.Event()
-        original = Promotion.copy_and_verify
-        async def pause(self,conn):
-            await original(self,conn)
-            ready.set()
-            await advance.wait()
-        monkeypatch.setattr(Promotion,'copy_and_verify',pause)
+        ready, advance = pause_promotion_at_copy(monkeypatch, after=True)
         running = asyncio.create_task(Promotion(store).run('promote'))
         await ready.wait()
         stream = store.iter_transfer_documents(backend=await mem._get_backend(),fq_table=None,bank_id='promote',document_ids=None,include_lifecycle=True,batch_size=1)
@@ -498,9 +449,7 @@ async def test_cutover_budget_yields_durable_certificate_and_resumes(pg_db_url,m
 async def test_process_death_releases_cluster_slot_and_recovers(pg_db_url,monkeypatch,published):
     import os
     import sys
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION','false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS','0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url,mode='none') as mem:
         await mem.retain_batch_async('promote',[{'content':'Alice builds rockets.'}],document_id='doc',request_context=RequestContext(internal=True))
         script = '''

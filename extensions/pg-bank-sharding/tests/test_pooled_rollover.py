@@ -11,7 +11,16 @@ import asyncpg
 import pytest
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
-from conftest import FakeEmbeddings, managed_engine, migrate_core_and_ext, pg_conn, temp_db
+from conftest import (
+    FakeEmbeddings,
+    SqlSpyConn,
+    col_names,
+    managed_engine,
+    migrate_core_and_ext,
+    pg_conn,
+    setup_sharding_db,
+    temp_db,
+)
 from hindsight_api._vector_index import index_using_clause
 from hindsight_api.config import HindsightConfig, clear_config_cache
 from hindsight_api.engine.memories import get_memories
@@ -47,6 +56,22 @@ from pg_bank_sharding.router import (
 )
 from pg_bank_sharding.shard_steps import ShardStep
 from pg_bank_sharding.upgrade import reconcile_schema_templates_and_shards
+
+
+async def _bank_partial_index_defs(
+    conn: asyncpg.Connection, table_name: str, bank_id: str, schema: str = "public"
+) -> list[asyncpg.Record]:
+    iid = await conn.fetchval(f"SELECT internal_id FROM {fq_ident(schema, 'banks')} WHERE bank_id = $1", bank_id)
+    suffix = str(iid).replace("-", "")[:16]
+    return await conn.fetch(
+        "SELECT pg_get_indexdef(ix.indexrelid) AS def, ix.indisvalid FROM pg_index ix "
+        "JOIN pg_class ci ON ci.oid = ix.indexrelid JOIN pg_class t ON t.oid = ix.indrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = $1 AND t.relname = $2 AND ci.relname LIKE $3",
+        schema,
+        table_name,
+        f"idx_mu_emb_%_{suffix}",
+    )
 
 
 def _run_ext_alembic(db_url: str, action: str, target: str) -> None:
@@ -567,34 +592,9 @@ async def test_cat6_bucket_grouped_cross_bank_queries_and_no_cross_pool_union(
             )
 
         # Spy on executed SQL to verify zero cross-pool UNION ALL statements
-        executed_sql: list[str] = []
-
-        class _SpyConn:
-            def __init__(self, inner: Any) -> None:
-                self._conn = inner
-
-            def __getattr__(self, name: str) -> Any:
-                return getattr(self._conn, name)
-
-            async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
-                executed_sql.append(query)
-                return await self._conn.fetch(query, *args, **kwargs)
-
-            async def fetchrow(self, query: str, *args: Any, **kwargs: Any) -> Any:
-                executed_sql.append(query)
-                return await self._conn.fetchrow(query, *args, **kwargs)
-
-            async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
-                executed_sql.append(query)
-                return await self._conn.fetchval(query, *args, **kwargs)
-
-            async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
-                executed_sql.append(query)
-                return await self._conn.execute(query, *args, **kwargs)
-
         all_banks = ["b0a", "b0b", "b1a", "b1b", "b2a", "b2b"]
         async with mem._backend.acquire() as raw_conn:
-            spy = _SpyConn(raw_conn)
+            spy = SqlSpyConn(raw_conn)
             listed = await store.list_bank_rows(conn=spy, fq_table=None, where_clause="", params=[])
             listed_by_id = {str(r["bank_id"]): r for r in listed}
             for bid in all_banks:
@@ -628,7 +628,7 @@ async def test_cat6_bucket_grouped_cross_bank_queries_and_no_cross_pool_union(
                     assert chunk_row is not None and chunk_row["bank_id"] == bid
 
         # Assert zero SQL statements combine multiple pool_* tables with UNION ALL
-        for sql in executed_sql:
+        for sql in spy.sqls:
             if "UNION ALL" in sql.upper():
                 assert "pool_" not in sql, f"Cross-pool UNION ALL detected: {sql}"
 
@@ -696,14 +696,7 @@ async def test_cat7_upgrade_reembed_rename_and_cli_commands(
         assert step_calls.count("pool_0001") == 1
         assert step_calls.count("pool_0002") == 1
         for tbl in ("pool_0001_documents", "pool_0002_documents"):
-            cols = {
-                r["column_name"]
-                for r in await conn.fetch(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=$1",
-                    tbl,
-                )
-            }
-            assert {"step_marker", "template_extra"}.issubset(cols)
+            assert {"step_marker", "template_extra"}.issubset(await col_names(conn, tbl))
         # Zero full-table vector index created on pool tables
         assert await _full_vector_index_names_on_table(conn, "public", "pool_0001_memory_units") == []
         assert await _full_vector_index_names_on_table(conn, "public", "pool_0002_memory_units") == []
@@ -739,15 +732,7 @@ async def test_cat7_upgrade_reembed_rename_and_cli_commands(
     async with pg_conn(pg_db_url) as conn:
         row = await conn.fetchrow(f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE bank_id='u1a-renamed'")
         assert (row["backend"], row["table_prefix"]) == ("pooled", "pool_0001")
-        internal_id = await conn.fetchval("SELECT internal_id FROM public.banks WHERE bank_id='u1a-renamed'")
-        suffix = str(internal_id).replace("-", "")[:16]
-        defs = await conn.fetch(
-            "SELECT pg_get_indexdef(ix.indexrelid) AS def FROM pg_index ix "
-            "JOIN pg_class ci ON ci.oid = ix.indexrelid "
-            "JOIN pg_class t ON t.oid = ix.indrelid "
-            "WHERE t.relname = 'pool_0001_memory_units' AND ci.relname LIKE $1",
-            f"idx_mu_emb_%_{suffix}",
-        )
+        defs = await _bank_partial_index_defs(conn, "pool_0001_memory_units", "u1a-renamed")
         assert len(defs) == 3
         assert all("u1a-renamed" in d["def"] for d in defs)
 
@@ -803,11 +788,7 @@ async def test_r1_special_char_bank_id_partial_indexes_and_promotion_cleanup(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify bank_id containing backslash & single quote across pooled partial indexes and Promotion.cleanup()."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    clear_config_cache()
-    await migrate_core_and_ext(pg_db_url, ["public"], dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch, pool_max_banks="1")
 
     special_bank = "corp\\o'brien"
     async with managed_engine(pg_db_url, mode="auto") as mem:
@@ -847,11 +828,7 @@ async def test_r1_delete_bank_during_cleaning_up_purges_pool_leftovers_and_gcs_b
     """Verify delete_bank() mid-cleaning_up purges pool_0001 rows + partial indexes and GCs empty sealed pool."""
     from pg_bank_sharding.promotion import catalog as promo_catalog
 
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    clear_config_cache()
-    await migrate_core_and_ext(pg_db_url, ["public"], dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch, pool_max_banks="1")
 
     async with managed_engine(pg_db_url, mode="auto") as mem:
         rc = RequestContext(internal=True)
@@ -909,11 +886,7 @@ async def test_r1_standalone_upgrade_empty_pool_resize_restores_partial_indexes_
     from hindsight_api.engine.memories import set_memories
     from hindsight_api.engine.memories.postgres import PostgresMemories
 
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    clear_config_cache()
-    await migrate_core_and_ext(pg_db_url, ["public"], dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch, pool_max_banks="1")
 
     async with managed_engine(pg_db_url, mode="auto") as mem:
         rc = RequestContext(internal=True)
@@ -1023,14 +996,7 @@ async def test_r1_reembed_pool_embedding_next_index_and_post_swap_reconcile(
         idxs = await _partial_index_names_on_table(conn, "public", "pool_0001_memory_units")
         assert len(idxs) == 6
         for bid in ("re-p1a", "re-p1-late"):
-            iid = await conn.fetchval("SELECT internal_id FROM public.banks WHERE bank_id = $1", bid)
-            uid = str(iid).replace("-", "")[:16]
-            defs = await conn.fetch(
-                "SELECT pg_get_indexdef(ix.indexrelid) AS def, ix.indisvalid FROM pg_index ix "
-                "JOIN pg_class ci ON ci.oid = ix.indexrelid JOIN pg_class t ON t.oid = ix.indrelid "
-                "WHERE t.relname = 'pool_0001_memory_units' AND ci.relname LIKE $1",
-                f"idx_mu_emb_%_{uid}",
-            )
+            defs = await _bank_partial_index_defs(conn, "pool_0001_memory_units", bid)
             assert len(defs) == 3
             assert all(d["indisvalid"] and "(embedding " in d["def"] for d in defs)
 
@@ -1051,11 +1017,7 @@ async def test_r1_rename_bank_scopes_locks_and_updates_away_from_unrelated_pools
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify rename-bank on a pool_0001 bank does NOT lock or update pool_0002_* tables."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    clear_config_cache()
-    await migrate_core_and_ext(pg_db_url, ["public"], dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch, pool_max_banks="1")
 
     async with managed_engine(pg_db_url, mode="auto") as mem:
         rc = RequestContext(internal=True)
@@ -1076,14 +1038,7 @@ async def test_r1_rename_bank_scopes_locks_and_updates_away_from_unrelated_pools
     async with pg_conn(pg_db_url) as conn:
         assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id='rn-p1-new'") >= 1
         assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id='rn-p1'") == 0
-        iid = await conn.fetchval("SELECT internal_id FROM public.banks WHERE bank_id='rn-p1-new'")
-        uid = str(iid).replace("-", "")[:16]
-        defs = await conn.fetch(
-            "SELECT pg_get_indexdef(ix.indexrelid) AS def FROM pg_index ix "
-            "JOIN pg_class ci ON ci.oid = ix.indexrelid JOIN pg_class t ON t.oid = ix.indrelid "
-            "WHERE t.relname = 'pool_0001_memory_units' AND ci.relname LIKE $1",
-            f"idx_mu_emb_%_{uid}",
-        )
+        defs = await _bank_partial_index_defs(conn, "pool_0001_memory_units", "rn-p1-new")
         assert len(defs) == 3 and all("rn-p1-new" in d["def"] for d in defs)
 
 

@@ -25,12 +25,10 @@ from pg_bank_sharding.promotion import (
     PromotionWorker,
     Table,
     WORKER_TICK_INTERVAL,
-    catalog,
 )
-from pg_bank_sharding.router import ROUTES_TABLE, fq_ident
-from conftest import managed_engine, pg_conn
+from pg_bank_sharding.router import fq_ident
+from conftest import assert_promotion_equal, managed_engine, pg_conn, prepare_promotion_job, setup_sharding_db
 from hindsight_api.engine.memories import get_memories
-from test_online_promotion import assert_equal, seeded
 
 
 def _make_store() -> Any:
@@ -39,6 +37,71 @@ def _make_store() -> Any:
             max_concurrent_migrations=2,
             max_sharded_banks=10,
         )
+    )
+
+
+def _make_job(bank: str = 'bank_a', schema: str = 'public', attempt: str = 'att1') -> Promotion:
+    job = Promotion(_make_store())
+    job.bank, job.schema, job.attempt = bank, schema, attempt
+    return job
+
+
+def _disable_promo_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
+
+
+class _FakeDDLConn:
+    def __init__(
+        self,
+        *,
+        fail_attempts: int = 1,
+        autovac_rows: list[dict[str, Any]] | None = None,
+        cancel_error: Exception | None = None,
+        forbid_transaction: bool = False,
+    ) -> None:
+        self.fail_attempts = fail_attempts
+        self.autovac_rows = autovac_rows or []
+        self.cancel_error = cancel_error
+        self.forbid_transaction = forbid_transaction
+        self.attempts = 0
+        self.executed: list[str] = []
+        self.canceled: list[int] = []
+
+    @asynccontextmanager
+    async def transaction(self):
+        if self.forbid_transaction:
+            raise AssertionError('transactional=False DDL must not open a transaction block')
+        yield
+
+    async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
+        return list(self.autovac_rows)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        if self.cancel_error is not None:
+            raise self.cancel_error
+        if 'pg_cancel_backend' in sql:
+            self.canceled.append(int(args[0]))
+            return True
+        return False
+
+    async def execute(self, sql: str, *_args: Any) -> str:
+        self.executed.append(sql)
+        if sql.startswith(('SET ', 'RESET ')):
+            return 'SET'
+        self.attempts += 1
+        if self.fail_attempts < 0 or self.attempts <= self.fail_attempts:
+            raise asyncpg.LockNotAvailableError('could not obtain lock')
+        return 'OK'
+
+
+async def _capture_fn_src(conn: Any, fn_name: str = 'capture_public_memory_units') -> str:
+    return await conn.fetchval(
+        "SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+        "WHERE n.nspname='_omh_pg_bank_sharding' AND p.proname=$1",
+        fn_name,
     )
 
 
@@ -101,12 +164,8 @@ class _FakeCleanupConn:
 
 
 async def test_cleanup_table_aimd_halves_on_timeout_and_ramps_up_when_fast(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
-    job = Promotion(_make_store())
-    job.bank, job.schema, job.attempt = 'bank_a', 'public', 'att1'
+    _disable_promo_sleep(monkeypatch)
+    job = _make_job()
     saved: list[dict[str, Any]] = []
 
     async def _save(_conn: Any, _state: str | None = None) -> None:
@@ -131,12 +190,8 @@ async def test_cleanup_table_aimd_halves_on_timeout_and_ramps_up_when_fast(monke
 
 
 async def test_cleanup_table_raises_after_min_batch_retries_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
-    job = Promotion(_make_store())
-    job.bank, job.schema, job.attempt = 'bank_a', 'public', 'att1'
+    _disable_promo_sleep(monkeypatch)
+    job = _make_job()
     conn = _FakeCleanupConn(remaining=10, fail_above=0, fail_error=asyncpg.LockNotAvailableError)
 
     with pytest.raises(asyncpg.LockNotAvailableError):
@@ -147,8 +202,7 @@ async def test_cleanup_table_raises_after_min_batch_retries_exhausted(monkeypatc
 
 
 async def test_cleanup_table_skips_already_completed_table() -> None:
-    job = Promotion(_make_store())
-    job.bank, job.schema, job.attempt = 'bank_a', 'public', 'att1'
+    job = _make_job()
     job.progress = {'cleanup': {'memory_units': True}}
     conn = _FakeCleanupConn(remaining=100, fail_above=BATCH_SIZE)
 
@@ -164,26 +218,10 @@ async def test_ddl_retries_beyond_legacy_10_within_budget_and_caps_backoff(monke
         sleeps.append(seconds)
 
     monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _record_sleep)
-    attempts = 0
+    conn = _FakeDDLConn(fail_attempts=12)
+    await Promotion(_make_store()).ddl(conn, 'CREATE TRIGGER omh_promotion_capture ...')
 
-    class _FlakyDDLConn:
-        @asynccontextmanager
-        async def transaction(self):
-            yield
-
-        async def execute(self, sql: str) -> str:
-            nonlocal attempts
-            if sql.startswith('SET LOCAL'):
-                return 'SET'
-            attempts += 1
-            if attempts <= 12:
-                raise asyncpg.LockNotAvailableError('could not obtain lock')
-            return 'CREATE TRIGGER'
-
-    job = Promotion(_make_store())
-    await job.ddl(_FlakyDDLConn(), 'CREATE TRIGGER omh_promotion_capture ...')
-
-    assert attempts == 13
+    assert conn.attempts == 13
     assert len(sleeps) == 12
     assert sleeps[0] < 0.08
     assert max(sleeps) <= 0.21
@@ -202,26 +240,14 @@ async def test_ddl_stops_when_budget_expires(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _advance_sleep)
     monkeypatch.setattr('pg_bank_sharding.promotion.DDL_BUDGET', 0.3)
 
-    class _AlwaysLockedConn:
-        @asynccontextmanager
-        async def transaction(self):
-            yield
-
-        async def execute(self, sql: str) -> str:
-            if sql.startswith('SET LOCAL'):
-                return 'SET'
-            raise asyncpg.LockNotAvailableError('could not obtain lock')
-
-    job = Promotion(_make_store())
     with pytest.raises(asyncpg.LockNotAvailableError):
-        await job.ddl(_AlwaysLockedConn(), 'CREATE TRIGGER omh_promotion_capture ...')
+        await Promotion(_make_store()).ddl(_FakeDDLConn(fail_attempts=-1), 'CREATE TRIGGER omh_promotion_capture ...')
 
     assert now[0] >= 0.3
 
 
 async def test_execute_promotion_uses_short_backoff_on_prepare_ddl_lock_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    job = Promotion(_make_store())
-    job.bank, job.schema = 'bank_a', 'public'
+    job = _make_job()
     aborts: list[tuple[str, int]] = []
 
     async def _fail_prepare(_conn: Any) -> None:
@@ -279,9 +305,7 @@ async def test_concurrent_promotions_update_and_shrink_active_trigger_allowlist(
     pg_db_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION', 'false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS', '0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url, mode='none') as mem:
         rc = RequestContext(internal=True)
         await mem.retain_batch_async('bank_a', [{'content': 'Alpha builds rockets.'}], document_id='da', request_context=rc)
@@ -290,39 +314,14 @@ async def test_concurrent_promotions_update_and_shrink_active_trigger_allowlist(
 
         async with pg_conn(pg_db_url) as conn:
             store = get_memories()
-            job_a = Promotion(store)
-            job_a.bank, job_a.schema, job_a.prefix, job_a.attempt = 'bank_a', 'public', 'bank_conc_a', 'att_a'
-            job_a.tables = await catalog(conn, job_a.schema, job_a.prefix)
-            await conn.execute(
-                f"UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$1,attempt_id=$2 WHERE bank_id='bank_a'",
-                job_a.prefix,
-                job_a.attempt,
-            )
-            await job_a.prepare(conn)
-
-            fn_src = await conn.fetchval(
-                "SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
-                "WHERE n.nspname='_omh_pg_bank_sharding' AND p.proname='capture_public_memory_units'"
-            )
+            job_a = await prepare_promotion_job(store, conn, 'bank_a', prefix='bank_conc_a', attempt='att_a', preflight=False)
+            fn_src = await _capture_fn_src(conn)
             assert "'bank_a'" in fn_src
             assert "'bank_b'" not in fn_src
 
             # Second bank joins concurrently: function allowlist expands without breaking bank_a.
-            job_b = Promotion(store)
-            job_b.bank, job_b.schema, job_b.prefix, job_b.attempt = 'bank_b', 'public', 'bank_conc_b', 'att_b'
-            job_b.tables = await catalog(conn, job_b.schema, job_b.prefix)
-            await conn.execute(
-                f"UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$1,attempt_id=$2 WHERE bank_id='bank_b'",
-                job_b.prefix,
-                job_b.attempt,
-            )
-            await job_b.prepare(conn)
-
-            fn_src = await conn.fetchval(
-                "SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
-                "WHERE n.nspname='_omh_pg_bank_sharding' AND p.proname='capture_public_memory_units'"
-            )
-            assert "ARRAY['bank_a','bank_b']::text[]" in fn_src
+            job_b = await prepare_promotion_job(store, conn, 'bank_b', prefix='bank_conc_b', attempt='att_b', preflight=False)
+            assert "ARRAY['bank_a','bank_b']::text[]" in await _capture_fn_src(conn)
 
             # Concurrent writes to unrelated bank must not populate the ledger, while both active banks do.
             await conn.execute("UPDATE documents SET original_text='u2' WHERE bank_id='unrelated'")
@@ -334,21 +333,18 @@ async def test_concurrent_promotions_update_and_shrink_active_trigger_allowlist(
 
             # bank_a completes and detaches: trigger remains for bank_b and allowlist shrinks to bank_b only.
             await job_a.copy_and_verify(conn)
-            await assert_equal(conn, job_a)
+            await assert_promotion_equal(conn, job_a)
             await job_a.cutover(conn)
             await job_a.cleanup(conn)
 
             assert await conn.fetchval("SELECT count(*) FROM pg_trigger WHERE tgname='omh_promotion_capture'") == len(job_a.tables)
-            fn_src = await conn.fetchval(
-                "SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
-                "WHERE n.nspname='_omh_pg_bank_sharding' AND p.proname='capture_public_memory_units'"
-            )
+            fn_src = await _capture_fn_src(conn)
             assert "ARRAY['bank_b']::text[]" in fn_src
             assert "'bank_a'" not in fn_src
 
             # bank_b completes and detaches: triggers and functions are dropped cleanly.
             await job_b.copy_and_verify(conn)
-            await assert_equal(conn, job_b)
+            await assert_promotion_equal(conn, job_b)
             await job_b.cutover(conn)
             await job_b.cleanup(conn)
 
@@ -365,65 +361,21 @@ async def test_worker_splits_60s_tick_from_10m_auto_sample_and_prefilters_cooldo
     assert AUTO_SAMPLE_INTERVAL == 600
 
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _route_row(bank_id: str, **overrides: Any) -> dict[str, Any]:
+        return {
+            'bank_id': bank_id, 'policy': 'auto', 'backend': 'shared',
+            'migration_state': 'idle', 'retry_after': None, 'sampled_at': None, 'now_ts': now,
+            **overrides,
+        }
+
     rows = [
-        # Recently sampled (2 minutes ago): skipped before _evaluate_candidate.
-        {
-            'bank_id': 'cool_bank',
-            'policy': 'auto',
-            'backend': 'shared',
-            'migration_state': 'idle',
-            'retry_after': None,
-            'sampled_at': now - timedelta(seconds=120),
-            'now_ts': now,
-        },
-        # Sampled > 10 minutes ago: eligible for evaluation.
-        {
-            'bank_id': 'due_auto_bank',
-            'policy': 'auto',
-            'backend': 'shared',
-            'migration_state': 'idle',
-            'retry_after': None,
-            'sampled_at': now - timedelta(seconds=601),
-            'now_ts': now,
-        },
-        # Explicitly pinned_sharded: always eligible even if sampled recently.
-        {
-            'bank_id': 'pinned_bank',
-            'policy': 'pinned_sharded',
-            'backend': 'shared',
-            'migration_state': 'idle',
-            'retry_after': None,
-            'sampled_at': now - timedelta(seconds=10),
-            'now_ts': now,
-        },
-        # Already sharded / non-idle / retry_after active: all skipped.
-        {
-            'bank_id': 'sharded_bank',
-            'policy': 'auto',
-            'backend': 'sharded',
-            'migration_state': 'idle',
-            'retry_after': None,
-            'sampled_at': None,
-            'now_ts': now,
-        },
-        {
-            'bank_id': 'recovering_bank',
-            'policy': 'auto',
-            'backend': 'shared',
-            'migration_state': 'cleaning_up',
-            'retry_after': None,
-            'sampled_at': None,
-            'now_ts': now,
-        },
-        {
-            'bank_id': 'backoff_bank',
-            'policy': 'auto',
-            'backend': 'shared',
-            'migration_state': 'idle',
-            'retry_after': now + timedelta(seconds=30),
-            'sampled_at': None,
-            'now_ts': now,
-        },
+        _route_row('cool_bank', sampled_at=now - timedelta(seconds=120)),       # skipped (recently sampled)
+        _route_row('due_auto_bank', sampled_at=now - timedelta(seconds=601)),   # eligible (>10m ago)
+        _route_row('pinned_bank', policy='pinned_sharded', sampled_at=now - timedelta(seconds=10)),
+        _route_row('sharded_bank', backend='sharded'),
+        _route_row('recovering_bank', migration_state='cleaning_up'),
+        _route_row('backoff_bank', retry_after=now + timedelta(seconds=30)),
     ]
 
     class _FakeConn:
@@ -461,85 +413,36 @@ async def test_worker_splits_60s_tick_from_10m_auto_sample_and_prefilters_cooldo
 
 
 async def test_ddl_yields_regular_autovacuum_and_skips_wraparound(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_seconds: float) -> None:
-        return None
+    _disable_promo_sleep(monkeypatch)
+    conn = _FakeDDLConn(
+        fail_attempts=1,
+        autovac_rows=[
+            {'pid': 101, 'query': 'autovacuum: VACUUM public.memory_units'},
+            {'pid': 202, 'query': 'autovacuum: VACUUM public.memory_units (to prevent wraparound)'},
+        ],
+    )
+    await Promotion(_make_store()).ddl(conn, 'CREATE TRIGGER ...', relation='"public"."memory_units"')
 
-    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
-    canceled_pids: list[int] = []
-    ddl_attempts = 0
-
-    class _AutovacConn:
-        @asynccontextmanager
-        async def transaction(self):
-            yield
-
-        async def execute(self, sql: str) -> str:
-            nonlocal ddl_attempts
-            if sql.startswith('SET LOCAL'):
-                return 'SET'
-            ddl_attempts += 1
-            if ddl_attempts == 1:
-                raise asyncpg.LockNotAvailableError('lock timeout')
-            return 'CREATE TRIGGER'
-
-        async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
-            return [
-                {'pid': 101, 'query': 'autovacuum: VACUUM public.memory_units'},
-                {'pid': 202, 'query': 'autovacuum: VACUUM public.memory_units (to prevent wraparound)'},
-            ]
-
-        async def fetchval(self, sql: str, *args: Any) -> bool:
-            if 'pg_cancel_backend' in sql:
-                canceled_pids.append(int(args[0]))
-                return True
-            return False
-
-    job = Promotion(_make_store())
-    await job.ddl(_AutovacConn(), 'CREATE TRIGGER ...', relation='"public"."memory_units"')
-
-    assert ddl_attempts == 2
-    assert canceled_pids == [101]
+    assert conn.attempts == 2
+    assert conn.canceled == [101]
 
 
 async def test_ddl_autovacuum_cancel_permission_error_is_non_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
-    ddl_attempts = 0
-
-    class _NoPermConn:
-        @asynccontextmanager
-        async def transaction(self):
-            yield
-
-        async def execute(self, sql: str) -> str:
-            nonlocal ddl_attempts
-            if sql.startswith('SET LOCAL'):
-                return 'SET'
-            ddl_attempts += 1
-            if ddl_attempts == 1:
-                raise asyncpg.LockNotAvailableError('lock timeout')
-            return 'CREATE TRIGGER'
-
-        async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
-            return [{'pid': 303, 'query': 'autovacuum: VACUUM public.memory_units'}]
-
-        async def fetchval(self, _sql: str, *_args: Any) -> bool:
-            raise asyncpg.InsufficientPrivilegeError('must be member of pg_signal_backend')
-
-    job = Promotion(_make_store())
-    await job.ddl(_NoPermConn(), 'CREATE TRIGGER ...', relation='"public"."memory_units"')
-    assert ddl_attempts == 2
+    _disable_promo_sleep(monkeypatch)
+    conn = _FakeDDLConn(
+        fail_attempts=1,
+        autovac_rows=[{'pid': 303, 'query': 'autovacuum: VACUUM public.memory_units'}],
+        cancel_error=asyncpg.InsufficientPrivilegeError('must be member of pg_signal_backend'),
+    )
+    await Promotion(_make_store()).ddl(conn, 'CREATE TRIGGER ...', relation='"public"."memory_units"')
+    assert conn.attempts == 2
 
 
 async def test_key_page_pushes_cursor_via_lateral_and_defers_secondary_indexes(
     pg_db_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION', 'false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS', '0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url, mode='none') as mem:
         rc = RequestContext(internal=True)
         await mem.retain_batch_async(
@@ -549,15 +452,9 @@ async def test_key_page_pushes_cursor_via_lateral_and_defers_secondary_indexes(
             request_context=rc,
         )
         async with pg_conn(pg_db_url) as conn:
-            job = Promotion(get_memories())
-            job.bank, job.schema, job.prefix, job.attempt = 'bank_fast', 'public', 'bank_defer01', 'att_defer'
-            job.tables = await catalog(conn, job.schema, job.prefix)
-            await conn.execute(
-                f"UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$1,attempt_id=$2 WHERE bank_id='bank_fast'",
-                job.prefix,
-                job.attempt,
+            job = await prepare_promotion_job(
+                get_memories(), conn, 'bank_fast', prefix='bank_defer01', attempt='att_defer', preflight=False
             )
-            await job.prepare(conn)
 
             # Secondary non-unique indexes (e.g., GIN text_search) are deferred during copy.
             non_unique_before = await conn.fetchval(
@@ -577,7 +474,7 @@ async def test_key_page_pushes_cursor_via_lateral_and_defers_secondary_indexes(
             assert after_first_union == after_first
 
             await job.copy_and_verify(conn)
-            await assert_equal(conn, job)
+            await assert_promotion_equal(conn, job)
 
             # After copy_and_verify, all secondary non-unique indexes (including GIN) + vector index are built.
             non_unique_after = await conn.fetchval(
@@ -595,9 +492,7 @@ async def test_verify_table_repairs_missing_source_rows_and_phantom_target_rows(
     pg_db_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION', 'false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS', '0')
-    await seeded(pg_db_url)
+    await setup_sharding_db(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url, mode='none') as mem:
         rc = RequestContext(internal=True)
         await mem.retain_batch_async(
@@ -607,15 +502,9 @@ async def test_verify_table_repairs_missing_source_rows_and_phantom_target_rows(
             request_context=rc,
         )
         async with pg_conn(pg_db_url) as conn:
-            job = Promotion(get_memories())
-            job.bank, job.schema, job.prefix, job.attempt = 'bank_verify', 'public', 'bank_ver01', 'att_ver'
-            job.tables = await catalog(conn, job.schema, job.prefix)
-            await conn.execute(
-                f"UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$1,attempt_id=$2 WHERE bank_id='bank_verify'",
-                job.prefix,
-                job.attempt,
+            job = await prepare_promotion_job(
+                get_memories(), conn, 'bank_verify', prefix='bank_ver01', attempt='att_ver', preflight=False
             )
-            await job.prepare(conn)
             for t in job.tables.values():
                 await job._copy_table(conn, t)
 
@@ -637,7 +526,7 @@ async def test_verify_table_repairs_missing_source_rows_and_phantom_target_rows(
             for t in job.tables.values():
                 await job._verify_table(conn, t)
             assert job.progress['verify']['memory_units'] == 'done'
-            await assert_equal(conn, job)
+            await assert_promotion_equal(conn, job)
 
             # Re-verifying an already-equal table must be read-only (zero reconcile writes).
             reconcile_calls = 0
@@ -688,10 +577,7 @@ async def test_ctid_scans_restart_when_relfilenode_changes(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    async def _no_sleep(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
+    _disable_promo_sleep(monkeypatch)
 
     class _RewriteConn:
         def __init__(self) -> None:
@@ -726,8 +612,7 @@ async def test_ctid_scans_restart_when_relfilenode_changes(
         ('verify', lambda j, c: j._verify_source_blocks(c, t)),
         ('cleanup', lambda j, c: j._cleanup_table(c, t)),
     ):
-        job = Promotion(_make_store())
-        job.bank, job.schema, job.attempt = 'bank_a', 'public', 'att1'
+        job = _make_job()
 
         async def _noop_save(_conn: Any, _state: str | None = None) -> None:
             return None
@@ -743,42 +628,13 @@ async def test_ctid_scans_restart_when_relfilenode_changes(
 
 
 async def test_ddl_non_transactional_retries_and_yields_autovacuum(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr('pg_bank_sharding.promotion.asyncio.sleep', _no_sleep)
-
-    class _ConcurrentDdlConn:
-        def __init__(self) -> None:
-            self.executed: list[str] = []
-            self.canceled: list[int] = []
-            self.attempts = 0
-
-        @asynccontextmanager
-        async def transaction(self):
-            raise AssertionError('transactional=False DDL must not open a transaction block')
-            yield
-
-        async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
-            return [{'pid': 777, 'query': 'autovacuum: VACUUM public.memory_units'}]
-
-        async def fetchval(self, sql: str, *args: Any) -> Any:
-            if 'pg_cancel_backend' in sql:
-                self.canceled.append(int(args[0]))
-                return True
-            return False
-
-        async def execute(self, sql: str, *_args: Any) -> str:
-            self.executed.append(sql)
-            if sql.startswith('DROP INDEX CONCURRENTLY'):
-                self.attempts += 1
-                if self.attempts == 1:
-                    raise asyncpg.LockNotAvailableError('canceling statement due to lock timeout')
-            return 'OK'
-
-    job = Promotion(_make_store())
-    conn = _ConcurrentDdlConn()
-    await job.ddl(
+    _disable_promo_sleep(monkeypatch)
+    conn = _FakeDDLConn(
+        fail_attempts=1,
+        autovac_rows=[{'pid': 777, 'query': 'autovacuum: VACUUM public.memory_units'}],
+        forbid_transaction=True,
+    )
+    await Promotion(_make_store()).ddl(
         conn,
         'DROP INDEX CONCURRENTLY IF EXISTS "public"."idx_test"',
         relation='"public"."memory_units"',
@@ -804,29 +660,19 @@ def test_ctid_scan_start_excludes_bool_checkpoints() -> None:
 
 
 async def test_yield_blocking_autovacuum_skips_redacted_or_empty_query(caplog: pytest.LogCaptureFixture) -> None:
-    canceled_pids: list[int] = []
-
-    class _RedactedAutovacConn:
-        async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
-            return [
-                {'pid': 401, 'query': '<insufficient privilege>'},
-                {'pid': 402, 'query': ''},
-                {'pid': 403, 'query': None},
-                {'pid': 404, 'query': 'autovacuum: VACUUM public.memory_units'},
-            ]
-
-        async def fetchval(self, sql: str, *args: Any) -> bool:
-            if 'pg_cancel_backend' in sql:
-                canceled_pids.append(int(args[0]))
-                return True
-            return False
-
-    job = Promotion(_make_store())
+    conn = _FakeDDLConn(
+        autovac_rows=[
+            {'pid': 401, 'query': '<insufficient privilege>'},
+            {'pid': 402, 'query': ''},
+            {'pid': 403, 'query': None},
+            {'pid': 404, 'query': 'autovacuum: VACUUM public.memory_units'},
+        ]
+    )
     with caplog.at_level('WARNING', logger='pg_bank_sharding.promotion'):
-        canceled = await job._yield_blocking_autovacuum(_RedactedAutovacConn(), '"public"."memory_units"')
+        canceled = await Promotion(_make_store())._yield_blocking_autovacuum(conn, '"public"."memory_units"')
 
     assert canceled is True
-    assert canceled_pids == [404]
+    assert conn.canceled == [404]
     assert sum('anti-wraparound or uninspectable autovacuum' in r.message for r in caplog.records) == 3
 
 
@@ -842,8 +688,7 @@ async def test_copy_block_uses_untargeted_on_conflict_do_nothing(monkeypatch: py
             executed.append(sql)
             return 'INSERT 0 0'
 
-    job = Promotion(_make_store())
-    job.bank, job.schema, job.attempt = 'bank_a', 'public', 'att1'
+    job = _make_job()
 
     async def _noop_save(_conn: Any, _state: str | None = None) -> None:
         return None

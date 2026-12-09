@@ -12,7 +12,16 @@ from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.memories import get_memories
 from hindsight_api.models import RequestContext
 
-from conftest import managed_engine, migrate_core_and_ext, pg_conn
+from conftest import (
+    SqlSpyConn,
+    assert_fence_blocked,
+    assert_fence_free,
+    managed_engine,
+    migrate_core_and_ext,
+    pg_conn,
+    setup_sharding_db,
+    stop_worker,
+)
 from pg_bank_sharding.coordination import FENCE, SCANNER, session_lock
 from pg_bank_sharding.ddl import _advisory_key
 from pg_bank_sharding.promotion import Promotion, PromotionWorker
@@ -21,21 +30,14 @@ from pg_bank_sharding.upgrade import reconcile_schema_templates_and_shards
 
 
 async def _stop_worker(store: Any) -> None:
-    store._promotion_stopping = True
-    if store._promotion_task is not None:
-        store._promotion_task.cancel()
-        await asyncio.gather(store._promotion_task, return_exceptions=True)
-        store._promotion_task = None
-    store._promotion_stopping = False
+    await stop_worker(store, reset_flag=True)
 
 
 async def test_shared_fence_mux_supports_64_concurrent_operations_on_single_connection(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """64 concurrent in-flight operations (exceeding old 32-conn pool cap) share 1 mux connection and still block exclusive FENCE."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch)
 
     async with managed_engine(pg_db_url, mode="none"):
         store = get_memories()
@@ -61,11 +63,7 @@ async def test_shared_fence_mux_supports_64_concurrent_operations_on_single_conn
             await asyncio.wait_for(ready.wait(), 10)
             # Exclusive FENCE on a separate connection is blocked while shared leases are active.
             async with pg_conn(pg_db_url) as exclusive_conn:
-                with pytest.raises(TimeoutError):
-                    async with session_lock(
-                        exclusive_conn, FENCE, _advisory_key("public", "mux-bank-0"), budget=0.08
-                    ):
-                        pass
+                await assert_fence_blocked(exclusive_conn, "mux-bank-0")
             # _coord_pool was never even needed for shared FENCE operations.
             assert store._coord_pool is None
             assert store._fence_mux._conn is not None
@@ -78,17 +76,14 @@ async def test_shared_fence_mux_supports_64_concurrent_operations_on_single_conn
         assert not store._fence_mux._refs
         # After all operations exit, exclusive FENCE succeeds immediately.
         async with pg_conn(pg_db_url) as exclusive_conn:
-            async with session_lock(exclusive_conn, FENCE, _advisory_key("public", "mux-bank-0"), budget=0.2):
-                pass
+            await assert_fence_free(exclusive_conn, "mux-bank-0")
 
 
 async def test_shared_fence_mux_releases_lock_on_task_cancellation_and_reconnects_after_drop(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cancelling an in-flight operation releases its shared mux lock, and a dropped mux connection recovers cleanly."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch)
 
     async with managed_engine(pg_db_url, mode="none"):
         store = get_memories()
@@ -109,8 +104,7 @@ async def test_shared_fence_mux_releases_lock_on_task_cancellation_and_reconnect
         assert not store._fence_mux._refs
 
         async with pg_conn(pg_db_url) as exclusive_conn:
-            async with session_lock(exclusive_conn, FENCE, _advisory_key("public", "cancel-bank"), budget=0.2):
-                pass
+            await assert_fence_free(exclusive_conn, "cancel-bank")
 
         # Simulate connection drop on the mux socket; next operation must reconnect cleanly.
         assert store._fence_mux._conn is not None
@@ -126,9 +120,7 @@ async def test_shared_fence_mux_caller_timeout_does_not_drop_other_tasks_leases(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A timeout/cancellation on one bank must never terminate the shared mux connection or drop another task's live FENCE."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch)
 
     async with managed_engine(pg_db_url, mode="none"):
         store = get_memories()
@@ -146,9 +138,7 @@ async def test_shared_fence_mux_caller_timeout_does_not_drop_other_tasks_leases(
                 assert store._fence_mux._conn is healthy_conn
                 assert not healthy_conn.is_closed()
                 async with pg_conn(pg_db_url) as verifier:
-                    with pytest.raises(TimeoutError):
-                        async with session_lock(verifier, FENCE, _advisory_key("public", "healthy-bank"), budget=0.08):
-                            pass
+                    await assert_fence_blocked(verifier, "healthy-bank")
         assert not store._fence_mux._refs
 
 
@@ -156,9 +146,7 @@ async def test_promotion_worker_releases_scanner_lock_before_long_promotion_run(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """SCANNER(0) is released before Promotion.run() starts so another replica can still scan/recover concurrently."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch)
 
     async with managed_engine(pg_db_url, mode="none"):
         store = get_memories()
@@ -201,9 +189,7 @@ async def test_promotion_worker_skips_actively_owned_recoveries_without_stalling
     """Another replica's tick skips in-flight promotions whose OWNER lock is actively held in pg_locks."""
     from pg_bank_sharding.coordination import OWNER
 
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch)
 
     async with managed_engine(pg_db_url, mode="none"):
         store = get_memories()
@@ -239,9 +225,7 @@ async def test_promotion_worker_cluster_scanner_lock_serializes_replicas(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Only one replica runs PromotionWorker.tick() at a time via non-blocking SCANNER advisory lock."""
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch)
 
     async with managed_engine(pg_db_url, mode="auto"):
         store = get_memories()
@@ -448,9 +432,7 @@ async def test_multitenant_background_pruning_consolidation_metrics_and_list_sin
     """Pure-shared cold schemas short-circuit metrics/reconcile/upgrade, and idle list_bank_rows runs in one SQL pass."""
     from hindsight_api.engine.memories.postgres import PostgresMemories
 
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
-    monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", "0")
-    await migrate_core_and_ext(pg_db_url, schemas=("public", "tenant_shared_only"), dim=384)
+    await setup_sharding_db(pg_db_url, monkeypatch, schemas=("public", "tenant_shared_only"))
 
     async with managed_engine(pg_db_url, mode="none") as mem:
         store = get_memories()
@@ -476,31 +458,10 @@ async def test_multitenant_background_pruning_consolidation_metrics_and_list_sin
             assert list_calls == 1
 
             # 2. Pure-shared schema takes super() fast-path in count_consolidation_backlog without querying banks.
-            queries: list[str] = []
-
-            class _Spy:
-                def __init__(self, inner: Any) -> None:
-                    self._conn = inner
-
-                def __getattr__(self, name: str) -> Any:
-                    return getattr(self._conn, name)
-
-                async def fetch(self, q: str, *a: Any, **kw: Any) -> Any:
-                    queries.append(q)
-                    return await self._conn.fetch(q, *a, **kw)
-
-                async def fetchval(self, q: str, *a: Any, **kw: Any) -> Any:
-                    queries.append(q)
-                    return await self._conn.fetchval(q, *a, **kw)
-
-                async def execute(self, q: str, *a: Any, **kw: Any) -> Any:
-                    queries.append(q)
-                    return await self._conn.execute(q, *a, **kw)
-
-            spy = _Spy(conn)
+            spy = SqlSpyConn(conn)
             backlog = await store.count_consolidation_backlog(conn=spy, schema="public", per_bank=False)
             assert backlog.get(None, 0) >= 1
-            assert not any('FROM "public"."banks"' in q for q in queries)
+            assert not any('FROM "public"."banks"' in q for q in spy.sqls)
 
         # 3. reconcile_sharded_consolidation returns 0 immediately without calling list_tenants() when no shards/pools exist.
         tenant_ext_called = False

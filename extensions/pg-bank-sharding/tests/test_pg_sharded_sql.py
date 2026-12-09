@@ -10,23 +10,20 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-from _omh_sharding_conftest import pg_conn
+from _omh_sharding_conftest import migrate_core_and_ext, pg_conn, route_store
 from hindsight_api.engine import schema as schema_mod
 from hindsight_api.engine.db.postgresql import PostgreSQLBackend
 from hindsight_api.engine.memories import get_memories, pg as pg_pkg, postgres as postgres_mod, set_memories, sql_memories
 from hindsight_api.engine.memories.postgres import PostgresMemories
 from hindsight_api.engine.retain.types import CausalRelation, EntityRef, ProcessedFact, embedding_to_pgvector, pack_embedding
 from hindsight_api.engine.search import bm25_term_selection as bts_mod
-from hindsight_api.migrations import run_migrations_for_schemas
 from hindsight_api.operation_runs import time_store_calls
-from hindsight_ext_composite.migrations import run_extension_migrations
 
 from pg_bank_sharding import _seams
 from pg_bank_sharding._seams import get_active_shard_prefix, install_sharding_seams, shard_prefix_scope, verify_seam_contracts
 from pg_bank_sharding.ddl import provision_bank_tables
-from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.memories import ShardedEntityResolver, ShardedPostgresMemories
-from pg_bank_sharding.router import RouteStore, ShardingConfig, make_table_resolver
+from pg_bank_sharding.router import make_table_resolver
 
 
 def _unit_vec(index: int, dim: int = 384) -> list[float]:
@@ -85,24 +82,9 @@ def test_seams_contracts_pkgutil_binding_and_sql_memories_identity() -> None:
 
 
 async def test_seams_concurrent_gather_asyncgen_bm25_and_entity_resolver_isolation(pg_db_url: str) -> None:
-    await asyncio.to_thread(
-        run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=384, vector_extension="pgvector", store_owned_memories=False
-    )
+    await migrate_core_and_ext(pg_db_url, ["public"], dim=384, store_owned=False)
 
-    pre_store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
-        async with pg_conn(pg_db_url) as raw_pre, raw_pre.transaction():
-            assert await pre_store.get_route(raw_pre, "public", "missing-bank") is None
-            assert await raw_pre.fetchval("SELECT 99") == 99
-    finally:
-        pre_store.close()
-
-    await run_extension_migrations(
-        MANIFEST.id, version_locations=MIGRATIONS_VERSIONS_DIR, schema=MANIFEST.migration_schema, database_url=pg_db_url
-    )
-
-    rstore_none, rstore_all = RouteStore(ShardingConfig(mode="none")), RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("none") as rstore_none, route_store("all_new") as rstore_all:
         async with pg_conn(pg_db_url) as raw_conn:
             await raw_conn.execute(
                 'INSERT INTO "public"."banks" (bank_id) VALUES ($1), ($2), ($3)', "bank-shared", "bank-alpha", "bank-beta"
@@ -113,9 +95,6 @@ async def test_seams_concurrent_gather_asyncgen_bm25_and_entity_resolver_isolati
             assert not route_shared.is_sharded and route_a.is_sharded and route_b.is_sharded
             await provision_bank_tables(raw_conn, route_a, embedding_dimension=384)
             await provision_bank_tables(raw_conn, route_b, embedding_dimension=384)
-    finally:
-        rstore_none.close()
-        rstore_all.close()
 
     fq_a, fq_b = make_table_resolver("public", route_a.table_prefix), make_table_resolver("public", route_b.table_prefix)
     backend = PostgreSQLBackend()

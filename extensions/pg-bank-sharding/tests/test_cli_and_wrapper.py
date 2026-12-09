@@ -8,13 +8,22 @@ import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 
-import asyncpg
 import pytest
-from _omh_sharding_conftest import FakeEmbeddings, managed_engine, migrate_core_and_ext, pg_conn, route_prefix, temp_db
+from _omh_sharding_conftest import (
+    FakeEmbeddings,
+    managed_engine,
+    migrate_core_and_ext,
+    native_file_storage,
+    pg_conn,
+    route_backend,
+    route_prefix,
+    route_store,
+    temp_db,
+)
 from hindsight_api.admin.cli import RenameBankError
 from hindsight_api.config import HindsightConfig, clear_config_cache
 from hindsight_api.engine.memories import get_memories, set_memories
-from hindsight_api.engine.storage import bank_storage_prefix, create_file_storage
+from hindsight_api.engine.storage import bank_storage_prefix
 from hindsight_api.models import RequestContext
 from hindsight_api.pg0 import EmbeddedPostgres
 from typer.testing import CliRunner
@@ -22,7 +31,7 @@ from typer.testing import CliRunner
 from pg_bank_sharding.cli import _run_cli_migrate, _with_sharded_store, app, run_sharded_reembed, run_sharded_rename_bank
 from pg_bank_sharding.ddl import get_column_vector_dimension
 from pg_bank_sharding.memories import ShardedPostgresMemories
-from pg_bank_sharding.router import BankRoute, RouteStore, ShardingConfig
+from pg_bank_sharding.router import BankRoute
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WRAPPER_PATH = REPO_ROOT / "docker" / "omh-bin" / "hindsight-admin"
@@ -222,13 +231,10 @@ def test_check_backup_defaults_to_public_even_when_env_schema_differs(
 ) -> None:
     async def _seed() -> None:
         await migrate_core_and_ext(pg_db_url, ["public", "tenant_clean"], dim=384, store_owned=False)
-        store = RouteStore(ShardingConfig(mode="all_new"))
-        try:
+        with route_store("all_new") as store:
             async with pg_conn(pg_db_url) as conn:
                 route = await store.ensure_route(conn, "public", "sharded-backup-bank")
                 assert isinstance(route, BankRoute) and route.is_sharded
-        finally:
-            store.close()
 
     asyncio.run(_seed())
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
@@ -265,11 +271,8 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
         async with pg_conn(pg_db_url) as conn:
             await conn.execute(f'ALTER TABLE "public"."{prefix}_memory_units" ADD COLUMN IF NOT EXISTS embedding_next vector(384)')
             await conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING', "shared-warn-bank")
-            shared_router = RouteStore(ShardingConfig(mode="none"))
-            try:
+            with route_store("none") as shared_router:
                 await shared_router.ensure_route(conn, "public", "shared-warn-bank")
-            finally:
-                shared_router.close()
         return prefix
 
     prefix = asyncio.run(_setup())
@@ -306,9 +309,7 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
             monkeypatch.setattr("hindsight_api.engine.vector_index_health.reconcile_bank_vector_indexes", lambda *_a, **_kw: asyncio.sleep(0))
             await run_sharded_rename_bank(pg_db_url, "public", "legacy-unrouted-bank", "former-deleted-shard", dry_run=False)
             async with pg_conn(pg_db_url) as conn:
-                assert await conn.fetchval(
-                    "SELECT backend FROM _omh_pg_bank_sharding.bank_storage_routes WHERE tenant_schema = 'public' AND bank_id = 'former-deleted-shard'"
-                ) is None
+                assert await route_backend(conn, "former-deleted-shard") is None
 
         asyncio.run(_verify_unrouted_rename_clears_tombstone())
 
@@ -319,12 +320,8 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
         set_memories(live_store)
         try:
             async def _seed_file() -> None:
-                pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
-                try:
-                    storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
+                async with native_file_storage(pg_db_url) as storage:
                     await storage.store(file_data=b"sharded-pdf-bytes", key=f"{bank_storage_prefix('stray-shard-bank', 'public')}spec.pdf")
-                finally:
-                    await pool.close()
                 async with pg_conn(pg_db_url) as conn:
                     await conn.execute(
                         f'UPDATE "public"."{prefix}_documents" SET file_storage_key = $1 WHERE id = $2 AND bank_id = $3',
@@ -335,17 +332,15 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                     await live_store._route_pool.close()
                     live_store._route_pool = None
 
+            # Intentionally invoke each rename in a separate asyncio.run() loop to guard against
+            # _route_pool leaking across closed event loops.
             asyncio.run(_seed_file())
             asyncio.run(run_sharded_rename_bank(pg_db_url, "public", "stray-shard-bank", "renamed-with-files", dry_run=False))
             asyncio.run(run_sharded_rename_bank(pg_db_url, "public", "renamed-with-files", "renamed-loop-2", dry_run=False))
 
             async def _verify_surviving_file() -> None:
-                pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
-                try:
-                    storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
+                async with native_file_storage(pg_db_url) as storage:
                     assert await storage.retrieve(f"{bank_storage_prefix('renamed-loop-2', 'public')}spec.pdf") == b"sharded-pdf-bytes"
-                finally:
-                    await pool.close()
                 assert await live_store._resolve_route("renamed-with-files", schema="public") is None
                 resolved = await live_store._resolve_route("renamed-loop-2", schema="public")
                 assert resolved is not None and resolved.is_sharded

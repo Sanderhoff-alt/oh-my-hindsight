@@ -6,10 +6,16 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import asyncpg
 import httpx
 import pytest
-from _omh_sharding_conftest import managed_engine, migrate_core_and_ext, pg_conn, route_prefix
+from _omh_sharding_conftest import (
+    managed_engine,
+    migrate_core_and_ext,
+    native_file_storage,
+    pg_conn,
+    route_backend,
+    route_prefix,
+)
 from hindsight_api.api.http import create_app
 from hindsight_api.config import clear_config_cache
 from hindsight_api.engine import vector_index_health
@@ -20,7 +26,6 @@ from hindsight_api.engine.memories.base import StoreWriteUnavailable
 from hindsight_api.engine.memories.postgres import PostgresMemories
 from hindsight_api.engine.retain.attachment_store import reclaim_unreferenced_attachments
 from hindsight_api.engine.retain.bank_utils import _bank_rows
-from hindsight_api.engine.storage import create_file_storage
 from hindsight_api.engine.transfer import stream_export_bank
 from hindsight_api.extensions import DefaultExtensionContext, OperationValidationError
 from hindsight_api.extensions.tenant import Tenant, TenantContext, TenantExtension
@@ -334,13 +339,19 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
         gone_route = await store._resolve_route(gone_bank, schema="public")
         assert gone_route is not None and gone_route.table_prefix is not None
 
+        async def _peer_delete_sharded(bank: str, *prefixes: str | None) -> None:
+            async with pg_conn(pg_db_url) as pconn:
+                for pfx in prefixes:
+                    if pfx:
+                        await drop_bank_tables(pconn, "public", pfx)
+                await pconn.execute('DELETE FROM "public"."banks" WHERE bank_id = $1', bank)
+                await pconn.execute(
+                    "UPDATE _omh_pg_bank_sharding.bank_storage_routes SET backend = 'deleted', table_prefix = NULL WHERE tenant_schema = 'public' AND bank_id = $1",
+                    bank,
+                )
+
+        await _peer_delete_sharded(gone_bank, gone_route.table_prefix)
         async with pg_conn(pg_db_url) as peer_conn:
-            await drop_bank_tables(peer_conn, "public", gone_route.table_prefix)
-            await peer_conn.execute('DELETE FROM "public"."banks" WHERE bank_id = $1', gone_bank)
-            await peer_conn.execute(
-                "UPDATE _omh_pg_bank_sharding.bank_storage_routes SET backend = 'deleted', table_prefix = NULL WHERE tenant_schema = 'public' AND bank_id = $1",
-                gone_bank,
-            )
             await peer_conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1)', "partial-shard-bank")
             await peer_conn.execute(
                 "INSERT INTO _omh_pg_bank_sharding.bank_storage_routes (tenant_schema, bank_id, backend, table_prefix) VALUES ('public', 'partial-shard-bank', 'sharded', 'bank_deadbeef')"
@@ -355,15 +366,8 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
         assert gone_doc_exc.value.status_code == 404
 
         await mem.ensure_bank_profile(gone_bank, request_context=rc)
-        async with pg_conn(pg_db_url) as peer_conn2:
-            await drop_bank_tables(peer_conn2, "public", gone_route.table_prefix)
-            if (new_r := await store._resolve_route(gone_bank, schema="public", use_cache=False)) and new_r.table_prefix:
-                await drop_bank_tables(peer_conn2, "public", new_r.table_prefix)
-            await peer_conn2.execute('DELETE FROM "public"."banks" WHERE bank_id = $1', gone_bank)
-            await peer_conn2.execute(
-                "UPDATE _omh_pg_bank_sharding.bank_storage_routes SET backend = 'deleted', table_prefix = NULL WHERE tenant_schema = 'public' AND bank_id = $1",
-                gone_bank,
-            )
+        new_r = await store._resolve_route(gone_bank, schema="public", use_cache=False)
+        await _peer_delete_sharded(gone_bank, gone_route.table_prefix, new_r.table_prefix if new_r else None)
         with pytest.raises(OperationValidationError) as gone_rec_exc:
             await mem.recall_async(gone_bank, "Ephemeral", request_context=rc)
         assert gone_rec_exc.value.status_code == 404
@@ -379,9 +383,7 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
         await mem.delete_bank("partial-shard-bank", delete_bank_profile=True, request_context=rc)
         async with backend.acquire() as conn:
             assert await conn.fetchval("SELECT COUNT(*) FROM public.attachments WHERE bank_id = 'partial-shard-bank'") == 0
-            assert await conn.fetchval(
-                "SELECT backend FROM _omh_pg_bank_sharding.bank_storage_routes WHERE tenant_schema = 'public' AND bank_id = 'partial-shard-bank'"
-            ) == "deleted"
+            assert await route_backend(conn, "partial-shard-bank") == "deleted"
 
 
 async def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_503(
@@ -406,18 +408,14 @@ async def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_5
         await mem.retain_batch_async("tombstone-bank", [{"content": "Initial sharded bank before deletion."}], document_id="doc-before-del", request_context=rc)
         await mem.delete_bank("tombstone-bank", request_context=rc)
         async with pg_conn(pg_db_url) as conn:
-            assert await conn.fetchval(
-                "SELECT backend FROM _omh_pg_bank_sharding.bank_storage_routes WHERE tenant_schema = 'public' AND bank_id = $1", "tombstone-bank"
-            ) == "deleted"
+            assert await route_backend(conn, "tombstone-bank") == "deleted"
             await conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING', "tombstone-bank")
 
         await mem.retain_batch_async("tombstone-bank", [{"content": "Recreated sharded bank stays sharded despite pre-existing banks row."}], document_id="doc-recreated", request_context=rc)
         async with backend.acquire() as conn:
             assert await store.is_sharded_on_conn(conn, "public", "tombstone-bank") is True
 
-        pool = await asyncpg.create_pool(pg_db_url, min_size=1, max_size=2)
-        try:
-            file_storage = create_file_storage(storage_type="native", pool_getter=lambda: pool, schema="public")
+        async with native_file_storage(pg_db_url) as file_storage:
             await file_storage.store(file_data=b"orphan-bytes", key="public/tombstone-bank/orphan.png")
             async with backend.acquire() as conn:
                 await conn.execute(
@@ -427,8 +425,6 @@ async def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_5
                 assert await reclaim_unreferenced_attachments(
                     conn, file_storage, store, "tombstone-bank", created_after=datetime(1970, 1, 1, tzinfo=UTC), created_before=datetime(2025, 1, 1, tzinfo=UTC)
                 ) == 1
-        finally:
-            await pool.close()
 
     async with managed_engine(pg_db_url, mode="all_new", dim=768) as mem_768:
         with pytest.raises(StoreWriteUnavailable) as exc_info:
