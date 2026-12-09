@@ -432,7 +432,7 @@ async def test_scann_deferred_index_stays_off_write_path_and_reconciles_concurre
             for mod in ("pg_bank_sharding.ddl", "pg_bank_sharding.upgrade"):
                 monkeypatch.setattr(f"{mod}.detect_vector_extension_async", _fake_detect)
                 monkeypatch.setattr(f"{mod}.minimum_rows_for_index", lambda _ext: 2)
-                monkeypatch.setattr(f"{mod}.should_defer_index_creation", lambda _ext, n: n < 2)
+            monkeypatch.setattr("pg_bank_sharding.ddl.should_defer_index_creation", lambda _ext, n: n < 2)
             monkeypatch.setattr("pg_bank_sharding.ddl.index_using_clause", lambda _ext: "USING hnsw (embedding vector_cosine_ops)")
             monkeypatch.setattr("pg_bank_sharding.ddl.index_type_keyword", lambda _ext: "scann")
 

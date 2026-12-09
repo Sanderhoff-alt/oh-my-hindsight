@@ -140,17 +140,20 @@ class SharedFenceMux:
             except Exception:
                 pass
 
+    async def _exec_fence_sql(self, conn: asyncpg.Connection, sql: str, lock_key: int) -> Any:
+        try:
+            return await conn.fetchval(sql, FENCE, lock_key)
+        except BaseException:
+            self._drop_conn(conn)
+            raise
+
     async def _try_acquire_key(self, lock_key: int) -> tuple[bool, asyncpg.Connection]:
         async with self._lock():
             conn = await self._ensure_conn()
             if self._refs.get(lock_key, 0) > 0:
                 self._refs[lock_key] += 1
                 return True, conn
-            try:
-                ok = bool(await conn.fetchval('SELECT pg_try_advisory_lock_shared($1,$2)', FENCE, lock_key))
-            except BaseException:
-                self._drop_conn(conn)
-                raise
+            ok = bool(await self._exec_fence_sql(conn, 'SELECT pg_try_advisory_lock_shared($1,$2)', lock_key))
             if ok:
                 self._refs[lock_key] = 1
             return ok, conn
@@ -164,11 +167,7 @@ class SharedFenceMux:
                 else:
                     del self._refs[lock_key]
                     if not held_conn.is_closed():
-                        try:
-                            await held_conn.fetchval('SELECT pg_advisory_unlock_shared($1,$2)', FENCE, lock_key)
-                        except BaseException:
-                            self._drop_conn(held_conn)
-                            raise
+                        await self._exec_fence_sql(held_conn, 'SELECT pg_advisory_unlock_shared($1,$2)', lock_key)
 
     @asynccontextmanager
     async def shared_fence(self, schema: str, bank: str, *, budget: float | None = None):

@@ -40,6 +40,40 @@ _MAX_PREFIX_ATTEMPTS = 32
 BackendKind = Literal["shared", "pooled", "sharded"]
 
 
+_BUCKET_COLS = (
+    "tenant_schema, table_prefix, state, synced_core_revision, "
+    "shard_schema_version, created_at, sealed_at, dropped_at"
+)
+
+
+async def fetch_core_alembic_revisions(conn: Any, tenant_schema: str) -> list[str] | None:
+    """Return sorted core ``alembic_version`` revisions for ``tenant_schema``, or ``None`` if absent."""
+    alembic_table = fq_ident(tenant_schema, "alembic_version")
+    rows = await run_ignoring_missing_table(
+        conn,
+        lambda: conn.fetch(f"SELECT version_num FROM {alembic_table} ORDER BY version_num"),
+        None,
+        regclass_name=alembic_table,
+    )
+    return None if rows is None else [str(r["version_num"]) for r in rows if r["version_num"]]
+
+
+async def column_exists(conn: Any, schema: str, table: str, column: str) -> bool:
+    """Return True if non-dropped ``column`` exists on ``schema.table``."""
+    return bool(
+        await conn.fetchval(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid = a.attrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3 AND NOT a.attisdropped)",
+            schema,
+            table,
+            column,
+        )
+    )
+
+
 def quote_ident(identifier: str) -> str:
     """Safely double-quote a PostgreSQL identifier."""
     return '"' + identifier.replace('"', '""') + '"'
@@ -237,17 +271,19 @@ class RouteStore:
 
     def __init__(self, config: ShardingConfig) -> None:
         self.config = config
-        self._routes_table_exists = False
-        self._buckets_table_exists = False
+        self._ready_tables: set[str] = set()
         self._known_backends: OrderedDict[tuple[str, str], BackendKind] = OrderedDict()
         self._known_lock = threading.Lock()
         self._known_max = _KNOWN_BACKEND_MAX_ENTRIES
 
     def close(self) -> None:
-        self._routes_table_exists = False
-        self._buckets_table_exists = False
+        self._ready_tables.clear()
         with self._known_lock:
             self._known_backends.clear()
+
+    def _mark_table_ready(self, conn: Any, table_name: str) -> None:
+        if not _is_in_transaction(conn):
+            self._ready_tables.add(table_name)
 
     def _record_known_backend(self, route: BankRoute) -> None:
         key = (route.tenant_schema, route.bank_id)
@@ -257,12 +293,9 @@ class RouteStore:
             while len(self._known_backends) > self._known_max:
                 self._known_backends.popitem(last=False)
 
-    def _forget_known_backend(self, tenant_schema: str, bank_id: str) -> None:
+    def invalidate_local(self, tenant_schema: str, bank_id: str) -> None:
         with self._known_lock:
             self._known_backends.pop((tenant_schema, bank_id), None)
-
-    def invalidate_local(self, tenant_schema: str, bank_id: str) -> None:
-        self._forget_known_backend(tenant_schema, bank_id)
 
     def known_backend(self, tenant_schema: str, bank_id: str) -> BackendKind | None:
         """Return last committed backend seen for observability labels (never used for SQL routing)."""
@@ -276,43 +309,30 @@ class RouteStore:
             self._record_known_backend(route)
         return route
 
-    async def _routes_table_ready(self, conn: Any) -> bool:
-        if self._routes_table_exists:
+    async def _table_ready(self, conn: Any, table_name: str) -> bool:
+        if table_name in self._ready_tables:
             return True
-        exists = bool(await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", ROUTES_TABLE))
-        if exists and not _is_in_transaction(conn):
-            self._routes_table_exists = True
+        exists = bool(await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", table_name))
+        if exists:
+            self._mark_table_ready(conn, table_name)
         return exists
+
+    async def _query_table(self, conn: Any, table_name: str, fn: Callable[[], Any], default: Any) -> Any:
+        if not await self._table_ready(conn, table_name):
+            return default
+        try:
+            return await fn()
+        except asyncpg.UndefinedTableError:
+            self._ready_tables.discard(table_name)
+            if _is_in_transaction(conn):
+                raise
+            return default
 
     async def _query_routes_table(self, conn: Any, fn: Callable[[], Any], default: Any) -> Any:
-        if not await self._routes_table_ready(conn):
-            return default
-        try:
-            return await fn()
-        except asyncpg.UndefinedTableError:
-            self._routes_table_exists = False
-            if _is_in_transaction(conn):
-                raise
-            return default
-
-    async def _buckets_table_ready(self, conn: Any) -> bool:
-        if self._buckets_table_exists:
-            return True
-        exists = bool(await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", BUCKETS_TABLE))
-        if exists and not _is_in_transaction(conn):
-            self._buckets_table_exists = True
-        return exists
+        return await self._query_table(conn, ROUTES_TABLE, fn, default)
 
     async def _query_buckets_table(self, conn: Any, fn: Callable[[], Any], default: Any) -> Any:
-        if not await self._buckets_table_ready(conn):
-            return default
-        try:
-            return await fn()
-        except asyncpg.UndefinedTableError:
-            self._buckets_table_exists = False
-            if _is_in_transaction(conn):
-                raise
-            return default
+        return await self._query_table(conn, BUCKETS_TABLE, fn, default)
 
     async def get_route(
         self,
@@ -356,18 +376,19 @@ class RouteStore:
         )
         return {row["bank_id"]: self._publish_row(conn, tenant_schema, row["bank_id"], row) for row in rows}
 
-    async def list_sharded_routes(
+    async def _list_routes(
         self,
         conn: Any,
+        backends: Sequence[str],
         *,
         tenant_schema: str | None = None,
     ) -> list[BankRoute]:
         where = (
-            "WHERE backend = 'sharded' AND tenant_schema = $1 ORDER BY bank_id"
+            "WHERE backend = ANY($1::text[]) AND tenant_schema = $2 ORDER BY bank_id"
             if tenant_schema is not None
-            else "WHERE backend = 'sharded' ORDER BY tenant_schema, bank_id"
+            else "WHERE backend = ANY($1::text[]) ORDER BY tenant_schema, bank_id"
         )
-        args = (tenant_schema,) if tenant_schema is not None else ()
+        args: tuple[Any, ...] = (list(backends), tenant_schema) if tenant_schema is not None else (list(backends),)
         rows = await self._query_routes_table(
             conn,
             lambda: conn.fetch(
@@ -378,28 +399,12 @@ class RouteStore:
         )
         return [self._publish_row(conn, row["tenant_schema"], row["bank_id"], row) for row in rows]
 
-    async def list_prefixed_routes(
-        self,
-        conn: Any,
-        *,
-        tenant_schema: str | None = None,
-    ) -> list[BankRoute]:
+    async def list_sharded_routes(self, conn: Any, *, tenant_schema: str | None = None) -> list[BankRoute]:
+        return await self._list_routes(conn, ("sharded",), tenant_schema=tenant_schema)
+
+    async def list_prefixed_routes(self, conn: Any, *, tenant_schema: str | None = None) -> list[BankRoute]:
         """List all routes pointing to prefixed physical tables (``'sharded'`` and ``'pooled'``)."""
-        where = (
-            "WHERE backend IN ('sharded', 'pooled') AND tenant_schema = $1 ORDER BY bank_id"
-            if tenant_schema is not None
-            else "WHERE backend IN ('sharded', 'pooled') ORDER BY tenant_schema, bank_id"
-        )
-        args = (tenant_schema,) if tenant_schema is not None else ()
-        rows = await self._query_routes_table(
-            conn,
-            lambda: conn.fetch(
-                f"SELECT tenant_schema, bank_id, backend, table_prefix FROM {ROUTES_TABLE} {where}",
-                *args,
-            ),
-            [],
-        )
-        return [self._publish_row(conn, row["tenant_schema"], row["bank_id"], row) for row in rows]
+        return await self._list_routes(conn, ("sharded", "pooled"), tenant_schema=tenant_schema)
 
     async def list_pool_members(
         self,
@@ -456,9 +461,7 @@ class RouteStore:
         rows = await self._query_buckets_table(
             conn,
             lambda: conn.fetch(
-                f"SELECT tenant_schema, table_prefix, state, synced_core_revision, "
-                f"       shard_schema_version, created_at, sealed_at, dropped_at "
-                f"FROM {BUCKETS_TABLE} WHERE {where} ORDER BY tenant_schema, table_prefix",
+                f"SELECT {_BUCKET_COLS} FROM {BUCKETS_TABLE} WHERE {where} ORDER BY tenant_schema, table_prefix",
                 *args,
             ),
             [],
@@ -467,12 +470,8 @@ class RouteStore:
 
     async def ensure_active_bucket(self, conn: Any, tenant_schema: str) -> StorageBucket:
         """Return the active bucket for ``tenant_schema``, seeding native ``pool 0`` (``''``) on first use."""
-        row = await conn.fetchrow(
-            f"SELECT tenant_schema, table_prefix, state, synced_core_revision, "
-            f"       shard_schema_version, created_at, sealed_at, dropped_at "
-            f"FROM {BUCKETS_TABLE} WHERE tenant_schema = $1 AND state = 'active'",
-            tenant_schema,
-        )
+        select_sql = f"SELECT {_BUCKET_COLS} FROM {BUCKETS_TABLE} WHERE tenant_schema = $1 AND state = 'active'"
+        row = await conn.fetchrow(select_sql, tenant_schema)
         if row is not None:
             return self._row_to_bucket(row)
         await conn.execute(
@@ -480,16 +479,10 @@ class RouteStore:
             "VALUES ($1, '', 'active') ON CONFLICT DO NOTHING",
             tenant_schema,
         )
-        row = await conn.fetchrow(
-            f"SELECT tenant_schema, table_prefix, state, synced_core_revision, "
-            f"       shard_schema_version, created_at, sealed_at, dropped_at "
-            f"FROM {BUCKETS_TABLE} WHERE tenant_schema = $1 AND state = 'active'",
-            tenant_schema,
-        )
+        row = await conn.fetchrow(select_sql, tenant_schema)
         if row is None:
             raise RuntimeError(f"No active storage bucket found for tenant schema {tenant_schema!r}")
-        if not _is_in_transaction(conn):
-            self._buckets_table_exists = True
+        self._mark_table_ready(conn, BUCKETS_TABLE)
         return self._row_to_bucket(row)
 
     async def count_bucket_live_banks(
@@ -512,17 +505,7 @@ class RouteStore:
         banks_tbl = fq_ident(tenant_schema, "banks")
         banks_exist = bool(await data_conn.fetchval("SELECT to_regclass($1) IS NOT NULL", banks_tbl))
         if banks_exist and conn is data_conn:
-            has_kind = bool(
-                await data_conn.fetchval(
-                    "SELECT EXISTS ("
-                    "SELECT 1 FROM pg_attribute a "
-                    "JOIN pg_class c ON c.oid = a.attrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE n.nspname = $1 AND c.relname = 'banks' AND a.attname = 'kind' AND NOT a.attisdropped"
-                    ")",
-                    tenant_schema,
-                )
-            )
+            has_kind = await column_exists(data_conn, tenant_schema, "banks", "kind")
             kind_clause = "AND b.kind = 'memory'" if has_kind else ""
             kind_or = " OR b.kind = 'memory'" if has_kind else ""
             cnt = await conn.fetchval(
@@ -558,25 +541,17 @@ class RouteStore:
 
     async def count_total_capacity(self, conn: Any) -> dict[str, int]:
         """Return cluster-wide capacity usage across dedicated shards, promotions, and rollover pools."""
-        dedicated = int(
-            await self._query_routes_table(
-                conn,
-                lambda: conn.fetchval(f"SELECT COUNT(*) FROM {ROUTES_TABLE} WHERE backend = 'sharded'"),
-                0,
-            )
-            or 0
+        route_row = await self._query_routes_table(
+            conn,
+            lambda: conn.fetchrow(
+                f"SELECT COUNT(*) FILTER (WHERE backend = 'sharded') AS dedicated, "
+                f"COUNT(*) FILTER (WHERE backend <> 'sharded' AND promotion_prefix IS NOT NULL) AS reserved "
+                f"FROM {ROUTES_TABLE}"
+            ),
+            None,
         )
-        reserved = int(
-            await self._query_routes_table(
-                conn,
-                lambda: conn.fetchval(
-                    f"SELECT COUNT(*) FROM {ROUTES_TABLE} "
-                    "WHERE backend <> 'sharded' AND promotion_prefix IS NOT NULL"
-                ),
-                0,
-            )
-            or 0
-        )
+        dedicated = int(route_row["dedicated"] or 0) if route_row else 0
+        reserved = int(route_row["reserved"] or 0) if route_row else 0
         pools = int(
             await self._query_buckets_table(
                 conn,
@@ -595,27 +570,27 @@ class RouteStore:
             "total": dedicated + reserved + pools,
         }
 
-    async def insert_pooled_route(
+    async def _upsert_route(
         self,
         conn: Any,
         tenant_schema: str,
         bank_id: str,
-        table_prefix: str,
+        backend: BackendKind,
+        table_prefix: str | None,
     ) -> BankRoute:
-        """Atomically persist a ``'pooled'`` route for ``(tenant_schema, bank_id)`` into ``table_prefix``."""
         row = await conn.fetchrow(
             f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version) "
-            "VALUES ($1, $2, 'pooled', $3, 0) "
+            "VALUES ($1, $2, $3, $4, 0) "
             "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
-            "SET backend = 'pooled', table_prefix = $3, synced_core_revision = NULL, shard_schema_version = 0 "
+            "SET backend = $3, table_prefix = $4, synced_core_revision = NULL, shard_schema_version = 0 "
             f"WHERE {ROUTES_TABLE}.backend = 'deleted' "
             "RETURNING backend, table_prefix",
             tenant_schema,
             bank_id,
+            backend,
             table_prefix,
         )
-        if not _is_in_transaction(conn):
-            self._routes_table_exists = True
+        self._mark_table_ready(conn, ROUTES_TABLE)
         if row is None:
             row = await conn.fetchrow(
                 f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
@@ -624,8 +599,14 @@ class RouteStore:
                 bank_id,
             )
             if row is None:
-                return BankRoute(tenant_schema=tenant_schema, bank_id=bank_id, backend="pooled", table_prefix=table_prefix)
+                return BankRoute(tenant_schema=tenant_schema, bank_id=bank_id, backend=backend, table_prefix=table_prefix)
         return self._publish_row(conn, tenant_schema, bank_id, row)
+
+    async def insert_pooled_route(
+        self, conn: Any, tenant_schema: str, bank_id: str, table_prefix: str
+    ) -> BankRoute:
+        """Atomically persist a ``'pooled'`` route for ``(tenant_schema, bank_id)`` into ``table_prefix``."""
+        return await self._upsert_route(conn, tenant_schema, bank_id, "pooled", table_prefix)
 
     async def seal_and_open_pool(
         self,
@@ -647,16 +628,13 @@ class RouteStore:
         row = await conn.fetchrow(
             f"INSERT INTO {BUCKETS_TABLE} "
             "(tenant_schema, table_prefix, state, synced_core_revision, shard_schema_version) "
-            "VALUES ($1, $2, 'active', $3, $4) "
-            "RETURNING tenant_schema, table_prefix, state, synced_core_revision, "
-            "          shard_schema_version, created_at, sealed_at, dropped_at",
+            f"VALUES ($1, $2, 'active', $3, $4) RETURNING {_BUCKET_COLS}",
             tenant_schema,
             next_prefix,
             core_revision,
             shard_schema_version,
         )
-        if not _is_in_transaction(conn):
-            self._buckets_table_exists = True
+        self._mark_table_ready(conn, BUCKETS_TABLE)
         return self._row_to_bucket(row)
 
     async def get_route_or_tombstone(
@@ -718,40 +696,12 @@ class RouteStore:
         return await self._allocate_sharded_route(conn, tenant_schema, bank_id, core_conn=core_conn)
 
     async def _insert_shared_route(self, conn: Any, tenant_schema: str, bank_id: str) -> BankRoute:
-        row = await conn.fetchrow(
-            f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version) "
-            "VALUES ($1, $2, 'shared', NULL, 0) "
-            "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
-            "SET backend = 'shared', table_prefix = NULL, synced_core_revision = NULL, shard_schema_version = 0 "
-            f"WHERE {ROUTES_TABLE}.backend = 'deleted' "
-            "RETURNING backend, table_prefix",
-            tenant_schema,
-            bank_id,
-        )
-        if not _is_in_transaction(conn):
-            self._routes_table_exists = True
-        if row is None:
-            row = await conn.fetchrow(
-                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} "
-                "WHERE tenant_schema = $1 AND bank_id = $2 AND backend <> 'deleted'",
-                tenant_schema,
-                bank_id,
-            )
-            if row is None:
-                return BankRoute(tenant_schema=tenant_schema, bank_id=bank_id, backend="shared")
-        return self._publish_row(conn, tenant_schema, bank_id, row)
+        return await self._upsert_route(conn, tenant_schema, bank_id, "shared", None)
 
     async def _resolve_initial_shard_version(self, data_conn: Any, tenant_schema: str) -> int:
         if latest_shard_schema_version() == 0:
             return 0
-        alembic_table = fq_ident(tenant_schema, "alembic_version")
-        rows = await run_ignoring_missing_table(
-            data_conn,
-            lambda: data_conn.fetch(f"SELECT version_num FROM {alembic_table} ORDER BY version_num"),
-            None,
-            regclass_name=alembic_table,
-        )
-        revs = None if rows is None else [str(r["version_num"]) for r in rows if r["version_num"]]
+        revs = await fetch_core_alembic_revisions(data_conn, tenant_schema)
         return initial_shard_schema_version_for_revisions(revs)
 
     async def _allocate_sharded_route(
@@ -776,8 +726,7 @@ class RouteStore:
                 candidate,
                 initial_shard_version,
             )
-            if not _is_in_transaction(conn):
-                self._routes_table_exists = True
+            self._mark_table_ready(conn, ROUTES_TABLE)
             if row is not None:
                 return self._publish_row(conn, tenant_schema, bank_id, row)
 
@@ -816,45 +765,26 @@ class RouteStore:
     async def delete_route(self, conn: Any, tenant_schema: str, bank_id: str) -> None:
         """Write a ``'deleted'`` tombstone for a sharded or pooled route and invalidate local caches."""
         async def _write_tombstone() -> None:
-            has_promo_cols = bool(
-                await conn.fetchval(
-                    "SELECT EXISTS ("
-                    "SELECT 1 FROM pg_attribute a "
-                    "JOIN pg_class c ON c.oid = a.attrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE n.nspname = $1 AND c.relname = 'bank_storage_routes' "
-                    "  AND a.attname = 'promotion_source_prefix' AND NOT a.attisdropped"
-                    ")",
-                    ROUTES_SCHEMA,
-                )
+            has_promo_cols = await column_exists(conn, ROUTES_SCHEMA, "bank_storage_routes", "promotion_source_prefix")
+            promo_reset = (
+                ", policy = 'auto', migration_state = 'idle', "
+                "promotion_prefix = NULL, promotion_source_prefix = NULL, "
+                "attempt_id = NULL, capture_ready = false, progress = '{}'::jsonb, "
+                "retry_after = NULL, last_error = NULL, "
+                "threshold_samples = 0, sampled_at = NULL, updated_at = clock_timestamp()"
+                if has_promo_cols
+                else ""
             )
-            if has_promo_cols:
-                await conn.execute(
-                    f"INSERT INTO {ROUTES_TABLE} "
-                    "(tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version) "
-                    "VALUES ($1, $2, 'deleted', NULL, NULL, 0) "
-                    "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
-                    "SET backend = 'deleted', table_prefix = NULL, "
-                    "    synced_core_revision = NULL, shard_schema_version = 0, "
-                    "    policy = 'auto', migration_state = 'idle', "
-                    "    promotion_prefix = NULL, promotion_source_prefix = NULL, "
-                    "    attempt_id = NULL, capture_ready = false, progress = '{}'::jsonb, "
-                    "    retry_after = NULL, last_error = NULL, "
-                    "    threshold_samples = 0, sampled_at = NULL, updated_at = clock_timestamp()",
-                    tenant_schema,
-                    bank_id,
-                )
-            else:
-                await conn.execute(
-                    f"INSERT INTO {ROUTES_TABLE} "
-                    "(tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version) "
-                    "VALUES ($1, $2, 'deleted', NULL, NULL, 0) "
-                    "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
-                    "SET backend = 'deleted', table_prefix = NULL, "
-                    "    synced_core_revision = NULL, shard_schema_version = 0",
-                    tenant_schema,
-                    bank_id,
-                )
+            await conn.execute(
+                f"INSERT INTO {ROUTES_TABLE} "
+                "(tenant_schema, bank_id, backend, table_prefix, synced_core_revision, shard_schema_version) "
+                "VALUES ($1, $2, 'deleted', NULL, NULL, 0) "
+                "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
+                "SET backend = 'deleted', table_prefix = NULL, "
+                f"synced_core_revision = NULL, shard_schema_version = 0{promo_reset}",
+                tenant_schema,
+                bank_id,
+            )
 
         try:
             await self._query_routes_table(conn, _write_tombstone, None)

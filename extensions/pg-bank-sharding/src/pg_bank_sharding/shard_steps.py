@@ -171,6 +171,65 @@ def updated_row_count(command_tag: str | None) -> int:
     return int(parts[-1]) if len(parts) >= 2 and parts[0].upper() == "UPDATE" and parts[-1].isdigit() else 0
 
 
+async def _apply_pending_steps(
+    conn: asyncpg.Connection,
+    target: BankRoute | StorageBucket,
+    current_version: int,
+    *,
+    route_conn: asyncpg.Connection | None = None,
+    steps: Sequence[ShardStep] | None = None,
+    max_version: int | None = None,
+) -> tuple[int, int]:
+    validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
+    pending = [
+        s for s in validated if s.version > current_version and (max_version is None or s.version <= max_version)
+    ]
+    if not pending:
+        return current_version, 0
+
+    from pg_bank_sharding.router import BUCKETS_TABLE, ROUTES_TABLE, BankRoute
+
+    r_conn = route_conn or conn
+    validate_route_conn_transaction(conn, r_conn)
+
+    if isinstance(target, BankRoute):
+        route = target
+        update_sql = (
+            f"UPDATE {ROUTES_TABLE} "
+            "SET shard_schema_version = GREATEST(shard_schema_version, $1), synced_core_revision = NULL "
+            "WHERE tenant_schema = $2 AND bank_id = $3 AND backend = 'sharded' AND table_prefix = $4"
+        )
+        update_args: tuple[Any, ...] = (target.tenant_schema, target.bank_id, target.table_prefix)
+        label = f"Sharded route ({target.tenant_schema}, {target.bank_id}, prefix={target.table_prefix})"
+    else:
+        route = BankRoute(
+            tenant_schema=target.tenant_schema,
+            bank_id=f"__bucket__:{target.table_prefix}",
+            backend="pooled",
+            table_prefix=target.table_prefix,
+        )
+        update_sql = (
+            f"UPDATE {BUCKETS_TABLE} "
+            "SET shard_schema_version = GREATEST(shard_schema_version, $1), synced_core_revision = NULL "
+            "WHERE tenant_schema = $2 AND table_prefix = $3 AND state IN ('active', 'sealed')"
+        )
+        update_args = (target.tenant_schema, target.table_prefix)
+        label = f"Storage bucket ({target.tenant_schema}, prefix={target.table_prefix})"
+
+    version = current_version
+    for step in pending:
+        logger.info("Applying shard step v%d (%s, upstream=%s) to %s", step.version, step.name, step.upstream_revision, label)
+        await step.apply(conn, route)
+        status = await r_conn.execute(update_sql, step.version, *update_args)
+        if updated_row_count(status) == 0:
+            raise ShardRouteInactiveError(
+                f"{label} became inactive while applying shard step v{step.version} ({step.name})"
+            )
+        version = step.version
+
+    return version, len(pending)
+
+
 async def apply_pending_shard_steps(
     conn: asyncpg.Connection,
     route: BankRoute,
@@ -181,47 +240,7 @@ async def apply_pending_shard_steps(
     max_version: int | None = None,
 ) -> tuple[int, int]:
     """Apply pending :class:`ShardStep` entries in ascending order and return ``(new_version, applied_count)``."""
-    validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
-    pending = [
-        s for s in validated if s.version > current_version and (max_version is None or s.version <= max_version)
-    ]
-    if not pending:
-        return current_version, 0
-
-    from pg_bank_sharding.router import ROUTES_TABLE
-
-    r_conn = route_conn or conn
-    validate_route_conn_transaction(conn, r_conn)
-
-    version = current_version
-    for step in pending:
-        logger.info(
-            "Applying shard step v%d (%s, upstream=%s) to (%s, %s, prefix=%s)",
-            step.version,
-            step.name,
-            step.upstream_revision,
-            route.tenant_schema,
-            route.bank_id,
-            route.table_prefix,
-        )
-        await step.apply(conn, route)
-        status = await r_conn.execute(
-            f"UPDATE {ROUTES_TABLE} "
-            "SET shard_schema_version = GREATEST(shard_schema_version, $1), synced_core_revision = NULL "
-            "WHERE tenant_schema = $2 AND bank_id = $3 AND backend = 'sharded' AND table_prefix = $4",
-            step.version,
-            route.tenant_schema,
-            route.bank_id,
-            route.table_prefix,
-        )
-        if updated_row_count(status) == 0:
-            raise ShardRouteInactiveError(
-                f"Sharded route ({route.tenant_schema}, {route.bank_id}, prefix={route.table_prefix}) "
-                f"was deleted or replaced while applying shard step v{step.version} ({step.name})"
-            )
-        version = step.version
-
-    return version, len(pending)
+    return await _apply_pending_steps(conn, route, current_version, route_conn=route_conn, steps=steps, max_version=max_version)
 
 
 async def apply_pending_bucket_steps(
@@ -234,48 +253,4 @@ async def apply_pending_bucket_steps(
     max_version: int | None = None,
 ) -> tuple[int, int]:
     """Apply pending :class:`ShardStep` entries to a rollover pool bucket once per bucket."""
-    validated = validate_shard_steps(SHARD_STEPS if steps is None else steps)
-    pending = [
-        s for s in validated if s.version > current_version and (max_version is None or s.version <= max_version)
-    ]
-    if not pending:
-        return current_version, 0
-
-    from pg_bank_sharding.router import BUCKETS_TABLE, BankRoute
-
-    r_conn = route_conn or conn
-    validate_route_conn_transaction(conn, r_conn)
-
-    synthetic_route = BankRoute(
-        tenant_schema=bucket.tenant_schema,
-        bank_id=f"__bucket__:{bucket.table_prefix}",
-        backend="pooled",
-        table_prefix=bucket.table_prefix,
-    )
-    version = current_version
-    for step in pending:
-        logger.info(
-            "Applying shard step v%d (%s, upstream=%s) to pool bucket (%s, prefix=%s)",
-            step.version,
-            step.name,
-            step.upstream_revision,
-            bucket.tenant_schema,
-            bucket.table_prefix,
-        )
-        await step.apply(conn, synthetic_route)
-        status = await r_conn.execute(
-            f"UPDATE {BUCKETS_TABLE} "
-            "SET shard_schema_version = GREATEST(shard_schema_version, $1), synced_core_revision = NULL "
-            "WHERE tenant_schema = $2 AND table_prefix = $3 AND state IN ('active', 'sealed')",
-            step.version,
-            bucket.tenant_schema,
-            bucket.table_prefix,
-        )
-        if updated_row_count(status) == 0:
-            raise ShardRouteInactiveError(
-                f"Storage bucket ({bucket.tenant_schema}, prefix={bucket.table_prefix}) "
-                f"became inactive while applying shard step v{step.version} ({step.name})"
-            )
-        version = step.version
-
-    return version, len(pending)
+    return await _apply_pending_steps(conn, bucket, current_version, route_conn=route_conn, steps=steps, max_version=max_version)

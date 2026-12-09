@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -77,6 +79,7 @@ from pg_bank_sharding.router import (
     RouteStore,
     ShardingConfig,
     StorageBucket,
+    fetch_core_alembic_revisions,
     fq_ident,
     run_ignoring_missing_table,
 )
@@ -153,54 +156,17 @@ async def _open_reconcile_conns(
         await data_conn.close()
 
 
-async def _get_route_safe(route_conn: asyncpg.Connection, schema: str, bank_id: str) -> BankRoute | None:
+@asynccontextmanager
+async def _route_store_scope() -> AsyncIterator[RouteStore]:
     store = RouteStore(ShardingConfig.from_env())
     try:
-        return await store.get_route(route_conn, schema, bank_id)
+        yield store
     finally:
         store.close()
 
 
-async def _list_sharded_routes_safe(
-    route_conn: asyncpg.Connection, *, schema: str | None = None
-) -> list[BankRoute]:
-    store = RouteStore(ShardingConfig.from_env())
-    try:
-        try:
-            return await store.list_sharded_routes(route_conn, tenant_schema=schema)
-        except asyncpg.UndefinedTableError:
-            return []
-    finally:
-        store.close()
-
-
-async def _list_prefixed_routes_safe(
-    route_conn: asyncpg.Connection, *, schema: str | None = None
-) -> list[BankRoute]:
-    store = RouteStore(ShardingConfig.from_env())
-    try:
-        try:
-            return await store.list_prefixed_routes(route_conn, tenant_schema=schema)
-        except asyncpg.UndefinedTableError:
-            return []
-    finally:
-        store.close()
-
-
-async def _list_pool_buckets_safe(
-    route_conn: asyncpg.Connection,
-    *,
-    schema: str | None = None,
-    states: tuple[str, ...] = ("active", "sealed"),
-) -> list[StorageBucket]:
-    store = RouteStore(ShardingConfig.from_env())
-    try:
-        try:
-            return await store.list_buckets(route_conn, tenant_schema=schema, states=states, include_native=False)
-        except asyncpg.UndefinedTableError:
-            return []
-    finally:
-        store.close()
+def _echo_json(payload: Any) -> None:
+    typer.echo(json.dumps(payload, indent=2, default=str))
 
 
 @asynccontextmanager
@@ -475,8 +441,9 @@ async def run_sharded_rename_bank(
                 for bank in (old_bank_id, new_bank_id):
                     if await route_conn.fetchval(f"SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND bank_id=$2 AND migration_state<>'idle')", schema, bank):
                         raise RenameBankError("Rename requires promotion/recovery to finish; retry later")
-                route = await _get_route_safe(route_conn, schema, old_bank_id)
-                target_route = await _get_route_safe(route_conn, schema, new_bank_id)
+                async with _route_store_scope() as route_store:
+                    route = await route_store.get_route(route_conn, schema, old_bank_id)
+                    target_route = await route_store.get_route(route_conn, schema, new_bank_id)
                 if target_route is not None:
                     raise RenameBankError(
                         f"route for bank '{new_bank_id}' already exists in schema '{schema}' ({target_route.backend})"
@@ -503,26 +470,16 @@ async def run_sharded_rename_bank(
                         "could not lock the bank tables within 5s to prepare the rename; retry when fewer long transactions run"
                     ) from exc
                 try:
-                    if same_db:
-                        moved = await _move_scoped_bank_rows(
-                            conn,
-                            schema,
-                            old_bank_id,
-                            new_bank_id,
-                            route,
-                            dry_run=dry_run,
-                            rename_route_in_tx=True,
-                        )
-                    else:
-                        moved = await _move_scoped_bank_rows(
-                            conn,
-                            schema,
-                            old_bank_id,
-                            new_bank_id,
-                            route,
-                            dry_run=dry_run,
-                            rename_route_in_tx=False,
-                        )
+                    moved = await _move_scoped_bank_rows(
+                        conn,
+                        schema,
+                        old_bank_id,
+                        new_bank_id,
+                        route,
+                        dry_run=dry_run,
+                        rename_route_in_tx=same_db,
+                    )
+                    if not same_db:
                         if not dry_run:
                             if route_rows := await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id):
                                 moved[ROUTES_TABLE] = route_rows
@@ -779,14 +736,8 @@ async def _reembed_shard_table(
             if is_pool:
                 # Heal post-swap partial indexes if a previous run crashed after RENAME COLUMN.
                 await _reconcile_pool_post_swap_indexes(
-                    conn,
-                    schema,
-                    prefix,
-                    mu_table,
-                    ext,
-                    pool_members=pool_members,
-                    route_store=route_store,
-                    route_conn=route_conn,
+                    conn, schema, prefix, mu_table, ext,
+                    pool_members=pool_members, route_store=route_store, route_conn=route_conn,
                 )
             return 0
 
@@ -841,18 +792,23 @@ async def _reembed_shard_table(
     if is_pool:
         # Catch banks admitted to this pool during fill whose indexes lived on the dropped `embedding` column.
         await _reconcile_pool_post_swap_indexes(
-            conn,
-            schema,
-            prefix,
-            mu_table,
-            ext,
-            pool_members=pool_members,
-            route_store=route_store,
-            route_conn=route_conn,
+            conn, schema, prefix, mu_table, ext,
+            pool_members=pool_members, route_store=route_store, route_conn=route_conn,
         )
 
     await conn.execute(f"ANALYZE {mu_fq}")
     return done
+
+
+@asynccontextmanager
+async def _route_owner_lock(
+    conn: asyncpg.Connection, target_schema: str, bank_id: str, migrating_banks: set[str]
+) -> AsyncIterator[None]:
+    if bank_id in migrating_banks:
+        yield
+        return
+    async with session_lock(conn, OWNER, _advisory_key(target_schema, bank_id)):
+        yield
 
 
 async def _finish_schema_sharded(
@@ -865,11 +821,7 @@ async def _finish_schema_sharded(
     res = await finish_schema(conn, target_schema)
     for route in routes:
         if route.table_prefix:
-            async with AsyncExitStack() as shard_lock:
-                if route.bank_id not in migrating_banks:
-                    await shard_lock.enter_async_context(
-                        session_lock(conn, OWNER, _advisory_key(target_schema, route.bank_id))
-                    )
+            async with _route_owner_lock(conn, target_schema, route.bank_id, migrating_banks):
                 await _finish_shard_table(conn, target_schema, f"{route.table_prefix}_memory_units")
     for bucket in pool_buckets:
         async with bucket_advisory_lock(conn, target_schema, bucket.table_prefix):
@@ -910,11 +862,7 @@ async def _reembed_schema_sharded(
     shard_done = 0
     for route in routes:
         if route.table_prefix:
-            async with AsyncExitStack() as shard_lock:
-                if route.bank_id not in migrating_banks:
-                    await shard_lock.enter_async_context(
-                        session_lock(conn, OWNER, _advisory_key(target_schema, route.bank_id))
-                    )
+            async with _route_owner_lock(conn, target_schema, route.bank_id, migrating_banks):
                 shard_done += await _reembed_shard_table(
                     conn,
                     target_schema,
@@ -928,7 +876,9 @@ async def _reembed_schema_sharded(
                 )
     processed_pools: set[str] = set()
     while True:
-        current_pools = await _list_pool_buckets_safe(route_conn, schema=target_schema)
+        current_pools = await route_store.list_buckets(
+            route_conn, tenant_schema=target_schema, states=("active", "sealed"), include_native=False
+        )
         pending_pools = [b for b in current_pools if b.table_prefix not in processed_pools]
         if not pending_pools:
             break
@@ -1001,9 +951,14 @@ async def run_sharded_reembed(
                                     session_lock(conn, OWNER, _advisory_key(target_schema, bank_id))
                                 )
 
-                            routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
+                            routes = await route_store.list_sharded_routes(route_conn, tenant_schema=target_schema)
                             if finish:
-                                pool_buckets = await _list_pool_buckets_safe(route_conn, schema=target_schema)
+                                pool_buckets = await route_store.list_buckets(
+                                    route_conn,
+                                    tenant_schema=target_schema,
+                                    states=("active", "sealed"),
+                                    include_native=False,
+                                )
                                 results.append(
                                     await _finish_schema_sharded(
                                         conn, target_schema, routes, pool_buckets, migrating_banks
@@ -1077,13 +1032,17 @@ def reembed(
 async def _has_sharded_routes_for_schema(db_url: str, schema: str) -> bool:
     conn = await _admin_connect(db_url)
     try:
-        async with _open_route_conn(conn, db_url) as (route_conn, _):
-            if await _list_prefixed_routes_safe(route_conn, schema=schema):
+        async with _open_route_conn(conn, db_url) as (route_conn, _), _route_store_scope() as route_store:
+            if await route_store.list_prefixed_routes(route_conn, tenant_schema=schema):
                 return True
-            non_dropped_pools = await _list_pool_buckets_safe(
-                route_conn, schema=schema, states=("active", "sealed", "dropping")
+            return bool(
+                await route_store.list_buckets(
+                    route_conn,
+                    tenant_schema=schema,
+                    states=("active", "sealed", "dropping"),
+                    include_native=False,
+                )
             )
-            return bool(non_dropped_pools)
     finally:
         await conn.close()
 
@@ -1143,9 +1102,8 @@ async def _run_promotion_command(config: HindsightConfig, bank: str, schema: str
 def promote_bank(bank: str, schema: str = typer.Option("public", "--schema", "-s"),
                  dry_run: bool = typer.Option(False, "--dry-run")) -> None:
     """Promote a shared bank online, or inspect all eight tables without artifacts."""
-    import json
     result = asyncio.run(_run_promotion_command(_require_db_config(pg_only_cmd="promote-bank"), bank, schema, dry_run))
-    typer.echo(json.dumps(result, indent=2, default=str))
+    _echo_json(result)
 
 
 async def _set_policy(config: HindsightConfig, bank: str, schema: str, policy: str) -> None:
@@ -1249,18 +1207,7 @@ async def _status(config: HindsightConfig, schema: str | None) -> dict:
                         or 0
                     )
                 buckets_out.append(
-                    {
-                        "tenant_schema": b.tenant_schema,
-                        "table_prefix": b.table_prefix,
-                        "state": b.state,
-                        "live_banks": live_banks,
-                        "partial_vector_indexes": partial_indexes,
-                        "synced_core_revision": b.synced_core_revision,
-                        "shard_schema_version": b.shard_schema_version,
-                        "created_at": b.created_at,
-                        "sealed_at": b.sealed_at,
-                        "dropped_at": b.dropped_at,
-                    }
+                    dataclasses.asdict(b) | {"live_banks": live_banks, "partial_vector_indexes": partial_indexes}
                 )
             return {
                 "routes": [dict(r) for r in rows],
@@ -1277,8 +1224,7 @@ async def _status(config: HindsightConfig, schema: str | None) -> dict:
 @app.command(name="sharding-status")
 def sharding_status(schema: str | None = typer.Option(None, "--schema", "-s")) -> None:
     """Report durable policies, jobs, buckets, capacity and recovery/backoff errors."""
-    import json
-    typer.echo(json.dumps(asyncio.run(_status(_require_db_config(pg_only_cmd="sharding-status"),schema)),indent=2,default=str))
+    _echo_json(asyncio.run(_status(_require_db_config(pg_only_cmd="sharding-status"), schema)))
 
 
 async def _run_seal_pool(config: HindsightConfig, schema: str) -> dict[str, Any]:
@@ -1298,47 +1244,37 @@ async def _run_seal_pool(config: HindsightConfig, schema: str) -> dict[str, Any]
         schema=MANIFEST.migration_schema,
         context=ctx,
     )
-    route_store = RouteStore(cfg)
     conn = await _admin_connect(resolved_core)
     try:
         if not await table_exists(conn, schema, "memory_units"):
             raise ValueError(f"Schema {schema!r} is not initialized (missing memory_units)")
-        async with session_lock(conn, BUCKET, _advisory_key(schema, "allocator")):
-            bucket = await route_store.ensure_active_bucket(conn, schema)
-            async with session_lock(conn, ADMISSION, 0):
-                cap = await route_store.count_total_capacity(conn)
-                if cap["total"] >= cfg.max_sharded_banks:
-                    logger.warning(
-                        "Manual seal-pool exceeds configured shard capacity cap (%d/%d)",
-                        cap["total"],
-                        cfg.max_sharded_banks,
-                    )
-                next_prefix = await route_store.next_pool_prefix(conn, schema)
-                target_dim = await get_column_vector_dimension(conn, schema, "memory_units")
-                alembic_tbl = fq_ident(schema, "alembic_version")
-                rev_rows = await run_ignoring_missing_table(
-                    conn,
-                    lambda: conn.fetch(f"SELECT version_num FROM {alembic_tbl} ORDER BY version_num"),
-                    None,
-                    regclass_name=alembic_tbl,
-                )
-                core_rev = (
-                    ",".join(str(r["version_num"]) for r in rev_rows if r["version_num"])
-                    if rev_rows
-                    else None
-                )
-                initial_shard_ver = await route_store._resolve_initial_shard_version(conn, schema)
+        async with _route_store_scope() as route_store:
+            async with session_lock(conn, BUCKET, _advisory_key(schema, "allocator")):
+                bucket = await route_store.ensure_active_bucket(conn, schema)
+                async with session_lock(conn, ADMISSION, 0):
+                    cap = await route_store.count_total_capacity(conn)
+                    if cap["total"] >= cfg.max_sharded_banks:
+                        logger.warning(
+                            "Manual seal-pool exceeds configured shard capacity cap (%d/%d)",
+                            cap["total"],
+                            cfg.max_sharded_banks,
+                        )
+                    next_prefix = await route_store.next_pool_prefix(conn, schema)
+                    target_dim = await get_column_vector_dimension(conn, schema, "memory_units")
+                    revs = await fetch_core_alembic_revisions(conn, schema)
+                    core_rev = ",".join(revs) if revs else None
+                    initial_shard_ver = await route_store._resolve_initial_shard_version(conn, schema)
 
-                async with conn.transaction():
-                    await provision_pool_tables(conn, schema, next_prefix, embedding_dimension=target_dim)
-                    opened = await route_store.seal_and_open_pool(
-                        conn,
-                        schema,
-                        current_prefix=bucket.table_prefix,
-                        next_prefix=next_prefix,
-                        shard_schema_version=initial_shard_ver,
-                        core_revision=core_rev,
-                    )
+                    async with conn.transaction():
+                        await provision_pool_tables(conn, schema, next_prefix, embedding_dimension=target_dim)
+                        opened = await route_store.seal_and_open_pool(
+                            conn,
+                            schema,
+                            current_prefix=bucket.table_prefix,
+                            next_prefix=next_prefix,
+                            shard_schema_version=initial_shard_ver,
+                            core_revision=core_rev,
+                        )
         return {
             "tenant_schema": schema,
             "sealed_prefix": bucket.table_prefix,
@@ -1346,7 +1282,6 @@ async def _run_seal_pool(config: HindsightConfig, schema: str) -> dict[str, Any]
             "state": opened.state,
         }
     finally:
-        route_store.close()
         await conn.close()
 
 
@@ -1355,10 +1290,7 @@ def seal_pool(
     schema: str = typer.Option("public", "--schema", "-s", help="Tenant schema whose active pool should be sealed."),
 ) -> None:
     """Proactively seal the current active shared pool and open the next ``pool_NNNN`` bucket."""
-    import json
-
-    result = asyncio.run(_run_seal_pool(_require_db_config(pg_only_cmd="seal-pool"), schema))
-    typer.echo(json.dumps(result, indent=2, default=str))
+    _echo_json(asyncio.run(_run_seal_pool(_require_db_config(pg_only_cmd="seal-pool"), schema)))
 
 
 if __name__ == "__main__":

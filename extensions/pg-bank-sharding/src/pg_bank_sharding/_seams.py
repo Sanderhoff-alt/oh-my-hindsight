@@ -117,40 +117,16 @@ _sharded_select_selective_bm25_tokens = _wrap_bm25_table_arg(_orig_select_select
 _sharded_build_bm25_query_text = _wrap_bm25_table_arg(_orig_build_bm25_query_text)
 
 
-@functools.wraps(_orig_plan_bank_vector_indexes)
-async def _sharded_plan_bank_vector_indexes(
-    conn: Any,
-    schema: str,
-    bank_id: str,
-    *,
-    trigger: Any = _vih_mod.CoverageTrigger.FULL,
-) -> Any:
-    return await routed_plan_bank_vector_indexes(
-        _orig_plan_bank_vector_indexes,
-        conn,
-        schema,
-        bank_id,
-        trigger=trigger,
-    )
+def _wrap_routed(orig_fn: Any, routed_fn: Any) -> Any:
+    @functools.wraps(orig_fn)
+    async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        return await routed_fn(orig_fn, *args, **kwargs)
+
+    return _wrapped
 
 
-@functools.wraps(_orig_apply_bank_index_plan)
-async def _sharded_apply_bank_index_plan(
-    conn: Any,
-    schema: str,
-    index_clause: str,
-    plan: Any,
-    *,
-    dry_run: bool = False,
-) -> Any:
-    return await routed_apply_bank_index_plan(
-        _orig_apply_bank_index_plan,
-        conn,
-        schema,
-        index_clause,
-        plan,
-        dry_run=dry_run,
-    )
+_sharded_plan_bank_vector_indexes = _wrap_routed(_orig_plan_bank_vector_indexes, routed_plan_bank_vector_indexes)
+_sharded_apply_bank_index_plan = _wrap_routed(_orig_apply_bank_index_plan, routed_apply_bank_index_plan)
 
 
 @functools.wraps(_orig_reconcile_bank_vector_indexes)
@@ -164,19 +140,9 @@ async def _sharded_reconcile_bank_vector_indexes(*args: Any, **kwargs: Any) -> A
             return await _orig_reconcile_bank_vector_indexes(*args, **kwargs)
 
 
-@functools.wraps(_orig_drop_orphaned_bank_indexes)
-async def _sharded_drop_orphaned_bank_indexes(
-    conn: Any,
-    schema: str,
-    *,
-    dry_run: bool = False,
-) -> Any:
-    return await routed_drop_orphaned_bank_indexes(
-        _orig_drop_orphaned_bank_indexes,
-        conn,
-        schema,
-        dry_run=dry_run,
-    )
+_sharded_drop_orphaned_bank_indexes = _wrap_routed(
+    _orig_drop_orphaned_bank_indexes, routed_drop_orphaned_bank_indexes
+)
 
 
 _SEAM_PAIRS: tuple[tuple[Any, Any], ...] = (
@@ -199,10 +165,14 @@ def _iter_pg_submodules() -> dict[str, ModuleType]:
 
 
 def _rebind_module_attrs(modules: list[ModuleType]) -> None:
+    seen: set[int] = set()
     for mod in modules:
+        if id(mod) in seen:
+            continue
+        seen.add(id(mod))
         for attr_name, val in list(vars(mod).items()):
             for orig_fn, sharded_fn in _SEAM_PAIRS:
-                if val is orig_fn or val is sharded_fn:
+                if val is orig_fn:
                     setattr(mod, attr_name, sharded_fn)
                     break
 
