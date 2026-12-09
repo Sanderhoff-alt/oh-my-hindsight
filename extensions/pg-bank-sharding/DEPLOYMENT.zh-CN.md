@@ -32,6 +32,9 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | `auto` 采用三层存储模型：原生共享池（`pool 0`）、零拷贝滚动共享池（`pool_NNNN`）与在线提升的专属分片（`bank_<hex>`）；显式 `all_new`、`none`、`allowlist` 保留原有新建 Bank 分流行为，已持久化路由始终优先。 |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | `auto` 模式下单个活跃共享池的 live Bank 上限，达上限后不可逆封口并开辟 `pool_NNNN`。设为 `0` 关闭滚动池化（滚动升级期间保持 `0`，待全部副本升级重启后再启用）。 |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | `auto` 模式下自动触发在线提升的活跃行阈值（需至少间隔 10 分钟的两次限额采样，覆盖 `pool 0` 与 `pool_NNNN`）；设为 `0` 关闭阈值准入。 |
+| `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群级并发在线提升/恢复任务槽位上限（所有副本保持一致）。 |
+| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 统一容量上限，计入已发布独立分片 + 预留提升 + 活跃/封口滚动池；手动提升/`seal-pool` 告警后可超限，自动滚动池满时回退准入当前活跃池（所有副本保持一致）。 |
 | `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | `allowlist` 模式下逗号分隔的租户 PostgreSQL Schema 列表（例如 `tenant_acme,tenant_beta`）。 |
 | `EXT_PG_BANK_SHARDING_DATABASE_URL` | 未配置（复用主库） | 可选：将 `_omh_pg_bank_sharding.bank_storage_routes` 放到单独指定的 PostgreSQL 实例/库中（仅静态分流；在线提升与滚动池化须同库）。 |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | 未配置 | 可选：执行 `_omh_pg_bank_sharding` 迁移时的高权限/直连 PostgreSQL URL（取值顺序：`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`）。 |
@@ -86,17 +89,9 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
   4. 通过 `hindsight-admin import-bank` 将归档重新导回核心共享表；
   5. 确认不再存在任何 `<prefix>_*` 分表后，再清理路由元数据（`DROP SCHEMA _omh_pg_bank_sharding CASCADE;`）。
 
-## 在线提升与故障恢复
+## 6. 在线提升与故障恢复
 
-默认 `auto` 通过宽度上限（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`，满后封口当前共享池并零拷贝开辟 `pool_NNNN_*`）与深度上限（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`，将 `pool 0` 或 `pool_NNNN` 中的大 Bank 在线提升至专属 `bank_<hex>_*`）协同治理高 Bank 数与大 Bank。设置 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行在所属池表上使用局部 HNSW，达到 50 万行后提升至专属表和整表 HNSW。
-
-| 配置 | 默认值 | 行为 |
-| --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | 三层滚动池化 + 在线提升；保留显式 `none`、`allowlist`、`all_new` |
-| `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | 单个活跃共享池的 live Bank 上限，达上限封口并开辟 `pool_NNNN`；`0` 关闭滚动池化 |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样（覆盖 `pool 0` 与 `pool_NNNN`）；`0` 关闭阈值准入 |
-| `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 统一容量上限，计入已发布独立分片 + 预留提升 + 活跃/封口滚动池；手动提升/`seal-pool` 告警后可超限，自动滚动池满时回退准入当前活跃池 |
+默认 `auto` 通过宽度上限（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`，满后封口当前共享池并零拷贝开辟 `pool_NNNN_*`）与深度上限（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`，将 `pool 0` 或 `pool_NNNN` 中的大 Bank 在线提升至专属 `bank_<hex>_*`）协同治理高 Bank 数与大 Bank。设置 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行在所属池表上使用局部 HNSW，达到 50 万行后提升至专属表和整表 HNSW（各参数默认值见第 2 节）。
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -114,11 +109,9 @@ Dry-run 展示全部 8 张表的行数和源池关系空间估计，不创建任
 
 ### 协调与部署契约
 
-启用滚动池化（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`）或开始提升前，必须先将**全部 API 和 Worker 节点**升级并重启到支持 `'pooled'` 与保护机制的版本（滚动升级期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`）；仅靠直查路由无法阻止旧版本进程或防止旧节点将 `'pooled'` 行误路由至原生 `memory_units`。数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价普通 DSN，独立路由库仍支持静态分流但不支持在线提升或滚动池化。会话租约要求直连或具有会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
-
-逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任检出连接 memo。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
-
-删除、重命名按 ownership、排序后的排他 Bank fence、核心行锁的顺序执行。 完整删除先清除迁移产物再允许重建，重命名要求两个名字均无未完成迁移。 普通分片维护使用同一 ownership 命名空间。长请求或读者会延后切换，不会被强杀； 排他锁获取和发布事务各有 5 秒预算，仅影响该 Bank。
+- **滚动升级顺序**：启用滚动池化（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`）或开始提升前，必须先将**全部 API 和 Worker 节点**升级并重启到支持 `'pooled'` 与保护机制的版本（滚动升级期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`），防止旧节点将 `'pooled'` 行误路由至原生 `memory_units`。
+- **同库与会话亲和要求**：数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库（独立路由库仅支持静态分流，不支持在线提升或滚动池化）；会话级 advisory 租约要求直连或具备会话亲和性的 PostgreSQL（不支持纯事务级连接池）。
+- **并发切流影响**：长请求或只读流会延后切换而不会被强杀，排他锁获取与发布事务各有 5 秒预算且仅影响目标 Bank；已打开的 `REPEATABLE READ` / `SERIALIZABLE` 快照不支持选路，请使用原生 `READ COMMITTED` 并在新事务重试。底层共享/排他租约与锁序细节见 [设计文档](DESIGN.zh-CN.md#在线提升与故障恢复)。
 
 ### 在线提升的 PostgreSQL 调优
 

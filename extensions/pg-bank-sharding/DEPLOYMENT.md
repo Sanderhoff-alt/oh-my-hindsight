@@ -32,6 +32,9 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | --- | --- | --- |
 | `EXT_PG_BANK_SHARDING_MODE` | `auto` | `auto` scales across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). Explicit `all_new`, `none`, and `allowlist` retain their new-bank routing behavior; durable routes remain authoritative. |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Maximum live memory banks per active shared pool in `auto` mode before irreversibly sealing it and opening `pool_NNNN`. Set `0` to disable pooled rollover (keep during rolling upgrades until all replicas run `pooled`-aware binaries). |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Active-row threshold for automatic online promotion in `auto` mode (two capped samples at least 10 minutes apart, covering `pool 0` and `pool_NNNN`); `0` disables threshold admission. |
+| `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster-wide concurrency cap for online promotion and recovery slots (keep identical across replicas). |
+| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Unified capacity cap across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool (keep identical across replicas). |
 | `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | Comma-separated PostgreSQL tenant schema names enabled for sharding when `EXT_PG_BANK_SHARDING_MODE=allowlist` (for example, `tenant_acme,tenant_beta`). |
 | `EXT_PG_BANK_SHARDING_DATABASE_URL` | Unset (uses primary PG) | Optional PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes` (static routing only; online promotion and pooled rollover require same-DB). |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | Unset | Optional high-privilege/direct PostgreSQL URL used when running `_omh_pg_bank_sharding` Alembic migrations (`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`). |
@@ -85,17 +88,9 @@ Unlike read-side/parser extensions, **`pg-bank-sharding` owns the storage locati
    - Re-import the exported archives into shared storage (`hindsight-admin import-bank ...`);
    - Optionally drop `_omh_pg_bank_sharding` once confirmed no sharded tables remain (`DROP SCHEMA _omh_pg_bank_sharding CASCADE;`).
 
-## Online promotion and recovery
+## 6. Online Promotion & Recovery
 
-Default `auto` combines width capping (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`, default `200`, sealing the active shared pool and rolling over to empty `pool_NNNN_*` tables with zero copy) and depth capping (`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`, default `500000`, promoting elephant banks online from `pool 0` or `pool_NNNN` to dedicated `bank_<hex>_*` shards). Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` is set; 10k–500k use per-bank partial HNSW on their pool table; at 500k the extension promotes to dedicated full-table HNSW.
-
-| Setting | Default | Behavior |
-| --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | Three-tier pooled rollover + online promotion; explicit `none`, `allowlist`, `all_new` remain supported |
-| `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Max live memory banks per active shared pool before sealing and opening `pool_NNNN`; `0` disables rollover |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart (in `pool 0` or `pool_NNNN`); `0` disables threshold admission |
-| `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Unified capacity cap across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool |
+Default `auto` combines width capping (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`, default `200`, sealing the active shared pool and rolling over to empty `pool_NNNN_*` tables with zero copy) and depth capping (`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`, default `500000`, promoting elephant banks online from `pool 0` or `pool_NNNN` to dedicated `bank_<hex>_*` shards). Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` is set; 10k–500k use per-bank partial HNSW on their pool table; at 500k the extension promotes to dedicated full-table HNSW (see Section 2 for all variable defaults).
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -111,13 +106,11 @@ Dry-run reports all eight row counts and source-pool relation size estimates wit
 
 The durable states are `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`; `failed` exposes error/backoff and any incomplete teardown. The worker runs through the store's initialize/shutdown lifecycle in both APIs and standalone workers, waits for resolved PostgreSQL/migrated metadata, recovers interrupted jobs in every mode, and sweeps empty `sealed`/`dropping` rollover pools for crash-resumable GC. Failed pre-publication work is aborted from source-pool authority and backed off (initially 900 seconds). After publication, recovery only resumes forward cleanup. `sharding-status` exposes `routes`, `buckets` (live banks, partial vector index count, state, revisions), `capacity_used`, `capacity_breakdown`, `auto_capacity`, and `pool_max_banks`. Temporary CLI stores do not start a threshold scan. Keep cap settings identical across replicas.
 
-### Coordination and deployment contract
+### Coordination & Deployment Contract
 
-Upgrade and restart **every API and worker node** with `pooled`-aware, protection-aware code (keeping `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0` during rolling upgrade) before enabling pooled rollover (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`) or admitting promotion; direct route lookups alone cannot fence an old binary or prevent legacy nodes from misrouting `'pooled'` rows to native `memory_units`. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote or roll over pools. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
-
-A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing any stale checkout memo. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
-
-Delete and rename acquire ownership before sorted exclusive bank fences and core row locks. Full deletion cleans migration artifacts before recreation; rename requires neither key to be migrating. Ordinary shard maintenance coordinates through the same ownership namespace. Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication have separate five-second budgets and affect only that bank.
+- **Rolling upgrade order**: Upgrade and restart **every API and worker node** with `pooled`-aware, protection-aware binaries (keeping `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0` during rollout) before enabling pooled rollover (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`) or admitting promotion, so legacy nodes never misroute `'pooled'` rows to native `memory_units`.
+- **Same-DB & session-affinity requirement**: Data, routing, and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database (separate routing DBs support static routing only, not online promotion or pooled rollover). Session advisory leases require direct or session-affine PostgreSQL connections (transaction-only pooling is unsupported).
+- **Cutover behavior**: Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication each have a 5-second budget and affect only the target bank. Already-open `REPEATABLE READ`/`SERIALIZABLE` snapshots are rejected for routed access; use native `READ COMMITTED` and retry on a fresh transaction. For internal lease and lock-order details, see the [Design Document](DESIGN.md#online-promotion-and-recovery).
 
 ### PostgreSQL tuning for online promotion
 
