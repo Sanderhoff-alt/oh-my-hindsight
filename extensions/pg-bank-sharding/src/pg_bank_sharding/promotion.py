@@ -14,7 +14,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +55,21 @@ def decode(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
 
 
+def _prefixed_name(prefix: str | None, table_name: str) -> str:
+    return f'{prefix}_{table_name}' if prefix else table_name
+
+
+def _fk_join(fk: Any, left: str, right: str) -> str:
+    return ' AND '.join(
+        f'{left}.{quote_ident(a)}={right}.{quote_ident(b)}'
+        for a, b in zip(fk['local_cols'], fk['ref_cols'], strict=True)
+    )
+
+
+def _json_array(items: Any) -> str:
+    return '[' + ','.join(items) + ']'
+
+
 @dataclass
 class Table:
     name: str
@@ -81,10 +96,7 @@ class Table:
         return ",".join(self.key_expressions(alias))
 
     def relation(self, target: bool = False) -> str:
-        if target:
-            return fq_ident(self.schema, f'{self.prefix}_{self.name}')
-        src_name = f'{self.source_prefix}_{self.name}' if self.source_prefix else self.name
-        return fq_ident(self.schema, src_name)
+        return fq_ident(self.schema, _prefixed_name(self.prefix if target else self.source_prefix, self.name))
 
     def key(self, alias: str = 's') -> str:
         args = ','.join(f"'{c}',{alias}.{quote_ident(c)}" for c in self.pk)
@@ -110,11 +122,8 @@ class Table:
     def predicate(self, alias: str = 's', bank: str = '$1') -> str:
         if self.direct:
             return f'{alias}.bank_id = {bank}'
-        if self.name == 'unit_entities':
-            mu = f'{self.source_prefix}_memory_units' if self.source_prefix else 'memory_units'
-            return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, mu)} owner_bank WHERE owner_bank.id={alias}.unit_id AND owner_bank.bank_id={bank})'
-        ent = f'{self.source_prefix}_entities' if self.source_prefix else 'entities'
-        return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, ent)} owner_bank WHERE owner_bank.id={alias}.entity_id_1 AND owner_bank.bank_id={bank})'
+        owner_tbl, fk_col = ('memory_units', 'unit_id') if self.name == 'unit_entities' else ('entities', 'entity_id_1')
+        return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, _prefixed_name(self.source_prefix, owner_tbl))} owner_bank WHERE owner_bank.id={alias}.{fk_col} AND owner_bank.bank_id={bank})'
 
 
 async def catalog(conn: Any, schema: str, prefix: str, *, source_prefix: str | None = None) -> dict[str, Table]:
@@ -176,9 +185,16 @@ class Promotion:
     def _source_prefix_key(self) -> str:
         return self.source_prefix or ''
 
+    def _active_route_filter(self, alias: str = 'r') -> str:
+        src_filter = quote_literal(self._source_prefix_key())
+        return (
+            f"{alias}.backend IN ('shared','pooled') "
+            f"AND COALESCE({alias}.promotion_source_prefix, COALESCE({alias}.table_prefix, ''))={src_filter} "
+            f"AND {alias}.migration_state IN ('preparing','backfilling','catching_up','cutting_over')"
+        )
+
     def _capture_function(self, table_name: str) -> str:
-        suffix = f'{self.schema}_{self.source_prefix}_{table_name}' if self.source_prefix else f'{self.schema}_{table_name}'
-        return fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', suffix))
+        return fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', f'{self.schema}_{_prefixed_name(self.source_prefix, table_name)}'))
 
     async def validate(self) -> str:
         await self.store._ensure_core_backend()
@@ -269,14 +285,13 @@ class Promotion:
         for t in self.tables.values():
             for fk in t.fks:
                 parent = self.tables[fk['ref_table']]
-                join = ' AND '.join(f's.{quote_ident(a)}=p.{quote_ident(b)}' for a,b in zip(fk['local_cols'],fk['ref_cols'],strict=True))
                 if await conn.fetchval(f'''SELECT EXISTS(SELECT 1 FROM {t.relation()} s
-                    JOIN {parent.relation()} p ON {join} WHERE {t.predicate()} AND NOT ({parent.predicate('p')}))''', self.bank):
+                    JOIN {parent.relation()} p ON {_fk_join(fk, 's', 'p')} WHERE {t.predicate()} AND NOT ({parent.predicate('p')}))''', self.bank):
                     raise ValueError(f'Cross-bank foreign key in {t.name} cannot be isolated')
         mu_rel = (
             self.tables['memory_units'].relation()
             if 'memory_units' in self.tables
-            else fq_ident(self.schema, f'{self.source_prefix}_memory_units' if self.source_prefix else 'memory_units')
+            else fq_ident(self.schema, _prefixed_name(self.source_prefix, 'memory_units'))
         )
         if await conn.fetchval('''SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass
             AND tgname='hindsight_reembed' AND NOT tgisinternal)''', mu_rel):
@@ -308,11 +323,7 @@ class Promotion:
         self.load(row)
         self.tables = await catalog(conn, self.schema, self.prefix, source_prefix=self.source_prefix)
         try:
-            for _ in range(100):
-                async with conn.transaction(isolation='repeatable_read'):
-                    n = await self.consume(conn)
-                if n < BATCH_SIZE:
-                    break
+            await self._drain_deltas(conn)
             await self.cutover(conn)
             await self.cleanup(conn)
             return {'bank_id': self.bank, 'backend': 'sharded', 'table_prefix': self.prefix}
@@ -558,17 +569,14 @@ class Promotion:
         return function
 
     def emit(self, table: Table, alias: str, bank_expr: str, op: str) -> str:
-        src_filter = quote_literal(self._source_prefix_key())
         return f'''INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
             SELECT TG_TABLE_SCHEMA,r.bank_id,r.attempt_id,'{table.name}','{op}',{table.key(alias)}
             FROM {ROUTES_TABLE} r WHERE r.tenant_schema=TG_TABLE_SCHEMA AND r.bank_id={bank_expr}
-              AND r.backend IN ('shared','pooled')
-              AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter}
-              AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over');'''
+              AND {self._active_route_filter('r')};'''
 
     def _indirect_emit_lines(self, t: Table, alias: str, active_array: str | None) -> list[str]:
         parent_base, col = ('memory_units', 'unit_id') if t.name == 'unit_entities' else ('entities', 'entity_id_1')
-        parent_rel = fq_ident(self.schema, f'{self.source_prefix}_{parent_base}' if self.source_prefix else parent_base)
+        parent_rel = fq_ident(self.schema, _prefixed_name(self.source_prefix, parent_base))
         op = 'D' if alias == 'OLD' else 'U'
         src_filter = quote_literal(self._source_prefix_key())
         parent_lookup = f'(SELECT p.bank_id FROM {parent_rel} p WHERE p.id={alias}.{col})'
@@ -608,7 +616,6 @@ class Promotion:
             if active_banks
             else None
         )
-        src_filter = quote_literal(self._source_prefix_key())
         lines: list[str] = []
         if t.direct and active_array:
             lines.append(
@@ -631,15 +638,12 @@ class Promotion:
                     for fk in child.fks:
                         if fk['ref_table'] != t.name:
                             continue
-                        predicate = ' AND '.join(f'c.{quote_ident(a)}=OLD.{quote_ident(b)}' for a, b in zip(fk['local_cols'], fk['ref_cols'], strict=True))
                         changed = ' OR '.join(f'OLD.{quote_ident(c)} IS DISTINCT FROM NEW.{quote_ident(c)}' for c in set(fk['ref_cols']) | {'bank_id'})
                         lines.append(f'''IF TG_OP='DELETE' OR ({changed}) THEN
                           INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
                           SELECT TG_TABLE_SCHEMA,r.bank_id,r.attempt_id,'{child.name}','D',{child.key('c')}
                           FROM {child.relation()} c JOIN {ROUTES_TABLE} r ON r.tenant_schema=TG_TABLE_SCHEMA
-                          AND r.bank_id=OLD.bank_id AND r.backend IN ('shared','pooled')
-                          AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter}
-                          AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over') WHERE {predicate};
+                          AND r.bank_id=OLD.bank_id AND {self._active_route_filter('r')} WHERE {_fk_join(fk, 'c', 'OLD')};
                           END IF;''')
             lines.append('END IF;')
         return '\n'.join(lines) + "\nIF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;"
@@ -731,10 +735,7 @@ class Promotion:
 
     async def _verify_reconciled(self, conn: Any, keys: dict[str, set[str]]) -> None:
         for t in self.tables.values():
-            if not keys[t.name]:
-                continue
-            arg = '[' + ','.join(keys[t.name]) + ']'
-            if await self._page_has_mismatch(conn, t, arg):
+            if keys[t.name] and await self._page_has_mismatch(conn, t, _json_array(keys[t.name])):
                 raise RuntimeError(f'Reconciliation validation failed: {t.name}')
 
     async def reconcile(self, conn: Any, dirty: dict[str, list]) -> None:
@@ -748,13 +749,12 @@ class Promotion:
             for name,t in self.tables.items():
                 if not keys[name]:
                     continue
-                arg = '['+','.join(keys[name])+']'
+                arg = _json_array(keys[name])
                 for fk in t.fks:
                     p = self.tables[fk['ref_table']]
-                    join = ' AND '.join(f's.{quote_ident(a)}=p.{quote_ident(b)}' for a,b in zip(fk['local_cols'],fk['ref_cols'],strict=True))
                     found = await conn.fetch(
                         f'SELECT DISTINCT {p.key("p")} pk FROM {t.relation()} s '
-                        f'JOIN {p.relation()} p ON {join} '
+                        f'JOIN {p.relation()} p ON {_fk_join(fk, "s", "p")} '
                         f'WHERE {t.match("s","$1")} AND {t.predicate("s","$2")} '
                         f'AND NOT EXISTS (SELECT 1 FROM {p.relation(True)} tp WHERE {p.same_key("tp","p")})',
                         arg,
@@ -772,13 +772,15 @@ class Promotion:
         # Delete source-absent children before parents; upsert present parents before children.
         for t in reversed(list(self.tables.values())):
             if keys[t.name]:
-                arg = '['+','.join(keys[t.name])+']'
-                await conn.execute(f'''DELETE FROM {t.relation(True)} s WHERE {t.match('s','$1')}
-                    AND NOT EXISTS(SELECT 1 FROM {t.relation()} p WHERE {t.same_key('p','s')} AND {t.predicate('p','$2')})''',arg,self.bank)
+                await conn.execute(
+                    f'''DELETE FROM {t.relation(True)} s WHERE {t.match('s','$1')}
+                    AND NOT EXISTS(SELECT 1 FROM {t.relation()} p WHERE {t.same_key('p','s')} AND {t.predicate('p','$2')})''',
+                    _json_array(keys[t.name]), self.bank,
+                )
         for t in self.tables.values():
             if not keys[t.name]:
                 continue
-            arg = '['+','.join(keys[t.name])+']'
+            arg = _json_array(keys[t.name])
             columns = ','.join(quote_ident(c) for c in t.columns)
             pk = ','.join('('+e+')' for e in t.index_keys)
             updates = ','.join(f'{quote_ident(c)}=EXCLUDED.{quote_ident(c)}' for c in t.columns if c not in t.pk)
@@ -786,12 +788,7 @@ class Promotion:
             await conn.execute(f'''INSERT INTO {t.relation(True)} ({columns}) OVERRIDING SYSTEM VALUE
                 SELECT {columns} FROM {t.relation()} s WHERE {t.match('s','$1')} AND {t.predicate('s','$2')}
                 ON CONFLICT ({pk}) {conflict}''',arg,self.bank)
-            for identity in t.identities:
-                sequence = await conn.fetchval('SELECT pg_get_serial_sequence($1,$2)',t.relation(True),identity)
-                if sequence:
-                    await conn.fetchval(f"""SELECT setval($1::regclass,GREATEST(
-                        (SELECT last_value FROM {sequence}),COALESCE((SELECT max({quote_ident(identity)})
-                        FROM {t.relation()} s WHERE {t.match('s','$2')}),1)),true)""",sequence,arg)
+            await self._sync_identities(conn, t, source_match_arg=arg)
         await self._verify_reconciled(conn, keys)
 
     async def consume(self, conn: Any, *, final: bool = False) -> int:
@@ -887,46 +884,89 @@ class Promotion:
             )
             await self.save(conn, 'backfilling')
 
-    async def _sync_target_identities(self, conn: Any, t: Table) -> None:
+    async def _sync_identities(self, conn: Any, t: Table, *, source_match_arg: str | None = None) -> None:
         for identity in t.identities:
             sequence = await conn.fetchval('SELECT pg_get_serial_sequence($1,$2)', t.relation(True), identity)
-            if sequence:
+            if not sequence:
+                continue
+            if source_match_arg is not None:
+                await conn.fetchval(
+                    f'SELECT setval($1::regclass, GREATEST((SELECT last_value FROM {sequence}), '
+                    f'COALESCE((SELECT max({quote_ident(identity)}) FROM {t.relation()} s WHERE {t.match("s", "$2")}), 1)), true)',
+                    sequence,
+                    source_match_arg,
+                )
+            else:
                 await conn.fetchval(
                     f'SELECT setval($1::regclass, GREATEST((SELECT last_value FROM {sequence}), '
                     f'COALESCE((SELECT max({quote_ident(identity)}) FROM {t.relation(True)}), 1)), true)',
                     sequence,
                 )
 
-    async def _copy_table(self, conn: Any, t: Table) -> None:
-        state = self.progress.get('copy', {}).get(t.name)
-        if state == 'done':
-            return
+    async def _sync_target_identities(self, conn: Any, t: Table) -> None:
+        await self._sync_identities(conn, t)
+
+    async def _scan_ctid_blocks(
+        self,
+        conn: Any,
+        t: Table,
+        *,
+        phase: str,
+        progress_key: str,
+        save_state: str | None,
+        make_checkpoint: Callable[[int, int], Any],
+        on_block: Callable[[int, int, int], Awaitable[None]],
+        done_value: Any,
+        on_complete: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         relfilenode = await self._table_relfilenode(conn, t)
-        block = self._ctid_scan_start(state, relfilenode, t.name, 'copy')
+        state = self.progress.get(progress_key, {}).get(t.name)
+        block = self._ctid_scan_start(state, relfilenode, t.name, phase)
         while True:
             total_blocks = await self._table_blocks(conn, t)
             while block < total_blocks:
                 end_block = min(block + COPY_BLOCK_RANGE, total_blocks)
-                self.progress.setdefault('copy', {})[t.name] = {'block': end_block, 'relfilenode': relfilenode}
-                await self._copy_block(conn, t, block, end_block)
+                await on_block(block, end_block, relfilenode)
                 block = end_block
-                await asyncio.sleep(0)
             current_node = await self._table_relfilenode(conn, t)
             if current_node != relfilenode:
                 logger.warning(
-                    'Table %s relfilenode changed (%s -> %s) during copy; restarting ctid scan',
+                    'Table %s relfilenode changed (%s -> %s) during %s; restarting ctid scan',
                     t.name,
                     relfilenode,
                     current_node,
+                    phase,
                 )
                 relfilenode, block = current_node, 0
-                self.progress.setdefault('copy', {})[t.name] = {'block': 0, 'relfilenode': relfilenode}
-                await self.save(conn, 'backfilling')
+                self.progress.setdefault(progress_key, {})[t.name] = make_checkpoint(0, relfilenode)
+                await self.save(conn, save_state)
                 continue
-            await self._sync_target_identities(conn, t)
-            self.progress.setdefault('copy', {})[t.name] = 'done'
-            await self.save(conn, 'backfilling')
+            if on_complete is not None:
+                await on_complete()
+            self.progress.setdefault(progress_key, {})[t.name] = done_value
+            await self.save(conn, save_state)
             return
+
+    async def _copy_table(self, conn: Any, t: Table) -> None:
+        if self.progress.get('copy', {}).get(t.name) == 'done':
+            return
+
+        async def _on_block(block: int, end_block: int, relfilenode: int) -> None:
+            self.progress.setdefault('copy', {})[t.name] = {'block': end_block, 'relfilenode': relfilenode}
+            await self._copy_block(conn, t, block, end_block)
+            await asyncio.sleep(0)
+
+        await self._scan_ctid_blocks(
+            conn,
+            t,
+            phase='copy',
+            progress_key='copy',
+            save_state='backfilling',
+            make_checkpoint=lambda blk, node: {'block': blk, 'relfilenode': node},
+            on_block=_on_block,
+            done_value='done',
+            on_complete=lambda: self._sync_target_identities(conn, t),
+        )
 
     async def _verify_target_phantoms(self, conn: Any, t: Table, cursor: Any) -> None:
         while True:
@@ -954,59 +994,45 @@ class Promotion:
     async def _verify_source_blocks(self, conn: Any, t: Table) -> None:
         s_cols = ','.join(f's.{quote_ident(c)}' for c in t.columns)
         dst_cols = ','.join(f'dst.{quote_ident(c)}' for c in t.columns)
-        relfilenode = await self._table_relfilenode(conn, t)
-        state = self.progress.get('verify', {}).get(t.name)
-        block = self._ctid_scan_start(state, relfilenode, t.name, 'verify')
-        while True:
-            total_blocks = await self._table_blocks(conn, t)
-            while block < total_blocks:
-                end_block = min(block + COPY_BLOCK_RANGE, total_blocks)
-                rows = await conn.fetch(
-                    f'''SELECT {t.key('s')} AS pk FROM {t.relation()} s
-                        WHERE {t.predicate()}
-                          AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
-                          AND s.ctid < ('(' || $3::bigint || ',1)')::tid
-                          AND NOT EXISTS (
-                              SELECT 1 FROM {t.relation(True)} dst
-                              WHERE {t.same_key('dst', 's')}
-                                AND NOT EXISTS (SELECT {s_cols} EXCEPT SELECT {dst_cols})
-                          )''',
-                    self.bank,
-                    block,
-                    end_block,
-                )
-                pks = [decode(r['pk']) for r in rows]
-                for i in range(0, len(pks), BATCH_SIZE):
-                    async with conn.transaction(isolation='repeatable_read'):
-                        await self.reconcile(conn, {t.name: pks[i : i + BATCH_SIZE]})
-                        await self.save(conn, 'catching_up')
-                    await asyncio.sleep(0)
-                block = end_block
-                self.progress.setdefault('verify', {})[t.name] = {
-                    'phase': 'source_scan',
-                    'block': block,
-                    'relfilenode': relfilenode,
-                }
-                await self.save(conn, 'catching_up')
-            current_node = await self._table_relfilenode(conn, t)
-            if current_node != relfilenode:
-                logger.warning(
-                    'Table %s relfilenode changed (%s -> %s) during verify; restarting ctid scan',
-                    t.name,
-                    relfilenode,
-                    current_node,
-                )
-                relfilenode, block = current_node, 0
-                self.progress.setdefault('verify', {})[t.name] = {
-                    'phase': 'source_scan',
-                    'block': 0,
-                    'relfilenode': relfilenode,
-                }
-                await self.save(conn, 'catching_up')
-                continue
-            self.progress.setdefault('verify', {})[t.name] = 'done'
+
+        async def _on_block(block: int, end_block: int, relfilenode: int) -> None:
+            rows = await conn.fetch(
+                f'''SELECT {t.key('s')} AS pk FROM {t.relation()} s
+                    WHERE {t.predicate()}
+                      AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
+                      AND s.ctid < ('(' || $3::bigint || ',1)')::tid
+                      AND NOT EXISTS (
+                          SELECT 1 FROM {t.relation(True)} dst
+                          WHERE {t.same_key('dst', 's')}
+                            AND NOT EXISTS (SELECT {s_cols} EXCEPT SELECT {dst_cols})
+                      )''',
+                self.bank,
+                block,
+                end_block,
+            )
+            pks = [decode(r['pk']) for r in rows]
+            for i in range(0, len(pks), BATCH_SIZE):
+                async with conn.transaction(isolation='repeatable_read'):
+                    await self.reconcile(conn, {t.name: pks[i : i + BATCH_SIZE]})
+                    await self.save(conn, 'catching_up')
+                await asyncio.sleep(0)
+            self.progress.setdefault('verify', {})[t.name] = {
+                'phase': 'source_scan',
+                'block': end_block,
+                'relfilenode': relfilenode,
+            }
             await self.save(conn, 'catching_up')
-            return
+
+        await self._scan_ctid_blocks(
+            conn,
+            t,
+            phase='verify',
+            progress_key='verify',
+            save_state='catching_up',
+            make_checkpoint=lambda blk, node: {'phase': 'source_scan', 'block': blk, 'relfilenode': node},
+            on_block=_on_block,
+            done_value='done',
+        )
 
     async def _verify_table(self, conn: Any, t: Table) -> None:
         state = self.progress.get('verify', {}).get(t.name)
@@ -1165,50 +1191,96 @@ class Promotion:
             await asyncio.sleep(0.01)
         return batch
 
+    async def _drop_source_bank_vector_indexes(self, conn: Any, *, strict_fact_types: bool) -> None:
+        src_mu_rel = self.tables['memory_units'].relation()
+        bank_pred_sql = (
+            "(strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || quote_literal($2::text) || '::text)') > 0 "
+            "OR strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || CASE "
+            "WHEN current_setting('standard_conforming_strings') = 'on' "
+            "THEN '''' || replace($2::text, '''', '''''') || '''' "
+            "ELSE ltrim(quote_literal($2::text), 'E') END || '::text)') > 0)"
+        )
+        am_names = ['hnsw', 'diskann', 'vchordrq', 'scann', 'ivfflat']
+        if strict_fact_types:
+            from hindsight_api.engine.retain.bank_utils import _BANK_INDEX_FACT_TYPES, _bank_index_name
+
+            internal_id = await conn.fetchval(
+                f'SELECT internal_id FROM {fq_ident(self.schema, "banks")} WHERE bank_id=$1', self.bank
+            )
+            names = {_bank_index_name(ft, str(internal_id)): ft for ft in _BANK_INDEX_FACT_TYPES} if internal_id else {}
+            indexes = await conn.fetch(
+                f"""SELECT i.relname
+                    FROM pg_index x
+                    JOIN pg_class i ON i.oid=x.indexrelid
+                    JOIN pg_am am ON am.oid=i.relam
+                    JOIN unnest($4::text[], $5::text[]) AS expected(index_name, fact_type)
+                      ON expected.index_name = i.relname
+                    WHERE x.indrelid=$1::regclass AND x.indpred IS NOT NULL AND am.amname=ANY($3::text[])
+                      AND {bank_pred_sql}
+                      AND strpos(pg_get_expr(x.indpred,x.indrelid), '(fact_type = ' || quote_literal(expected.fact_type) || '::text)') > 0""",
+                src_mu_rel,
+                self.bank,
+                am_names,
+                list(names.keys()),
+                list(names.values()),
+            )
+        else:
+            indexes = await conn.fetch(
+                f"""SELECT i.relname
+                    FROM pg_index x
+                    JOIN pg_class i ON i.oid=x.indexrelid
+                    JOIN pg_am am ON am.oid=i.relam
+                    WHERE x.indrelid=$1::regclass AND x.indpred IS NOT NULL
+                      AND i.relname LIKE 'idx\\_mu\\_emb\\_%' AND am.amname=ANY($3::text[])
+                      AND {bank_pred_sql}""",
+                src_mu_rel,
+                self.bank,
+                am_names,
+            )
+        for idx in indexes:
+            await self.ddl(
+                conn,
+                f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(self.schema, idx["relname"])}',
+                relation=src_mu_rel,
+                transactional=False,
+                statement_timeout='5s',
+            )
+
     async def _cleanup_table(self, conn: Any, t: Table) -> None:
-        state = self.progress.get('cleanup', {}).get(t.name)
-        if state is True:
+        if self.progress.get('cleanup', {}).get(t.name) is True:
             return
         if not await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {t.relation()} s WHERE {t.predicate()})', self.bank):
             self.progress.setdefault('cleanup', {})[t.name] = True
             await self.save(conn)
             return
-        relfilenode = await self._table_relfilenode(conn, t)
-        block = self._ctid_scan_start(state, relfilenode, t.name, 'cleanup')
         batch = CLEANUP_BATCH_INITIAL
-        while True:
-            total_blocks = await self._table_blocks(conn, t)
-            while block < total_blocks:
-                end_block = min(block + COPY_BLOCK_RANGE, total_blocks)
-                rows = await conn.fetch(
-                    f'''SELECT s.ctid FROM {t.relation()} s
-                        WHERE {t.predicate()}
-                          AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
-                          AND s.ctid < ('(' || $3::bigint || ',1)')::tid''',
-                    self.bank,
-                    block,
-                    end_block,
-                )
-                if rows:
-                    batch = await self._delete_ctids(conn, t, [r['ctid'] for r in rows], batch)
-                block = end_block
-                self.progress.setdefault('cleanup', {})[t.name] = {'block': block, 'relfilenode': relfilenode}
-                await self.save(conn)
-            current_node = await self._table_relfilenode(conn, t)
-            if current_node != relfilenode:
-                logger.warning(
-                    'Table %s relfilenode changed (%s -> %s) during cleanup; restarting ctid scan',
-                    t.name,
-                    relfilenode,
-                    current_node,
-                )
-                relfilenode, block = current_node, 0
-                self.progress.setdefault('cleanup', {})[t.name] = {'block': 0, 'relfilenode': relfilenode}
-                await self.save(conn)
-                continue
-            self.progress.setdefault('cleanup', {})[t.name] = True
+
+        async def _on_block(block: int, end_block: int, relfilenode: int) -> None:
+            nonlocal batch
+            rows = await conn.fetch(
+                f'''SELECT s.ctid FROM {t.relation()} s
+                    WHERE {t.predicate()}
+                      AND s.ctid >= ('(' || $2::bigint || ',1)')::tid
+                      AND s.ctid < ('(' || $3::bigint || ',1)')::tid''',
+                self.bank,
+                block,
+                end_block,
+            )
+            if rows:
+                batch = await self._delete_ctids(conn, t, [r['ctid'] for r in rows], batch)
+            self.progress.setdefault('cleanup', {})[t.name] = {'block': end_block, 'relfilenode': relfilenode}
             await self.save(conn)
-            return
+
+        await self._scan_ctid_blocks(
+            conn,
+            t,
+            phase='cleanup',
+            progress_key='cleanup',
+            save_state=None,
+            make_checkpoint=lambda blk, node: {'block': blk, 'relfilenode': node},
+            on_block=_on_block,
+            done_value=True,
+        )
 
     async def cleanup(self, conn: Any) -> None:
         row = await self.state(conn)
@@ -1225,43 +1297,7 @@ class Promotion:
         await conn.execute(f'DELETE FROM {LEDGER} WHERE tenant_schema=$1 AND bank_id=$2 AND attempt_id=$3',self.schema,self.bank,self.attempt)
         # Only the three native names, vector access methods and exact bank/fact
         # predicates qualify. Operator-created partial indexes are left alone.
-        from hindsight_api.engine.retain.bank_utils import _BANK_INDEX_FACT_TYPES, _bank_index_name
-        internal_id = await conn.fetchval(f'SELECT internal_id FROM {fq_ident(self.schema,"banks")} WHERE bank_id=$1',self.bank)
-        names = {_bank_index_name(ft,str(internal_id)):ft for ft in _BANK_INDEX_FACT_TYPES} if internal_id else {}
-        src_mu_rel = self.tables['memory_units'].relation()
-        indexes = await conn.fetch(
-            """SELECT i.relname
-               FROM pg_index x
-               JOIN pg_class i ON i.oid=x.indexrelid
-               JOIN pg_am am ON am.oid=i.relam
-               JOIN unnest($2::text[], $3::text[]) AS expected(index_name, fact_type)
-                 ON expected.index_name = i.relname
-               WHERE x.indrelid=$1::regclass
-                 AND x.indpred IS NOT NULL
-                 AND am.amname=ANY($4::text[])
-                 AND (
-                     strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || quote_literal($5::text) || '::text)') > 0
-                     OR strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || CASE
-                         WHEN current_setting('standard_conforming_strings') = 'on'
-                         THEN '''' || replace($5::text, '''', '''''') || ''''
-                         ELSE ltrim(quote_literal($5::text), 'E')
-                     END || '::text)') > 0
-                 )
-                 AND strpos(pg_get_expr(x.indpred,x.indrelid), '(fact_type = ' || quote_literal(expected.fact_type) || '::text)') > 0""",
-            src_mu_rel,
-            list(names.keys()),
-            list(names.values()),
-            ['hnsw','diskann','vchordrq','scann','ivfflat'],
-            self.bank,
-        )
-        for idx in indexes:
-            await self.ddl(
-                conn,
-                f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(self.schema, idx["relname"])}',
-                relation=src_mu_rel,
-                transactional=False,
-                statement_timeout='5s',
-            )
+        await self._drop_source_bank_vector_indexes(conn, strict_fact_types=True)
         for t in reversed(list(self.tables.values())):
             await self._cleanup_table(conn, t)
         for t in self.tables.values():
@@ -1291,36 +1327,7 @@ class Promotion:
             if row['backend'] in {'shared', 'pooled'} and self.prefix and self.prefix != self.source_prefix:
                 await drop_bank_tables(conn,schema,self.prefix)
             if was_cleaning_up:
-                src_mu_rel = self.tables['memory_units'].relation()
-                indexes = await conn.fetch(
-                    """SELECT i.relname
-                       FROM pg_index x
-                       JOIN pg_class i ON i.oid=x.indexrelid
-                       JOIN pg_am am ON am.oid=i.relam
-                       WHERE x.indrelid=$1::regclass
-                         AND x.indpred IS NOT NULL
-                         AND i.relname LIKE 'idx\\_mu\\_emb\\_%'
-                         AND am.amname=ANY($3::text[])
-                         AND (
-                             strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || quote_literal($2::text) || '::text)') > 0
-                             OR strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || CASE
-                                 WHEN current_setting('standard_conforming_strings') = 'on'
-                                 THEN '''' || replace($2::text, '''', '''''') || ''''
-                                 ELSE ltrim(quote_literal($2::text), 'E')
-                             END || '::text)') > 0
-                         )""",
-                    src_mu_rel,
-                    self.bank,
-                    ['hnsw','diskann','vchordrq','scann','ivfflat'],
-                )
-                for idx in indexes:
-                    await self.ddl(
-                        conn,
-                        f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(schema, idx["relname"])}',
-                        relation=src_mu_rel,
-                        transactional=False,
-                        statement_timeout='5s',
-                    )
+                await self._drop_source_bank_vector_indexes(conn, strict_fact_types=False)
                 for t in reversed(list(self.tables.values())):
                     await self._cleanup_table(conn, t)
             await conn.execute(f"UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,promotion_source_prefix=NULL,attempt_id=NULL,migration_state='idle' WHERE tenant_schema=$1 AND bank_id=$2",schema,bank)
@@ -1400,16 +1407,26 @@ class PromotionWorker:
                 )
         return True
 
-    async def _recover_pending(self, conn_or_pool: Any) -> bool:
-        async with self._acquire_conn(conn_or_pool) as conn:
-            recoveries, gc_buckets = await self._query_pending_work(conn)
-        for schema, bank_id in recoveries:
+    async def _run_promotion_batch(
+        self, items: list[tuple[str, str]], *, automatic: bool = False
+    ) -> bool:
+        for schema, bank_id in items:
             if self.store._promotion_stopping:
                 return False
             try:
-                await Promotion(self.store).run(bank_id, schema)
+                await Promotion(self.store).run(bank_id, schema, automatic=automatic)
             except Exception as exc:
-                logger.warning('Promotion recovery deferred: %s', exc)
+                if automatic:
+                    logger.warning('Automatic promotion deferred for %s/%s: %s', schema, bank_id, exc)
+                else:
+                    logger.warning('Promotion recovery deferred: %s', exc)
+        return True
+
+    async def _recover_pending(self, conn_or_pool: Any) -> bool:
+        async with self._acquire_conn(conn_or_pool) as conn:
+            recoveries, gc_buckets = await self._query_pending_work(conn)
+        if not await self._run_promotion_batch(recoveries, automatic=False):
+            return False
         return await self._gc_sealed_buckets(gc_buckets, conn_or_pool)
 
     async def _discover_schemas(self) -> list[str]:
@@ -1424,6 +1441,10 @@ class PromotionWorker:
         """Filter tenant schemas via lock-free O(1) catalog/stats & route metadata before probing banks/memory_units."""
         if not schemas:
             return []
+        active_routes_sql = (
+            f"SELECT DISTINCT tenant_schema FROM {ROUTES_TABLE} "
+            "WHERE tenant_schema = ANY($1::text[]) AND (policy = 'pinned_sharded' OR migration_state <> 'idle')"
+        )
         if config.mode == 'auto' and config.promote_min_rows > 0:
             # Tiny thresholds (e.g. tests with promote_min_rows=1) have no safe stats-lag margin
             # against PostgreSQL's async pgstat flush window, so scan candidate schemas directly.
@@ -1448,10 +1469,7 @@ class PromotionWorker:
                               OR c.relpages::bigint * current_setting('block_size')::bigint >= $3
                           )
                         UNION
-                        SELECT DISTINCT tenant_schema
-                        FROM {ROUTES_TABLE}
-                        WHERE tenant_schema = ANY($1::text[])
-                          AND (policy = 'pinned_sharded' OR migration_state <> 'idle')
+                        {active_routes_sql}
                     ) active
                     ORDER BY tenant_schema''',
                 schemas,
@@ -1459,14 +1477,7 @@ class PromotionWorker:
                 byte_floor,
             )
         else:
-            rows = await conn.fetch(
-                f'''SELECT DISTINCT tenant_schema
-                    FROM {ROUTES_TABLE}
-                    WHERE tenant_schema = ANY($1::text[])
-                      AND (policy = 'pinned_sharded' OR migration_state <> 'idle')
-                    ORDER BY tenant_schema''',
-                schemas,
-            )
+            rows = await conn.fetch(f'{active_routes_sql} ORDER BY tenant_schema', schemas)
         return [str(r['tenant_schema']) for r in rows]
 
     def _record_below_threshold(self, key: tuple[str, str], now_mono: float) -> None:
@@ -1475,8 +1486,40 @@ class PromotionWorker:
         while len(self._below_threshold_until) > BELOW_THRESHOLD_CACHE_MAX:
             self._below_threshold_until.popitem(last=False)
 
+    @staticmethod
+    def _route_eligibility(row: Any, now_col: str, *, auto_enabled: bool) -> str:
+        if row['backend'] and row['backend'] not in {'shared', 'pooled'}:
+            return 'skip'
+        if row['policy'] == 'pinned_shared' or (row['migration_state'] and row['migration_state'] != 'idle'):
+            return 'skip'
+        if row['retry_after'] and row['retry_after'] > row[now_col]:
+            return 'skip'
+        if row['policy'] == 'pinned_sharded':
+            return 'pinned'
+        if not auto_enabled:
+            return 'skip'
+        if row['sampled_at'] and (row[now_col] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
+            return 'skip'
+        return 'sample'
+
+    @staticmethod
+    def _source_mu_table(row: Any) -> str:
+        return f"{row['table_prefix']}_memory_units" if row and row['backend'] == 'pooled' and row['table_prefix'] else 'memory_units'
+
+    @staticmethod
+    async def _count_bank_units(conn: Any, schema: str, mu_name: str, bank: str, limit: int) -> int:
+        return int(
+            await conn.fetchval(
+                f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE bank_id=$1 LIMIT $2) s',
+                bank,
+                limit,
+            )
+            or 0
+        )
+
     async def _evaluate_candidate(self, conn: Any, schema: str, bank: str, config: Any) -> bool:
         now_mono = time.monotonic()
+        auto_enabled = config.mode == 'auto' and config.promote_min_rows > 0
         # Read-only fast-path check before writing bank_storage_routes so tiny banks never
         # create or churn route rows solely to stamp sampled_at.
         row = await conn.fetchrow(
@@ -1488,25 +1531,16 @@ class PromotionWorker:
             bank,
         )
         if row is not None:
-            if row['backend'] not in {'shared', 'pooled'} or row['policy'] == 'pinned_shared' or row['migration_state'] != 'idle':
-                return False
-            if row['retry_after'] and row['retry_after'] > row['sampled_now']:
-                return False
-            if row['policy'] == 'pinned_sharded':
-                return True
-        if config.mode != 'auto' or config.promote_min_rows == 0:
+            decision = self._route_eligibility(row, 'sampled_now', auto_enabled=auto_enabled)
+            if decision != 'sample':
+                return decision == 'pinned'
+        elif not auto_enabled:
             return False
         if self._below_threshold_until.get((schema, bank), 0.0) > now_mono:
             return False
-        if row is not None and row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
-            return False
 
-        mu_name = f"{row['table_prefix']}_memory_units" if row and row['backend'] == 'pooled' and row['table_prefix'] else 'memory_units'
-        n = await conn.fetchval(
-            f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE bank_id=$1 LIMIT $2) s',
-            bank,
-            config.promote_min_rows,
-        )
+        mu_name = self._source_mu_table(row)
+        n = await self._count_bank_units(conn, schema, mu_name, bank, config.promote_min_rows)
         if n < config.promote_min_rows and (row is None or int(row['threshold_samples'] or 0) == 0):
             self._record_below_threshold((schema, bank), now_mono)
             return False
@@ -1523,21 +1557,12 @@ class PromotionWorker:
                 schema,
                 bank,
             )
-            if locked['backend'] not in {'shared', 'pooled'} or locked['policy'] == 'pinned_shared' or locked['migration_state'] != 'idle':
-                return False
-            if locked['retry_after'] and locked['retry_after'] > locked['sampled_now']:
-                return False
-            if locked['policy'] == 'pinned_sharded':
-                return True
-            if locked['sampled_at'] and (locked['sampled_now'] - locked['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
-                return False
-            locked_mu = f"{locked['table_prefix']}_memory_units" if locked['backend'] == 'pooled' and locked['table_prefix'] else 'memory_units'
+            decision = self._route_eligibility(locked, 'sampled_now', auto_enabled=auto_enabled)
+            if decision != 'sample':
+                return decision == 'pinned'
+            locked_mu = self._source_mu_table(locked)
             if locked_mu != mu_name:
-                n = await conn.fetchval(
-                    f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, locked_mu)} WHERE bank_id=$1 LIMIT $2) s',
-                    bank,
-                    config.promote_min_rows,
-                )
+                n = await self._count_bank_units(conn, schema, locked_mu, bank, config.promote_min_rows)
             samples = locked['threshold_samples'] + 1 if n >= config.promote_min_rows else 0
             await conn.execute(
                 f'UPDATE {ROUTES_TABLE} SET threshold_samples=$3,sampled_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2',
@@ -1548,22 +1573,9 @@ class PromotionWorker:
             self._below_threshold_until.pop((schema, bank), None)
             return samples >= 2
 
-    @staticmethod
-    def _should_evaluate_candidate(row: Any, *, auto_enabled: bool) -> bool:
-        if row['backend'] and row['backend'] not in {'shared', 'pooled'}:
-            return False
-        if row['policy'] == 'pinned_shared' or (row['migration_state'] and row['migration_state'] != 'idle'):
-            return False
-        if row['retry_after'] and row['retry_after'] > row['now_ts']:
-            return False
-        if row['policy'] == 'pinned_sharded':
-            return True
-        if not auto_enabled:
-            return False
-        return not (
-            row['sampled_at']
-            and (row['now_ts'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL
-        )
+    @classmethod
+    def _should_evaluate_candidate(cls, row: Any, *, auto_enabled: bool) -> bool:
+        return cls._route_eligibility(row, 'now_ts', auto_enabled=auto_enabled) != 'skip'
 
     async def _collect_due_banks(self, conn_or_pool: Any, schema: str, config: Any) -> list[str]:
         due: list[str] = []
@@ -1643,20 +1655,9 @@ class PromotionWorker:
         if work is None:
             return
         recoveries, due_promotions = work
-        for schema, bank_id in recoveries:
-            if self.store._promotion_stopping:
-                return
-            try:
-                await Promotion(self.store).run(bank_id, schema)
-            except Exception as exc:
-                logger.warning('Promotion recovery deferred: %s', exc)
-        for schema, bank in due_promotions:
-            if self.store._promotion_stopping:
-                return
-            try:
-                await Promotion(self.store).run(bank, schema, automatic=True)
-            except Exception as exc:
-                logger.warning('Automatic promotion deferred for %s/%s: %s', schema, bank, exc)
+        if not await self._run_promotion_batch(recoveries, automatic=False):
+            return
+        await self._run_promotion_batch(due_promotions, automatic=True)
 
     async def run(self) -> None:
         while not self.store._promotion_stopping:

@@ -51,6 +51,16 @@ class _RoutedBankIndexPlan(_vih_mod.BankIndexPlan):
     """Bank index plan carrying the physical target ``memory_units`` relation name."""
 
     table_name: str = "memory_units"
+    internal_id: str | None = None
+
+
+async def _drop_index_concurrently(conn: Any, qualified: str, label: str) -> bool:
+    try:
+        await retry_with_backoff(lambda: conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}"))
+        return True
+    except Exception as exc:  # noqa: BLE001 — one failed drop must not abort the rest
+        logger.warning("Failed to drop %s %s: %s", label, qualified, exc)
+        return False
 
 
 async def _index_health_on_table(
@@ -154,15 +164,11 @@ async def _plan_table_bank_vector_indexes(
     if bank_indexes_are_store_owned(bank_id):
         return plan
 
-    qschema = quote_ident(schema)
-    internal_id = await conn.fetchval(
-        f"SELECT internal_id FROM {qschema}.banks WHERE bank_id = $1",
-        bank_id,
-    )
+    internal_id = await conn.fetchval(f"SELECT internal_id FROM {fq_ident(schema, 'banks')} WHERE bank_id = $1", bank_id)
     if internal_id is None:
         return plan
-
-    names = {ft: _bank_index_name(ft, str(internal_id)) for ft in _BANK_INDEX_FACT_TYPES}
+    plan.internal_id = str(internal_id)
+    names = {ft: _bank_index_name(ft, plan.internal_id) for ft in _BANK_INDEX_FACT_TYPES}
     health = await _index_health_on_table(
         conn,
         schema,
@@ -225,47 +231,45 @@ async def _apply_table_bank_index_plan(
 ) -> _vih_mod.BankIndexResult:
     """Apply ``plan`` directly against ``plan.table_name`` on ``conn`` without ``get_memories()``."""
     result = _vih_mod.BankIndexResult(bank_id=plan.bank_id, already_present=plan.already_present)
-    qschema = quote_ident(schema)
-    qtable = quote_ident(plan.table_name)
+    target_fq = fq_ident(schema, plan.table_name)
 
     for index_name in plan.to_drop:
         if dry_run:
             result.would_drop += 1
             continue
-        qualified = f"{qschema}.{quote_ident(index_name)}"
-        try:
-            await retry_with_backoff(
-                lambda qualified=qualified: conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
-            )
+        qualified = fq_ident(schema, index_name)
+        if await _drop_index_concurrently(conn, qualified, "stale pooled vector index"):
             result.dropped += 1
-        except Exception as exc:  # noqa: BLE001 — one failed drop must not abort the rest
+        else:
             result.failed += 1
             result.failed_indexes.append(qualified)
-            logger.warning("Failed to drop stale pooled vector index %s: %s", qualified, exc)
 
     if not plan.to_build:
         return result
 
     bank_id_literal = await conn.fetchval("SELECT quote_literal($1::text)", plan.bank_id)
-    internal_id = await conn.fetchval(
-        f"SELECT internal_id FROM {qschema}.banks WHERE bank_id = $1",
-        plan.bank_id,
-    )
+    internal_id = plan.internal_id
     if internal_id is None:
-        return result
+        raw_id = await conn.fetchval(
+            f"SELECT internal_id FROM {fq_ident(schema, 'banks')} WHERE bank_id = $1", plan.bank_id
+        )
+        if raw_id is None:
+            return result
+        internal_id = str(raw_id)
 
     for fact_type in plan.to_build:
         if dry_run:
             result.skipped += 1
             continue
-        qindex = quote_ident(_bank_index_name(fact_type, str(internal_id)))
-        qualified = f"{qschema}.{qindex}"
+        idx_name = _bank_index_name(fact_type, internal_id)
+        qindex = quote_ident(idx_name)
+        qualified = fq_ident(schema, idx_name)
 
         async def _rebuild(qindex: str = qindex, qualified: str = qualified, fact_type: str = fact_type) -> None:
             await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
             await conn.execute(
                 f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {qindex} "
-                f"ON {qschema}.{qtable} {index_clause} "
+                f"ON {target_fq} {index_clause} "
                 f"WHERE fact_type = '{fact_type}' AND bank_id = {bank_id_literal}"
             )
 
@@ -402,10 +406,9 @@ async def routed_drop_orphaned_bank_indexes(
         return dropped
 
     pool_tables = [f"{r['table_prefix']}_memory_units" for r in bucket_rows]
-    qschema = quote_ident(schema)
     live = {
         str(row["internal_id"]).replace("-", "")[:16]
-        for row in await conn.fetch(f"SELECT internal_id FROM {qschema}.banks")
+        for row in await conn.fetch(f"SELECT internal_id FROM {fq_ident(schema, 'banks')}")
     }
     rows = await conn.fetch(
         """
@@ -428,13 +431,8 @@ async def routed_drop_orphaned_bank_indexes(
         return dropped
 
     for index_name in orphans:
-        qualified = f"{qschema}.{quote_ident(index_name)}"
-        try:
-            await retry_with_backoff(
-                lambda qualified=qualified: conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
-            )
+        qualified = fq_ident(schema, index_name)
+        if await _drop_index_concurrently(conn, qualified, "orphaned pooled vector index"):
             dropped.append(index_name)
             logger.info("Dropped orphaned pooled vector index %s (no matching bank)", qualified)
-        except Exception as exc:  # noqa: BLE001 — one failure must not abort the rest
-            logger.warning("Failed to drop orphaned pooled vector index %s: %s", qualified, exc)
     return dropped

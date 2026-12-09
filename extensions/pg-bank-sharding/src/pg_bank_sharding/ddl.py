@@ -20,7 +20,14 @@ from hindsight_api._vector_index import (
 )
 from hindsight_api.config import get_config
 
-from pg_bank_sharding.router import BankRoute, fq_ident, quote_ident
+from pg_bank_sharding.router import (
+    BankRoute,
+    RouteStore,
+    StorageBucket,
+    fetch_core_alembic_revisions,
+    fq_ident,
+    quote_ident,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +79,25 @@ def _advisory_key(tenant_schema: str, bank_id: str) -> int:
     return val - 0x100000000 if val >= 0x80000000 else val
 
 
+def _conc_kw(conn: asyncpg.Connection, concurrently: bool) -> str:
+    return "CONCURRENTLY " if concurrently and not conn.is_in_transaction() else ""
+
+
+async def _poll_xact_advisory_lock(
+    conn: asyncpg.Connection,
+    namespace: int,
+    key: int,
+    *,
+    budget: float,
+    timeout_msg: str,
+) -> None:
+    deadline = time.monotonic() + budget
+    while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)", namespace, key):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(timeout_msg)
+        await asyncio.sleep(0.025)
+
+
 @asynccontextmanager
 async def bank_xact_advisory_lock(
     conn: asyncpg.Connection,
@@ -82,37 +108,34 @@ async def bank_xact_advisory_lock(
     lock_key = _advisory_key(tenant_schema, bank_id)
     from pg_bank_sharding.coordination import operation_frame
     frame = operation_frame.get()
-    lease = frame.leases.get((tenant_schema,bank_id)) if frame and frame.live else None
+    lease = frame.leases.get((tenant_schema, bank_id)) if frame and frame.live else None
     if lease and lease.live and lease.exclusive:
         async with conn.transaction():
             yield
         return
-    deadline = time.monotonic()+5
     if conn.is_in_transaction():
-        async with asyncio.timeout(5):
-            while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)",_ADVISORY_CLASS_ID,lock_key):
-                await asyncio.sleep(.025)
+        await _poll_xact_advisory_lock(
+            conn, _ADVISORY_CLASS_ID, lock_key, budget=5.0, timeout_msg="Bank DDL ownership acquisition timed out"
+        )
         yield
         return
 
-    while time.monotonic()<deadline:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
         tx = conn.transaction()
         await tx.start()
+        acquired = False
         try:
             acquired = bool(
                 await conn.fetchval("SELECT pg_try_advisory_xact_lock($1, $2)", _ADVISORY_CLASS_ID, lock_key)
             )
+            if acquired:
+                yield
         except BaseException:
             if not conn.is_closed():
                 await tx.rollback()
             raise
         if acquired:
-            try:
-                yield
-            except BaseException:
-                if not conn.is_closed():
-                    await tx.rollback()
-                raise
             await tx.commit()
             return
         await tx.rollback()
@@ -128,17 +151,16 @@ async def bank_advisory_lock(
 ) -> AsyncIterator[None]:
     """Serialize per-bank DDL on dedicated connections without holding transactions during ``CONCURRENTLY``."""
     from pg_bank_sharding.coordination import FENCE, OWNER, session_lock, transaction_fence
+    key = _advisory_key(tenant_schema, bank_id)
     if conn.is_in_transaction():
-        deadline = time.monotonic()+5
-        while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)",OWNER,_advisory_key(tenant_schema,bank_id)):
-            if time.monotonic()>=deadline:
-                raise TimeoutError("Bank maintenance ownership acquisition timed out")
-            await asyncio.sleep(.025)
-        await transaction_fence(conn,tenant_schema,bank_id)
+        await _poll_xact_advisory_lock(
+            conn, OWNER, key, budget=5.0, timeout_msg="Bank maintenance ownership acquisition timed out"
+        )
+        await transaction_fence(conn, tenant_schema, bank_id)
         yield
         return
-    async with session_lock(conn,OWNER,_advisory_key(tenant_schema,bank_id)):
-        async with session_lock(conn,FENCE,_advisory_key(tenant_schema,bank_id),shared=True):
+    async with session_lock(conn, OWNER, key):
+        async with session_lock(conn, FENCE, key, shared=True):
             yield
 
 
@@ -155,11 +177,13 @@ async def bucket_advisory_lock(
 
     key = _advisory_key(tenant_schema, bucket_key)
     if conn.is_in_transaction():
-        deadline = time.monotonic() + (LOCK_BUDGET if budget is None else budget)
-        while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)", BUCKET, key):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Bucket advisory lock acquisition timed out")
-            await asyncio.sleep(0.025)
+        await _poll_xact_advisory_lock(
+            conn,
+            BUCKET,
+            key,
+            budget=LOCK_BUDGET if budget is None else budget,
+            timeout_msg="Bucket advisory lock acquisition timed out",
+        )
         yield
         return
     async with session_lock(conn, BUCKET, key, budget=budget):
@@ -279,7 +303,7 @@ async def _drop_invalid_indexes(
     """Drop invalid indexes left behind by interrupted ``CREATE INDEX CONCURRENTLY`` runs."""
     if (index_names is not None and not index_names) or (index_names is None and am_names is None):
         return
-    conc_kw = "CONCURRENTLY " if concurrently and not conn.is_in_transaction() else ""
+    conc_kw = _conc_kw(conn, concurrently)
     for idx_name in await _list_table_index_names(
         conn,
         schema,
@@ -554,7 +578,7 @@ async def ensure_full_table_vector_index(
     base_table = table_name.removeprefix(f"{prefix}_") if prefix else table_name
     base_idx = f"idx_{base_table}_embedding_{kw}"
     idx_name = safe_prefixed_ident(prefix, base_idx) if prefix else base_idx
-    conc_kw = "CONCURRENTLY " if concurrently and not conn.is_in_transaction() else ""
+    conc_kw = _conc_kw(conn, concurrently)
     await conn.execute(
         f"CREATE INDEX {conc_kw}IF NOT EXISTS {quote_ident(idx_name)} "
         f"ON {fq_ident(schema, table_name)} {index_using_clause(resolved_ext)}"
@@ -625,7 +649,7 @@ async def _create_shard_text_search_index(
     *,
     concurrently: bool,
 ) -> None:
-    conc_kw = "CONCURRENTLY " if concurrently and not conn.is_in_transaction() else ""
+    conc_kw = _conc_kw(conn, concurrently)
     if text_search_extension == "vchord":
         using_sql = "USING bm25 (search_vector bm25_catalog.bm25_ops)"
     elif text_search_extension == "pg_textsearch":
@@ -704,35 +728,11 @@ async def ensure_shard_text_search_reconciled(
     if column_matches and index_matches:
         return False
 
-    if column_matches and (current_idx_type is None or not current_idx_valid):
-        if check_only:
-            return True
-        if current_idx_type is not None:
-            await _drop_invalid_indexes(
-                conn,
-                schema,
-                shard_mu,
-                index_names=[shard_idx_name],
-                concurrently=concurrently,
-            )
-        await _create_shard_text_search_index(
-            conn,
-            schema,
-            shard_mu,
-            shard_idx_name,
-            target_ext,
-            tokenizer,
-            concurrently=concurrently,
-        )
-        return True
-
+    rebuild_index_only = column_matches and (current_idx_type is None or not current_idx_valid)
     shard_fq = fq_ident(schema, shard_mu)
-    if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {shard_fq})"):
-        row_count = int(await conn.fetchval(f"SELECT COUNT(*) FROM {shard_fq}") or 0)
+    if not rebuild_index_only and (row_count := int(await conn.fetchval(f"SELECT COUNT(*) FROM {shard_fq}") or 0)):
         current_ext = _infer_text_search_extension(
-            current_col_type,
-            current_idx_type,
-            is_pg_search=current_is_pg_search,
+            current_col_type, current_idx_type, is_pg_search=current_is_pg_search
         )
         bank_note = f" (bank '{bank_id}')" if bank_id else ""
         raise RuntimeError(
@@ -745,19 +745,17 @@ async def ensure_shard_text_search_reconciled(
     if check_only:
         return True
 
-    await conn.execute(f"DROP INDEX IF EXISTS {fq_ident(schema, shard_idx_name)}")
-    if not column_matches:
-        if current_col_type is not None:
-            await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS search_vector")
-        await conn.execute(f"ALTER TABLE {shard_fq} ADD COLUMN IF NOT EXISTS search_vector {target_col_ddl}")
+    if rebuild_index_only:
+        if current_idx_type is not None:
+            await _drop_invalid_indexes(conn, schema, shard_mu, index_names=[shard_idx_name], concurrently=concurrently)
+    else:
+        await conn.execute(f"DROP INDEX IF EXISTS {fq_ident(schema, shard_idx_name)}")
+        if not column_matches:
+            if current_col_type is not None:
+                await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS search_vector")
+            await conn.execute(f"ALTER TABLE {shard_fq} ADD COLUMN IF NOT EXISTS search_vector {target_col_ddl}")
     await _create_shard_text_search_index(
-        conn,
-        schema,
-        shard_mu,
-        shard_idx_name,
-        target_ext,
-        tokenizer,
-        concurrently=concurrently,
+        conn, schema, shard_mu, shard_idx_name, target_ext, tokenizer, concurrently=concurrently
     )
     return True
 
@@ -896,6 +894,41 @@ async def provision_pool_tables(
         create_full_vector_index=False,
         defer_secondary_indexes=False,
     )
+
+
+async def seal_and_provision_next_pool(
+    conn: asyncpg.Connection,
+    route_store: RouteStore,
+    schema: str,
+    current_prefix: str,
+    *,
+    embedding_dimension: int | None,
+    admit_bank_id: str | None = None,
+) -> tuple[StorageBucket, BankRoute | None]:
+    """Provision the next ``pool_NNNN`` bucket, seal ``current_prefix``, and optionally admit ``admit_bank_id``."""
+    next_prefix = await route_store.next_pool_prefix(conn, schema)
+    revs = await fetch_core_alembic_revisions(conn, schema)
+    core_rev = ",".join(revs) if revs else None
+    initial_shard_ver = await route_store._resolve_initial_shard_version(conn, schema)
+
+    async with conn.transaction():
+        await provision_pool_tables(conn, schema, next_prefix, embedding_dimension=embedding_dimension)
+        opened = await route_store.seal_and_open_pool(
+            conn,
+            schema,
+            current_prefix=current_prefix,
+            next_prefix=next_prefix,
+            shard_schema_version=initial_shard_ver,
+            core_revision=core_rev,
+        )
+        route = (
+            await route_store.insert_pooled_route(conn, schema, admit_bank_id, next_prefix)
+            if admit_bank_id is not None
+            else None
+        )
+    if route is not None:
+        route_store._record_known_backend(route)
+    return opened, route
 
 
 async def drop_bank_tables(conn: asyncpg.Connection, tenant_schema: str, table_prefix: str) -> None:

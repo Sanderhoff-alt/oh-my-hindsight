@@ -14,7 +14,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from _omh_sharding_conftest import migrate_core_and_ext, pg_conn, temp_db
+from _omh_sharding_conftest import migrate_core_and_ext, pg_conn, route_store, temp_db
 from hindsight_api.engine.schema import STORE_TABLES
 from hindsight_api.migrations import run_migrations_for_schemas
 from hindsight_ext_composite.migrations import run_extension_migrations, version_table_name
@@ -366,10 +366,17 @@ async def test_interleaved_extension_upgrade_shard_steps_resume_and_separate_db(
             store.close()
 
 
+async def _shard_version(conn: asyncpg.Connection, bank_id: str, schema: str = "public") -> int | None:
+    return await conn.fetchval(
+        f"SELECT shard_schema_version FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
+        schema,
+        bank_id,
+    )
+
+
 async def test_concurrent_sync_with_create_index_concurrently_does_not_deadlock(pg_db_url: str) -> None:
     await migrate_core_and_ext(pg_db_url, ["public"], ensure_extensions=True)
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store:
         async with pg_conn(pg_db_url) as conn_a, pg_conn(pg_db_url) as conn_b:
             route = await store.ensure_route(conn_a, "public", "conc-idx-bank", in_core_banks=False)
             assert route.is_sharded and route.table_prefix is not None
@@ -400,16 +407,13 @@ async def test_concurrent_sync_with_create_index_concurrently_does_not_deadlock(
                 "JOIN pg_namespace n ON n.oid = ci.relnamespace WHERE n.nspname = 'public' AND ci.relname = $1",
                 idx_name,
             ) is True
-    finally:
-        store.close()
 
 
 async def test_populated_shard_missing_search_vector_and_step_migration_not_blocked_by_fts_prepass(
     pg_db_url: str,
 ) -> None:
     await migrate_core_and_ext(pg_db_url, ["public"], ensure_extensions=True)
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store:
         async with pg_conn(pg_db_url) as conn:
             route = await store.ensure_route(conn, "public", "fts-populated-bank", in_core_banks=False)
             assert route.is_sharded and route.table_prefix is not None
@@ -425,8 +429,6 @@ async def test_populated_shard_missing_search_vector_and_step_migration_not_bloc
                 "SELECT udt_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'search_vector'",
                 f"{route.table_prefix}_memory_units",
             ) == "tsvector"
-    finally:
-        store.close()
 
 
 async def test_apply_pending_shard_steps_split_tx_guard_route_deleted_and_missing_alembic_savepoint(
@@ -434,8 +436,7 @@ async def test_apply_pending_shard_steps_split_tx_guard_route_deleted_and_missin
 ) -> None:
     with temp_db(pg_server_url, "omh_sharding_guard") as route_db_url:
         await migrate_core_and_ext(pg_db_url, ["public"], ensure_extensions=True, ext_db_url=route_db_url)
-        store = RouteStore(ShardingConfig(mode="all_new", database_url=route_db_url))
-        try:
+        with route_store("all_new", database_url=route_db_url) as store:
             async with pg_conn(pg_db_url) as data_conn, pg_conn(route_db_url) as route_conn:
                 route = await store.ensure_route(route_conn, "public", "guard-bank", in_core_banks=False, core_conn=data_conn)
                 assert route.is_sharded and route.table_prefix is not None
@@ -457,7 +458,7 @@ async def test_apply_pending_shard_steps_split_tx_guard_route_deleted_and_missin
                     with pytest.raises(RuntimeError, match="uncommitted transaction"):
                         await apply_pending_shard_steps(data_conn, route, 0, route_conn=route_conn, steps=steps)
                 assert step_runs == []
-                assert await route_conn.fetchval(f"SELECT shard_schema_version FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'guard-bank'") == 0
+                assert await _shard_version(route_conn, "guard-bank") == 0
 
                 async def _s1_deletes_route(_conn: asyncpg.Connection, _r: BankRoute) -> None:
                     step_runs.append(1)
@@ -475,16 +476,13 @@ async def test_apply_pending_shard_steps_split_tx_guard_route_deleted_and_missin
                 async with data_conn.transaction():
                     assert await _get_core_alembic_revision(data_conn, "no_alembic_schema") is None
                     assert await data_conn.fetchval("SELECT 42") == 42
-        finally:
-            store.close()
 
 
 async def test_multi_tenant_lagging_schema_stamps_tenant_shard_version_not_global_latest(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await migrate_core_and_ext(pg_db_url, ["tenant_a", "tenant_b"], ensure_extensions=True)
-    store = RouteStore(ShardingConfig(mode="all_new"))
-    try:
+    with route_store("all_new") as store:
         async with pg_conn(pg_db_url) as conn:
             await conn.execute("ALTER TABLE tenant_a.documents ADD COLUMN migrated_note TEXT")
             await conn.execute("UPDATE tenant_a.alembic_version SET version_num = 'rev_c2'")
@@ -504,11 +502,11 @@ async def test_multi_tenant_lagging_schema_stamps_tenant_shard_version_not_globa
 
             ra = await store.ensure_route(conn, "tenant_a", "bank-a", in_core_banks=False)
             await provision_bank_tables(conn, ra)
-            assert await conn.fetchval(f"SELECT shard_schema_version FROM {ROUTES_TABLE} WHERE tenant_schema = 'tenant_a' AND bank_id = 'bank-a'") == 1
+            assert await _shard_version(conn, "bank-a", "tenant_a") == 1
 
             rb = await store.ensure_route(conn, "tenant_b", "bank-b", in_core_banks=False)
             await provision_bank_tables(conn, rb)
-            assert await conn.fetchval(f"SELECT shard_schema_version FROM {ROUTES_TABLE} WHERE tenant_schema = 'tenant_b' AND bank_id = 'bank-b'") == 0
+            assert await _shard_version(conn, "bank-b", "tenant_b") == 0
 
             docs_b = fq_ident("tenant_b", f"{rb.table_prefix}_documents")
             await conn.execute(f"INSERT INTO {docs_b} (id, bank_id, original_text, content_hash) VALUES ('doc-b', 'bank-b', 'hi', 'h-b')")
@@ -520,6 +518,4 @@ async def test_multi_tenant_lagging_schema_stamps_tenant_shard_version_not_globa
             assert await reconcile_schema_templates_and_shards(conn, schemas=["tenant_b"], steps=c2_steps) == 1
             assert applied_on == [("tenant_b", "bank-b")]
             assert await conn.fetchval(f"SELECT migrated_note FROM {docs_b} WHERE id = 'doc-b'") == "backfilled"
-            assert await conn.fetchval(f"SELECT shard_schema_version FROM {ROUTES_TABLE} WHERE tenant_schema = 'tenant_b' AND bank_id = 'bank-b'") == 1
-    finally:
-        store.close()
+            assert await _shard_version(conn, "bank-b", "tenant_b") == 1

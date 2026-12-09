@@ -28,8 +28,12 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.pool import NullPool
 
+from pg_bank_sharding.coordination import FENCE, session_lock
+from pg_bank_sharding.ddl import _advisory_key
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.memories import ShardedPostgresMemories
+from pg_bank_sharding.promotion import Promotion, catalog
+from pg_bank_sharding.router import ROUTES_TABLE, RouteStore, ShardingConfig
 
 sys.modules["_omh_sharding_conftest"] = sys.modules[__name__]
 
@@ -96,10 +100,168 @@ async def pg_conn(db_url: str) -> AsyncIterator[asyncpg.Connection]:
 
 async def route_prefix(conn: asyncpg.Connection, bank_id: str, schema: str = "public") -> str | None:
     return await conn.fetchval(
-        "SELECT table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE tenant_schema = $1 AND bank_id = $2",
+        f"SELECT table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
         schema,
         bank_id,
     )
+
+
+async def route_backend(conn: asyncpg.Connection, bank_id: str, schema: str = "public") -> str | None:
+    return await conn.fetchval(
+        f"SELECT backend FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
+        schema,
+        bank_id,
+    )
+
+
+@contextmanager
+def route_store(mode: str = "all_new", **cfg_kwargs: Any) -> Iterator[RouteStore]:
+    store = RouteStore(ShardingConfig(mode=mode, **cfg_kwargs))
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+@asynccontextmanager
+async def native_file_storage(db_url: str, schema: str = "public") -> AsyncIterator[Any]:
+    from hindsight_api.engine.storage import create_file_storage
+
+    pool = await asyncpg.create_pool(db_url, min_size=1, max_size=2)
+    try:
+        yield create_file_storage(storage_type="native", pool_getter=lambda: pool, schema=schema)
+    finally:
+        await pool.close()
+
+
+async def setup_sharding_db(
+    db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    schemas: Sequence[str] = ("public",),
+    dim: int = 384,
+    vector_index_min_rows: str | None = "0",
+    pool_max_banks: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
+    if vector_index_min_rows is not None:
+        monkeypatch.setenv("HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS", vector_index_min_rows)
+    if pool_max_banks is not None:
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", pool_max_banks)
+    for k, v in (extra_env or {}).items():
+        monkeypatch.setenv(k, v)
+    clear_config_cache()
+    return await migrate_core_and_ext(db_url, schemas=schemas, dim=dim)
+
+
+async def stop_worker(store: Any, *, reset_flag: bool = False) -> None:
+    store._promotion_stopping = True
+    if store._promotion_task is not None:
+        store._promotion_task.cancel()
+        await asyncio.gather(store._promotion_task, return_exceptions=True)
+        store._promotion_task = None
+    if reset_flag:
+        store._promotion_stopping = False
+
+
+async def assert_fence_blocked(
+    conn: Any, bank_id: str, *, schema: str = "public", budget: float = 0.08
+) -> None:
+    with pytest.raises(TimeoutError):
+        async with session_lock(conn, FENCE, _advisory_key(schema, bank_id), budget=budget):
+            pass
+
+
+async def assert_fence_free(
+    conn: Any, bank_id: str, *, schema: str = "public", budget: float = 0.2
+) -> None:
+    async with session_lock(conn, FENCE, _advisory_key(schema, bank_id), budget=budget):
+        pass
+
+
+async def assert_promotion_equal(conn: Any, job: Promotion) -> None:
+    for t in job.tables.values():
+        cols = ",".join('"' + c + '"' for c in t.columns)
+        assert not await conn.fetchval(
+            f"SELECT EXISTS((SELECT {cols} FROM {t.relation()} s WHERE {t.predicate()} "
+            f"EXCEPT SELECT {cols} FROM {t.relation(True)}) UNION ALL "
+            f"(SELECT {cols} FROM {t.relation(True)} EXCEPT SELECT {cols} FROM {t.relation()} s WHERE {t.predicate()}))",
+            job.bank,
+        ), t.name
+
+
+async def prepare_promotion_job(
+    store: Any,
+    conn: Any,
+    bank: str = "promote",
+    *,
+    schema: str = "public",
+    prefix: str = "bank_test26",
+    attempt: str = "attempt-test",
+    preflight: bool = True,
+) -> Promotion:
+    job = Promotion(store)
+    await job.validate()
+    job.bank, job.schema, job.prefix, job.attempt = bank, schema, prefix, attempt
+    job.tables = await catalog(conn, schema, prefix)
+    await conn.execute(
+        f"UPDATE {ROUTES_TABLE} SET migration_state='preparing', promotion_prefix=$2, attempt_id=$3 "
+        "WHERE tenant_schema=$4 AND bank_id=$1",
+        bank,
+        prefix,
+        attempt,
+        schema,
+    )
+    if preflight:
+        await job.preflight(conn)
+    await job.prepare(conn)
+    return job
+
+
+def pause_promotion_at_copy(
+    monkeypatch: pytest.MonkeyPatch, *, after: bool = False
+) -> tuple[asyncio.Event, asyncio.Event]:
+    entered, release = asyncio.Event(), asyncio.Event()
+    orig = Promotion.copy_and_verify
+
+    async def _paused(self: Promotion, conn: Any) -> None:
+        if after:
+            await orig(self, conn)
+        entered.set()
+        await release.wait()
+        if not after:
+            await orig(self, conn)
+
+    monkeypatch.setattr(Promotion, "copy_and_verify", _paused)
+    return entered, release
+
+
+class SqlSpyConn:
+    """Thin asyncpg connection proxy recording executed SQL statements."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.sqls: list[str] = []
+
+    async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        self.sqls.append(query)
+        return await self._inner.fetch(query, *args, **kwargs)
+
+    async def fetchrow(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        self.sqls.append(query)
+        return await self._inner.fetchrow(query, *args, **kwargs)
+
+    async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        self.sqls.append(query)
+        return await self._inner.fetchval(query, *args, **kwargs)
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        self.sqls.append(query)
+        return await self._inner.execute(query, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 async def col_names(conn: asyncpg.Connection, table: str, schema: str = "public") -> set[str]:
@@ -178,6 +340,30 @@ class FakeCrossEncoder(CrossEncoderModel):
         return [min(1.0, 0.2 + 0.15 * len(set((q or "").lower().split()) & set((d or "").lower().split()))) for q, d in pairs]
 
 
+def make_mock_engine(
+    db_url: str,
+    *,
+    dim: int = 384,
+    run_migrations: bool = False,
+    tenant_extension: Any = None,
+    pool_max_size: int = 6,
+) -> MemoryEngine:
+    return MemoryEngine(
+        db_url=db_url,
+        memory_llm_provider="mock",
+        memory_llm_api_key="",
+        memory_llm_model="mock",
+        embeddings=FakeEmbeddings(dim),
+        cross_encoder=FakeCrossEncoder(),
+        query_analyzer=DateparserQueryAnalyzer(),
+        pool_min_size=1,
+        pool_max_size=pool_max_size,
+        run_migrations=run_migrations,
+        tenant_extension=tenant_extension,
+        task_backend=SyncTaskBackend(),
+    )
+
+
 @asynccontextmanager
 async def managed_engine(
     db_url: str,
@@ -203,19 +389,11 @@ async def managed_engine(
         store = ShardedPostgresMemories()
         set_memories(store)
         set_default_graph_retriever(None)
-        mem = MemoryEngine(
-            db_url=db_url,
-            memory_llm_provider="mock",
-            memory_llm_api_key="",
-            memory_llm_model="mock",
-            embeddings=FakeEmbeddings(dim),
-            cross_encoder=FakeCrossEncoder(),
-            query_analyzer=DateparserQueryAnalyzer(),
-            pool_min_size=1,
-            pool_max_size=6,
+        mem = make_mock_engine(
+            db_url,
+            dim=dim,
             run_migrations=run_migrations,
             tenant_extension=tenant_extension,
-            task_backend=SyncTaskBackend(),
         )
         await mem.initialize()
         if bind_context:

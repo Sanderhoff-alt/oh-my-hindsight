@@ -13,22 +13,17 @@ from pg_bank_sharding.coordination import FENCE, SLOTS, operation_frame, session
 from pg_bank_sharding.ddl import _advisory_key
 from pg_bank_sharding.promotion import Promotion, decode
 from pg_bank_sharding.router import ROUTES_TABLE
-from conftest import managed_engine, migrate_core_and_ext, pg_conn
-from test_online_promotion import prepare_job
-
-
-async def setup(db_url, monkeypatch):
-    monkeypatch.setenv('HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION', 'false')
-    monkeypatch.setenv('HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS', '0')
-    await migrate_core_and_ext(db_url, dim=384)
-
-
-async def stop_worker(store):
-    store._promotion_stopping = True
-    if store._promotion_task:
-        store._promotion_task.cancel()
-        await asyncio.gather(store._promotion_task, return_exceptions=True)
-        store._promotion_task = None
+from conftest import (
+    assert_fence_blocked,
+    assert_fence_free,
+    managed_engine,
+    migrate_core_and_ext,
+    pause_promotion_at_copy,
+    pg_conn,
+    prepare_promotion_job as prepare_job,
+    setup_sharding_db as setup,
+    stop_worker,
+)
 
 
 async def test_fk_only_migration_rejects_stale_certificate_then_native_delete(pg_db_url, monkeypatch):
@@ -188,11 +183,8 @@ async def test_direct_nested_failure_cancel_and_caller_commit_lifetimes(pg_db_ur
             async with caller.transaction():
                 await caller.execute("INSERT INTO banks(bank_id) VALUES('direct')")
                 assert await store.is_sharded_on_conn(caller, 'public', 'direct') is False
-                with pytest.raises(TimeoutError):
-                    async with session_lock(fence, FENCE, _advisory_key('public', 'direct'), budget=.08):
-                        pass
-            async with session_lock(fence, FENCE, _advisory_key('public', 'direct'), budget=.08):
-                pass
+                await assert_fence_blocked(fence, 'direct')
+            await assert_fence_free(fence, 'direct', budget=.08)
             entered = asyncio.Event()
             block = asyncio.Event()
             fail = False
@@ -208,17 +200,14 @@ async def test_direct_nested_failure_cancel_and_caller_commit_lifetimes(pg_db_ur
             monkeypatch.setattr(PostgresMemories, 'capped_memory_counts', nested)
             task = asyncio.create_task(store.capped_memory_counts(conn=caller, schema='public', bank_id='direct', fact_types=['world'], cap=10))
             await asyncio.wait_for(entered.wait(), 5)
-            with pytest.raises(TimeoutError):
-                async with session_lock(fence, FENCE, _advisory_key('public', 'direct'), budget=.08):
-                    pass
+            await assert_fence_blocked(fence, 'direct')
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
             fail = True
             with pytest.raises(RuntimeError, match='nested direct failure'):
                 await store.capped_memory_counts(conn=caller, schema='public', bank_id='direct', fact_types=['world'], cap=10)
-            async with session_lock(fence, FENCE, _advisory_key('public', 'direct'), budget=.08):
-                pass
+            await assert_fence_free(fence, 'direct', budget=.08)
             pool = await store._ensure_coord_pool()
             assert pool.get_size() == pool.get_idle_size()
 
@@ -235,13 +224,10 @@ async def test_direct_store_entity_buffer_outlives_coroutine_frame(pg_db_url, mo
                 unit_ids=['buffer-only'], sentences=['Direct store buffered entity'], context='context',
                 fact_dates=[None], llm_entities=[[{'text': 'DirectStoreBuffered'}]])
             assert operation_frame.get() is None and resolver._pending_stats
-            with pytest.raises(TimeoutError):
-                async with session_lock(fence, FENCE, _advisory_key('public', 'buffered'), budget=.08):
-                    pass
+            await assert_fence_blocked(fence, 'buffered')
             await resolver.flush_pending_stats(conn=conn)
             assert not resolver._buffer_leases and not resolver._pending_stats
-            async with session_lock(fence, FENCE, _advisory_key('public', 'buffered'), budget=.08):
-                pass
+            await assert_fence_free(fence, 'buffered', budget=.08)
 
 
 async def test_positional_schema_planner_tombstone_and_transaction_visibility(pg_db_url, monkeypatch):
@@ -351,13 +337,7 @@ async def test_delete_and_cli_rename_overlap_active_copy_owner(pg_db_url, monkey
         rc = RequestContext(internal=True)
         await mem.retain_batch_async('lifecycle', [{'content': 'Alice builds rockets.'}], document_id='doc', request_context=rc)
         store = get_memories()
-        entered, release = asyncio.Event(), asyncio.Event()
-        original = Promotion.copy_and_verify
-        async def paused(self, conn):
-            entered.set()
-            await release.wait()
-            await original(self, conn)
-        monkeypatch.setattr(Promotion, 'copy_and_verify', paused)
+        entered, release = pause_promotion_at_copy(monkeypatch)
         task = asyncio.create_task(Promotion(store).run('lifecycle'))
         await asyncio.wait_for(entered.wait(), 5)
         try:
@@ -392,13 +372,7 @@ async def test_cli_rename_retry_and_delete_during_deferred_cutover(pg_db_url, mo
         rc = RequestContext(internal=True)
         await mem.retain_batch_async('deferred', [{'content': 'Alice builds rockets.'}], document_id='doc', request_context=rc)
         store = get_memories()
-        ready, advance = asyncio.Event(), asyncio.Event()
-        original = Promotion.copy_and_verify
-        async def paused(self, conn):
-            await original(self, conn)
-            ready.set()
-            await advance.wait()
-        monkeypatch.setattr(Promotion, 'copy_and_verify', paused)
+        ready, advance = pause_promotion_at_copy(monkeypatch, after=True)
         task = asyncio.create_task(Promotion(store).run('deferred'))
         await asyncio.wait_for(ready.wait(), 10)
         async with store.operation():
@@ -457,13 +431,7 @@ async def test_cli_pinned_shared_cancels_running_copy(pg_db_url, monkeypatch):
     async with managed_engine(pg_db_url, mode='none') as mem:
         await mem.retain_batch_async('policy-review', [{'content': 'Alice builds rockets.'}], document_id='doc', request_context=RequestContext(internal=True))
         store = get_memories()
-        entered, release = asyncio.Event(), asyncio.Event()
-        original = Promotion.copy_and_verify
-        async def paused(self, conn):
-            entered.set()
-            await release.wait()
-            await original(self, conn)
-        monkeypatch.setattr(Promotion, 'copy_and_verify', paused)
+        entered, release = pause_promotion_at_copy(monkeypatch)
         task = asyncio.create_task(Promotion(store).run('policy-review'))
         await asyncio.wait_for(entered.wait(), 10)
         await _set_policy(HindsightConfig.from_env(), 'policy-review', 'public', 'pinned_shared')
