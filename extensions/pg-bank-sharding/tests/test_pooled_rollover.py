@@ -36,15 +36,13 @@ from pg_bank_sharding.cli import (
     run_sharded_reembed,
     run_sharded_rename_bank,
 )
-from pg_bank_sharding.ddl import SHARD_TABLE_ORDER, all_shard_tables_exist, list_shard_tables_for_prefix
+from pg_bank_sharding.ddl import all_shard_tables_exist, list_shard_tables_for_prefix
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.promotion import Promotion, PromotionWorker
 from pg_bank_sharding.router import (
     BUCKETS_TABLE,
     ROUTES_SCHEMA,
     ROUTES_TABLE,
-    RouteStore,
-    ShardingConfig,
     fq_ident,
 )
 from pg_bank_sharding.shard_steps import ShardStep

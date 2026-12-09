@@ -72,7 +72,6 @@ from pg_bank_sharding.ddl import (
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.memories import ShardedPostgresMemories
 from pg_bank_sharding.router import (
-    BUCKETS_TABLE,
     ROUTES_TABLE,
     BankRoute,
     RouteStore,
@@ -695,6 +694,58 @@ async def _finish_shard_table(conn: asyncpg.Connection, schema: str, mu_table: s
     await conn.execute(f"DROP FUNCTION IF EXISTS {_function(schema, mu_table)}()")
 
 
+async def _reconcile_pool_post_swap_indexes(
+    conn: asyncpg.Connection,
+    schema: str,
+    prefix: str,
+    mu_table: str,
+    ext: str,
+    *,
+    pool_members: list[str] | None,
+    route_store: RouteStore | None,
+    route_conn: asyncpg.Connection | None,
+) -> None:
+    if not uses_per_bank_vector_indexes(ext):
+        return
+    post_members = (
+        await route_store.list_pool_members(route_conn or conn, schema, prefix)
+        if route_store is not None
+        else list(pool_members or ())
+    )
+    current_clause = index_using_clause(ext)
+    for bank_id in post_members:
+        await reconcile_table_bank_vector_indexes(conn, schema, mu_table, bank_id, current_clause)
+
+
+async def _swap_shard_embedding_column(
+    conn: asyncpg.Connection,
+    schema: str,
+    prefix: str,
+    mu_table: str,
+    mu_fq: str,
+    model_id: str,
+    embeddings: Embeddings,
+    *,
+    batch_size: int,
+    concurrency: int,
+) -> int:
+    for attempt in range(1, 21):
+        try:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '5s'")
+                await conn.execute(f"LOCK TABLE {mu_fq} IN SHARE ROW EXCLUSIVE MODE")
+                tail = await _fill_shard_pass(
+                    conn, schema, prefix, embeddings, batch_size=batch_size, concurrency=concurrency, sleep_s=0
+                )
+                await conn.execute(f"ALTER TABLE {mu_fq} DROP COLUMN embedding")
+                await conn.execute(f"ALTER TABLE {mu_fq} RENAME COLUMN {NEXT} TO embedding")
+                await _install_function(conn, schema, mu_table, _guard_body(model_id))
+                return tail
+        except (asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError):
+            await asyncio.sleep(min(attempt, 10))
+    raise RuntimeError(f"{schema}.{mu_table}: could not acquire swap lock")
+
+
 async def _reembed_shard_table(
     conn: asyncpg.Connection,
     schema: str,
@@ -725,16 +776,18 @@ async def _reembed_shard_table(
                 "To move to this model, run `reembed --finish` first, then re-run."
             )
         if await _column_dimension(conn, schema, mu_table, "embedding") == dim:
-            if is_pool and uses_per_bank_vector_indexes(ext):
+            if is_pool:
                 # Heal post-swap partial indexes if a previous run crashed after RENAME COLUMN.
-                post_members = (
-                    await route_store.list_pool_members(route_conn or conn, schema, prefix)
-                    if route_store is not None
-                    else list(pool_members or ())
+                await _reconcile_pool_post_swap_indexes(
+                    conn,
+                    schema,
+                    prefix,
+                    mu_table,
+                    ext,
+                    pool_members=pool_members,
+                    route_store=route_store,
+                    route_conn=route_conn,
                 )
-                current_clause = index_using_clause(ext)
-                for bank_id in post_members:
-                    await reconcile_table_bank_vector_indexes(conn, schema, mu_table, bank_id, current_clause)
             return 0
 
     next_dim = await _column_dimension(conn, schema, mu_table, NEXT)
@@ -773,36 +826,131 @@ async def _reembed_shard_table(
         if not should_defer_index_creation(ext, rows_cnt):
             await _create_index(conn, schema, f"idx_{prefix}_mu_emb_{index_type_keyword(ext)}", f"{mu_fq} {next_clause}")
 
-    for attempt in range(1, 21):
-        try:
-            async with conn.transaction():
-                await conn.execute("SET LOCAL lock_timeout = '5s'")
-                await conn.execute(f"LOCK TABLE {mu_fq} IN SHARE ROW EXCLUSIVE MODE")
-                done += await _fill_shard_pass(
-                    conn, schema, prefix, embeddings, batch_size=batch_size, concurrency=concurrency, sleep_s=0
-                )
-                await conn.execute(f"ALTER TABLE {mu_fq} DROP COLUMN embedding")
-                await conn.execute(f"ALTER TABLE {mu_fq} RENAME COLUMN {NEXT} TO embedding")
-                await _install_function(conn, schema, mu_table, _guard_body(model_id))
-                break
-        except (asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError):
-            await asyncio.sleep(min(attempt, 10))
-    else:
-        raise RuntimeError(f"{schema}.{mu_table}: could not acquire swap lock")
+    done += await _swap_shard_embedding_column(
+        conn,
+        schema,
+        prefix,
+        mu_table,
+        mu_fq,
+        model_id,
+        embeddings,
+        batch_size=batch_size,
+        concurrency=concurrency,
+    )
 
-    if is_pool and uses_per_bank_vector_indexes(ext):
+    if is_pool:
         # Catch banks admitted to this pool during fill whose indexes lived on the dropped `embedding` column.
-        post_members = (
-            await route_store.list_pool_members(route_conn or conn, schema, prefix)
-            if route_store is not None
-            else list(pool_members or ())
+        await _reconcile_pool_post_swap_indexes(
+            conn,
+            schema,
+            prefix,
+            mu_table,
+            ext,
+            pool_members=pool_members,
+            route_store=route_store,
+            route_conn=route_conn,
         )
-        current_clause = index_using_clause(ext)
-        for bank_id in post_members:
-            await reconcile_table_bank_vector_indexes(conn, schema, mu_table, bank_id, current_clause)
 
     await conn.execute(f"ANALYZE {mu_fq}")
     return done
+
+
+async def _finish_schema_sharded(
+    conn: asyncpg.Connection,
+    target_schema: str,
+    routes: list[BankRoute],
+    pool_buckets: list[StorageBucket],
+    migrating_banks: set[str],
+) -> SchemaReembed:
+    res = await finish_schema(conn, target_schema)
+    for route in routes:
+        if route.table_prefix:
+            async with AsyncExitStack() as shard_lock:
+                if route.bank_id not in migrating_banks:
+                    await shard_lock.enter_async_context(
+                        session_lock(conn, OWNER, _advisory_key(target_schema, route.bank_id))
+                    )
+                await _finish_shard_table(conn, target_schema, f"{route.table_prefix}_memory_units")
+    for bucket in pool_buckets:
+        async with bucket_advisory_lock(conn, target_schema, bucket.table_prefix):
+            await _finish_shard_table(conn, target_schema, f"{bucket.table_prefix}_memory_units")
+    return res
+
+
+async def _reembed_schema_sharded(
+    conn: asyncpg.Connection,
+    route_conn: asyncpg.Connection,
+    route_store: RouteStore,
+    resolved_url: str,
+    target_schema: str,
+    routes: list[BankRoute],
+    migrating_banks: set[str],
+    ext: str,
+    embeddings: Embeddings,
+    *,
+    batch_size: int,
+    concurrency: int,
+    sleep_s: float,
+) -> SchemaReembed:
+    core_exists = bool(await conn.fetchval("SELECT to_regclass($1)", f'"{target_schema}".{CORE_REEMBED_TABLES[0]}'))
+    if core_exists:
+        with core_reembed_only_scope():
+            res = await reembed_schema(
+                conn,
+                resolved_url,
+                target_schema,
+                embeddings,
+                batch_size=batch_size,
+                concurrency=concurrency,
+                sleep_s=sleep_s,
+            )
+    else:
+        res = SchemaReembed(target_schema, "swapped", 0)
+
+    shard_done = 0
+    for route in routes:
+        if route.table_prefix:
+            async with AsyncExitStack() as shard_lock:
+                if route.bank_id not in migrating_banks:
+                    await shard_lock.enter_async_context(
+                        session_lock(conn, OWNER, _advisory_key(target_schema, route.bank_id))
+                    )
+                shard_done += await _reembed_shard_table(
+                    conn,
+                    target_schema,
+                    route.table_prefix,
+                    ext,
+                    embeddings,
+                    batch_size=batch_size,
+                    concurrency=concurrency,
+                    sleep_s=sleep_s,
+                    is_pool=False,
+                )
+    processed_pools: set[str] = set()
+    while True:
+        current_pools = await _list_pool_buckets_safe(route_conn, schema=target_schema)
+        pending_pools = [b for b in current_pools if b.table_prefix not in processed_pools]
+        if not pending_pools:
+            break
+        for bucket in pending_pools:
+            processed_pools.add(bucket.table_prefix)
+            async with bucket_advisory_lock(conn, target_schema, bucket.table_prefix):
+                members = await route_store.list_pool_members(route_conn, target_schema, bucket.table_prefix)
+                shard_done += await _reembed_shard_table(
+                    conn,
+                    target_schema,
+                    bucket.table_prefix,
+                    ext,
+                    embeddings,
+                    batch_size=batch_size,
+                    concurrency=concurrency,
+                    sleep_s=sleep_s,
+                    is_pool=True,
+                    pool_members=members,
+                    route_store=route_store,
+                    route_conn=route_conn,
+                )
+    return SchemaReembed(target_schema, res.status, res.rows_embedded + shard_done)
 
 
 async def run_sharded_reembed(
@@ -854,91 +1002,32 @@ async def run_sharded_reembed(
                                 )
 
                             routes = await _list_sharded_routes_safe(route_conn, schema=target_schema)
-                            pool_buckets = await _list_pool_buckets_safe(route_conn, schema=target_schema)
                             if finish:
-                                res = await finish_schema(conn, target_schema)
-                                for route in routes:
-                                    if route.table_prefix:
-                                        async with AsyncExitStack() as shard_lock:
-                                            if route.bank_id not in migrating_banks:
-                                                await shard_lock.enter_async_context(
-                                                    session_lock(conn, OWNER, _advisory_key(target_schema, route.bank_id))
-                                                )
-                                            await _finish_shard_table(
-                                                conn, target_schema, f"{route.table_prefix}_memory_units"
-                                            )
-                                for bucket in pool_buckets:
-                                    async with bucket_advisory_lock(conn, target_schema, bucket.table_prefix):
-                                        await _finish_shard_table(
-                                            conn, target_schema, f"{bucket.table_prefix}_memory_units"
-                                        )
-                                results.append(res)
+                                pool_buckets = await _list_pool_buckets_safe(route_conn, schema=target_schema)
+                                results.append(
+                                    await _finish_schema_sharded(
+                                        conn, target_schema, routes, pool_buckets, migrating_banks
+                                    )
+                                )
                                 continue
 
                             assert embeddings is not None
-                            core_exists = bool(
-                                await conn.fetchval("SELECT to_regclass($1)", f'"{target_schema}".{CORE_REEMBED_TABLES[0]}')
+                            results.append(
+                                await _reembed_schema_sharded(
+                                    conn,
+                                    route_conn,
+                                    route_store,
+                                    resolved_url,
+                                    target_schema,
+                                    routes,
+                                    migrating_banks,
+                                    ext,
+                                    embeddings,
+                                    batch_size=batch_size,
+                                    concurrency=concurrency,
+                                    sleep_s=sleep_s,
+                                )
                             )
-                            if core_exists:
-                                with core_reembed_only_scope():
-                                    res = await reembed_schema(
-                                        conn,
-                                        resolved_url,
-                                        target_schema,
-                                        embeddings,
-                                        batch_size=batch_size,
-                                        concurrency=concurrency,
-                                        sleep_s=sleep_s,
-                                    )
-                            else:
-                                res = SchemaReembed(target_schema, "swapped", 0)
-
-                            shard_done = 0
-                            for route in routes:
-                                if route.table_prefix:
-                                    async with AsyncExitStack() as shard_lock:
-                                        if route.bank_id not in migrating_banks:
-                                            await shard_lock.enter_async_context(
-                                                session_lock(conn, OWNER, _advisory_key(target_schema, route.bank_id))
-                                            )
-                                        shard_done += await _reembed_shard_table(
-                                            conn,
-                                            target_schema,
-                                            route.table_prefix,
-                                            ext,
-                                            embeddings,
-                                            batch_size=batch_size,
-                                            concurrency=concurrency,
-                                            sleep_s=sleep_s,
-                                            is_pool=False,
-                                        )
-                            processed_pools: set[str] = set()
-                            while True:
-                                current_pools = await _list_pool_buckets_safe(route_conn, schema=target_schema)
-                                pending_pools = [b for b in current_pools if b.table_prefix not in processed_pools]
-                                if not pending_pools:
-                                    break
-                                for bucket in pending_pools:
-                                    processed_pools.add(bucket.table_prefix)
-                                    async with bucket_advisory_lock(conn, target_schema, bucket.table_prefix):
-                                        members = await route_store.list_pool_members(
-                                            route_conn, target_schema, bucket.table_prefix
-                                        )
-                                        shard_done += await _reembed_shard_table(
-                                            conn,
-                                            target_schema,
-                                            bucket.table_prefix,
-                                            ext,
-                                            embeddings,
-                                            batch_size=batch_size,
-                                            concurrency=concurrency,
-                                            sleep_s=sleep_s,
-                                            is_pool=True,
-                                            pool_members=members,
-                                            route_store=route_store,
-                                            route_conn=route_conn,
-                                        )
-                            results.append(SchemaReembed(target_schema, res.status, res.rows_embedded + shard_done))
             finally:
                 route_store.close()
         return results

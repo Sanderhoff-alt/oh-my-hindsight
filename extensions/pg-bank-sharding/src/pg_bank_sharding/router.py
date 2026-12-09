@@ -524,6 +524,7 @@ class RouteStore:
                 )
             )
             kind_clause = "AND b.kind = 'memory'" if has_kind else ""
+            kind_or = " OR b.kind = 'memory'" if has_kind else ""
             cnt = await conn.fetchval(
                 f"SELECT COUNT(*) FROM ("
                 f"  SELECT b.bank_id FROM {banks_tbl} b "
@@ -533,7 +534,7 @@ class RouteStore:
                 f"  SELECT r.bank_id FROM {ROUTES_TABLE} r "
                 f"  LEFT JOIN {banks_tbl} b ON b.bank_id = r.bank_id "
                 f"  WHERE r.tenant_schema = $1 AND r.backend = 'shared' "
-                f"    AND (b.bank_id IS NULL {'OR b.kind = \'memory\'' if has_kind else ''})"
+                f"    AND (b.bank_id IS NULL{kind_or})"
                 f") live_pool0",
                 tenant_schema,
             )

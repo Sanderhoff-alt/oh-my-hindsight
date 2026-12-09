@@ -1478,6 +1478,53 @@ class ShardedPostgresMemories(PostgresMemories):
                     counts[str(row["bank_id"])] = cnt
         return counts
 
+    @staticmethod
+    def _accumulate_consolidation_counts(
+        counts: dict[str | None, int], rows: list[Any], *, per_bank: bool
+    ) -> None:
+        for row in rows:
+            if n := int(row["cnt"] or 0):
+                key = str(row["bank_id"]) if per_bank else None
+                counts[key] = counts.get(key, 0) + n
+
+    @staticmethod
+    def _partition_banks_by_tier(
+        all_banks: list[str], routes: dict[str, BankRoute]
+    ) -> tuple[list[str], dict[str, list[str]], list[BankRoute]]:
+        pool0_banks: list[str] = []
+        pooled_by_prefix: dict[str, list[str]] = {}
+        dedicated: list[BankRoute] = []
+        for bank in all_banks:
+            route = routes.get(bank)
+            if route is None or route.backend == "shared":
+                pool0_banks.append(bank)
+            elif route.is_pooled and route.table_prefix:
+                pooled_by_prefix.setdefault(route.table_prefix, []).append(bank)
+            elif route.is_dedicated:
+                dedicated.append(route)
+            else:
+                pool0_banks.append(bank)
+        return pool0_banks, pooled_by_prefix, dedicated
+
+    @staticmethod
+    async def _count_consolidation_bucket_grouped(
+        c: Any, mu_tbl: str, members: list[str], predicate: str, *, use_index_nudge: bool
+    ) -> list[Any]:
+        if not members:
+            return []
+        sql = (
+            f"SELECT bank_id, COUNT(*) AS cnt FROM {mu_tbl} "
+            f"WHERE bank_id = ANY($1::text[]) AND {predicate} GROUP BY bank_id"
+        )
+        if use_index_nudge and not _is_in_transaction(c):
+            async def _run() -> list[Any]:
+                async with c.transaction():
+                    await c.execute("SET LOCAL enable_seqscan = off")
+                    return await c.fetch(sql, members)
+
+            return await run_ignoring_missing_table(c, _run, [], regclass_name=mu_tbl)
+        return await run_ignoring_missing_table(c, lambda: c.fetch(sql, members), [], regclass_name=mu_tbl)
+
     async def _count_consolidation_metric(
         self,
         *,
@@ -1490,22 +1537,6 @@ class ShardedPostgresMemories(PostgresMemories):
     ) -> dict[str | None, int]:
         counts: dict[str | None, int] = {}
         use_index_nudge = predicate == _BACKLOG_PREDICATE
-
-        async def _count_bucket_grouped(c: Any, mu_tbl: str, members: list[str]) -> list[Any]:
-            if not members:
-                return []
-            sql = (
-                f"SELECT bank_id, COUNT(*) AS cnt FROM {mu_tbl} "
-                f"WHERE bank_id = ANY($1::text[]) AND {predicate} GROUP BY bank_id"
-            )
-            if use_index_nudge and not _is_in_transaction(c):
-                async def _run() -> list[Any]:
-                    async with c.transaction():
-                        await c.execute("SET LOCAL enable_seqscan = off")
-                        return await c.fetch(sql, members)
-
-                return await run_ignoring_missing_table(c, _run, [], regclass_name=mu_tbl)
-            return await run_ignoring_missing_table(c, lambda: c.fetch(sql, members), [], regclass_name=mu_tbl)
 
         async with self._with_conn(conn) as c:
             bank_rows = await c.fetch(f"SELECT bank_id FROM {fq_ident(schema, 'banks')} ORDER BY bank_id")
@@ -1533,33 +1564,21 @@ class ShardedPostgresMemories(PostgresMemories):
                             pass
 
                 routes = await self._get_routes_many_on_conn(c, schema, all_banks)
-                pool0_banks: list[str] = []
-                pooled_by_prefix: dict[str, list[str]] = {}
-                dedicated: list[BankRoute] = []
-                for bank in all_banks:
-                    route = routes.get(bank)
-                    if route is None or route.backend == "shared":
-                        pool0_banks.append(bank)
-                    elif route.is_pooled and route.table_prefix:
-                        pooled_by_prefix.setdefault(route.table_prefix, []).append(bank)
-                    elif route.is_dedicated:
-                        dedicated.append(route)
-                    else:
-                        pool0_banks.append(bank)
+                pool0_banks, pooled_by_prefix, dedicated = self._partition_banks_by_tier(all_banks, routes)
 
                 if pool0_banks:
                     mu0 = fq_ident(schema, "memory_units")
-                    for r in await _count_bucket_grouped(c, mu0, pool0_banks):
-                        if n := int(r["cnt"] or 0):
-                            key = str(r["bank_id"]) if per_bank else None
-                            counts[key] = counts.get(key, 0) + n
+                    rows = await self._count_consolidation_bucket_grouped(
+                        c, mu0, pool0_banks, predicate, use_index_nudge=use_index_nudge
+                    )
+                    self._accumulate_consolidation_counts(counts, rows, per_bank=per_bank)
 
                 for prefix in sorted(pooled_by_prefix):
                     mu_pool = make_table_resolver(schema, prefix)("memory_units")
-                    for r in await _count_bucket_grouped(c, mu_pool, pooled_by_prefix[prefix]):
-                        if n := int(r["cnt"] or 0):
-                            key = str(r["bank_id"]) if per_bank else None
-                            counts[key] = counts.get(key, 0) + n
+                    rows = await self._count_consolidation_bucket_grouped(
+                        c, mu_pool, pooled_by_prefix[prefix], predicate, use_index_nudge=use_index_nudge
+                    )
+                    self._accumulate_consolidation_counts(counts, rows, per_bank=per_bank)
 
                 if dedicated:
                     rows = await self._query_sharded_batches(
@@ -1571,10 +1590,7 @@ class ShardedPostgresMemories(PostgresMemories):
                             f"(SELECT COUNT(*) FROM {fq('memory_units')} WHERE bank_id = {p} AND {predicate}) AS cnt"
                         ),
                     )
-                    for r in rows:
-                        if n := int(r["cnt"] or 0):
-                            key = str(r["bank_id"]) if per_bank else None
-                            counts[key] = counts.get(key, 0) + n
+                    self._accumulate_consolidation_counts(counts, rows, per_bank=per_bank)
         return counts
 
     async def count_consolidation_backlog(
@@ -1611,6 +1627,57 @@ class ShardedPostgresMemories(PostgresMemories):
             bank_ids=bank_ids,
         )
 
+    async def _find_due_sharded_consolidation_banks(self, conn: Any, schema: str) -> list[str]:
+        async with self._acquire_route_conn(conn) as rconn:
+            sharded_routes = await self._route_store.list_sharded_routes(rconn, tenant_schema=schema)
+            pool_buckets = await self._route_store.list_buckets(
+                rconn, tenant_schema=schema, states=("active", "sealed"), include_native=False
+            )
+            pool_members_by_prefix: dict[str, list[str]] = {}
+            for bucket in pool_buckets:
+                members = await self._route_store.list_pool_members(rconn, schema, bucket.table_prefix)
+                if members:
+                    pool_members_by_prefix[bucket.table_prefix] = members
+        if not sharded_routes and not pool_members_by_prefix:
+            return []
+
+        ops_tbl = fq_table_explicit("async_operations", schema)
+        due_banks: list[str] = []
+        for prefix in sorted(pool_members_by_prefix):
+            mu_tbl = make_table_resolver(schema, prefix)("memory_units")
+            members = pool_members_by_prefix[prefix]
+            pool_due = await run_ignoring_missing_table(
+                conn,
+                lambda tbl=mu_tbl, bids=members, ot=ops_tbl: conn.fetch(
+                    f"SELECT DISTINCT m.bank_id FROM {tbl} m "
+                    f"WHERE m.bank_id = ANY($1::text[]) AND {_BACKLOG_PREDICATE} "
+                    f"AND NOT EXISTS (SELECT 1 FROM {ot} o WHERE o.bank_id = m.bank_id "
+                    "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing')) "
+                    "ORDER BY m.bank_id",
+                    bids,
+                ),
+                [],
+                regclass_name=mu_tbl,
+            )
+            due_banks.extend(str(r["bank_id"]) for r in pool_due)
+        for route in sharded_routes:
+            mu_tbl = make_table_resolver(schema, route.table_prefix)("memory_units")
+            if await run_ignoring_missing_table(
+                conn,
+                lambda tbl=mu_tbl, bid=route.bank_id, ot=ops_tbl: conn.fetchval(
+                    f"SELECT EXISTS ("
+                    f"SELECT 1 FROM {tbl} m WHERE m.bank_id = $1 AND {_BACKLOG_PREDICATE} "
+                    f"AND NOT EXISTS (SELECT 1 FROM {ot} o WHERE o.bank_id = $1 "
+                    "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing'))"
+                    ")",
+                    bid,
+                ),
+                False,
+                regclass_name=mu_tbl,
+            ):
+                due_banks.append(route.bank_id)
+        return due_banks
+
     async def reconcile_sharded_consolidation(
         self, engine: Any, *, stop_event: asyncio.Event | None = None
     ) -> int:
@@ -1632,55 +1699,11 @@ class ShardedPostgresMemories(PostgresMemories):
                 break
             try:
                 async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                    async with self._acquire_route_conn(conn) as rconn:
-                        sharded_routes = await self._route_store.list_sharded_routes(rconn, tenant_schema=schema)
-                        pool_buckets = await self._route_store.list_buckets(
-                            rconn, tenant_schema=schema, states=("active", "sealed"), include_native=False
-                        )
-                        pool_members_by_prefix: dict[str, list[str]] = {}
-                        for bucket in pool_buckets:
-                            members = await self._route_store.list_pool_members(rconn, schema, bucket.table_prefix)
-                            if members:
-                                pool_members_by_prefix[bucket.table_prefix] = members
-                    if not sharded_routes and not pool_members_by_prefix:
-                        continue
-                    ops_tbl = fq_table_explicit("async_operations", schema)
-                    due_banks: list[str] = []
-                    for prefix in sorted(pool_members_by_prefix):
-                        mu_tbl = make_table_resolver(schema, prefix)("memory_units")
-                        members = pool_members_by_prefix[prefix]
-                        pool_due = await run_ignoring_missing_table(
-                            conn,
-                            lambda tbl=mu_tbl, bids=members, ot=ops_tbl: conn.fetch(
-                                f"SELECT DISTINCT m.bank_id FROM {tbl} m "
-                                f"WHERE m.bank_id = ANY($1::text[]) AND {_BACKLOG_PREDICATE} "
-                                f"AND NOT EXISTS (SELECT 1 FROM {ot} o WHERE o.bank_id = m.bank_id "
-                                "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing')) "
-                                "ORDER BY m.bank_id",
-                                bids,
-                            ),
-                            [],
-                            regclass_name=mu_tbl,
-                        )
-                        due_banks.extend(str(r["bank_id"]) for r in pool_due)
-                    for route in sharded_routes:
-                        mu_tbl = make_table_resolver(schema, route.table_prefix)("memory_units")
-                        if await run_ignoring_missing_table(
-                            conn,
-                            lambda tbl=mu_tbl, bid=route.bank_id, ot=ops_tbl: conn.fetchval(
-                                f"SELECT EXISTS ("
-                                f"SELECT 1 FROM {tbl} m WHERE m.bank_id = $1 AND {_BACKLOG_PREDICATE} "
-                                f"AND NOT EXISTS (SELECT 1 FROM {ot} o WHERE o.bank_id = $1 "
-                                "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing'))"
-                                ")",
-                                bid,
-                            ),
-                            False,
-                            regclass_name=mu_tbl,
-                        ):
-                            due_banks.append(route.bank_id)
+                    due_banks = await self._find_due_sharded_consolidation_banks(conn, schema)
             except Exception as exc:
                 logger.warning("Sharded consolidation discovery failed for schema %s: %s", schema, exc)
+                continue
+            if not due_banks:
                 continue
 
             tenant = tenant_by_schema.get(schema)

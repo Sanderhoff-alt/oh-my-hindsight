@@ -331,7 +331,7 @@ async def routed_plan_bank_vector_indexes(
     trigger: Any = _vih_mod.CoverageTrigger.FULL,
 ) -> _vih_mod.BankIndexPlan:
     """Plan per-bank partial vector indexes across native, pooled, and dedicated tiers."""
-    store = get_memories()
+    store: Any = get_memories()
     route_fn = getattr(store, "route_on_conn", None)
     route = await route_fn(conn, schema, bank_id) if callable(route_fn) else None
     if route is None:

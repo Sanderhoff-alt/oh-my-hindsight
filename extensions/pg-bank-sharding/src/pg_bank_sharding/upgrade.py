@@ -561,6 +561,121 @@ async def _restore_shared_memory_units_vector_indexes(
         _current_schema.reset(token)
 
 
+async def _collect_fts_reconcile_targets(
+    conn: asyncpg.Connection,
+    schema: str,
+    routes: list[BankRoute],
+    buckets: list[StorageBucket],
+    *,
+    text_search_extension: str | None,
+    pg_search_tokenizer: str | None,
+) -> tuple[list[BankRoute], list[StorageBucket]]:
+    """Validate text-search compatibility across provisioned shards and pools before mutating any empty one."""
+    routes_needing_fts: list[BankRoute] = []
+    for route in routes:
+        if not route.table_prefix or not await all_shard_tables_exist(conn, schema, route.table_prefix):
+            continue
+        prefix, bank_id = route.table_prefix, route.bank_id
+        if await run_ignoring_missing_table(
+            conn,
+            lambda s=schema, p=prefix, b=bank_id: ensure_shard_text_search_reconciled(
+                conn,
+                s,
+                p,
+                bank_id=b,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+                check_only=True,
+            ),
+            False,
+        ):
+            routes_needing_fts.append(route)
+
+    buckets_needing_fts: list[StorageBucket] = []
+    for bucket in buckets:
+        if not bucket.table_prefix or not await all_shard_tables_exist(conn, schema, bucket.table_prefix):
+            continue
+        prefix = bucket.table_prefix
+        if await run_ignoring_missing_table(
+            conn,
+            lambda s=schema, p=prefix: ensure_shard_text_search_reconciled(
+                conn,
+                s,
+                p,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+                check_only=True,
+            ),
+            False,
+        ):
+            buckets_needing_fts.append(bucket)
+
+    return routes_needing_fts, buckets_needing_fts
+
+
+async def _apply_fts_reconcile_targets(
+    conn: asyncpg.Connection,
+    r_conn: asyncpg.Connection,
+    schema: str,
+    routes_needing_fts: list[BankRoute],
+    buckets_needing_fts: list[StorageBucket],
+    *,
+    text_search_extension: str | None,
+    pg_search_tokenizer: str | None,
+    concurrently: bool,
+) -> tuple[set[str], set[str]]:
+    """Reconcile text-search columns/indexes under per-bank and per-bucket advisory locks."""
+    synced_bank_ids: set[str] = set()
+    for route in routes_needing_fts:
+        if not route.table_prefix:
+            continue
+        async with bank_advisory_lock(conn, schema, route.bank_id):
+            if not await all_shard_tables_exist(conn, schema, route.table_prefix):
+                continue
+            still_active = await r_conn.fetchval(
+                f"SELECT EXISTS (SELECT 1 FROM {ROUTES_TABLE} "
+                "WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'sharded' AND table_prefix = $3)",
+                schema,
+                route.bank_id,
+                route.table_prefix,
+            )
+            if still_active and await ensure_shard_text_search_reconciled(
+                conn,
+                schema,
+                route.table_prefix,
+                bank_id=route.bank_id,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+                concurrently=concurrently,
+            ):
+                synced_bank_ids.add(route.bank_id)
+
+    synced_pool_prefixes: set[str] = set()
+    for bucket in buckets_needing_fts:
+        if not bucket.table_prefix:
+            continue
+        async with bucket_advisory_lock(conn, schema, bucket.table_prefix):
+            if not await all_shard_tables_exist(conn, schema, bucket.table_prefix):
+                continue
+            still_active = await r_conn.fetchval(
+                f"SELECT EXISTS (SELECT 1 FROM {BUCKETS_TABLE} "
+                "WHERE tenant_schema = $1 AND table_prefix = $2 AND state IN ('active', 'sealed'))",
+                schema,
+                bucket.table_prefix,
+            )
+            if still_active and await ensure_shard_text_search_reconciled(
+                conn,
+                schema,
+                bucket.table_prefix,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+                concurrently=concurrently,
+            ):
+                synced_pool_prefixes.add(bucket.table_prefix)
+
+    return synced_bank_ids, synced_pool_prefixes
+
+
 async def reconcile_schema_templates_and_shards(
     conn: asyncpg.Connection,
     *,
@@ -647,94 +762,26 @@ async def reconcile_schema_templates_and_shards(
                 ):
                     synced_pool_prefixes.add(bucket.table_prefix)
 
-            # Validate text-search compatibility across all provisioned shards AND pools before mutating any empty one.
-            routes_needing_fts: list[BankRoute] = []
-            for route in routes:
-                if not route.table_prefix or not await all_shard_tables_exist(conn, schema, route.table_prefix):
-                    continue
-                prefix, bank_id = route.table_prefix, route.bank_id
-                if await run_ignoring_missing_table(
-                    conn,
-                    lambda s=schema, p=prefix, b=bank_id: ensure_shard_text_search_reconciled(
-                        conn,
-                        s,
-                        p,
-                        bank_id=b,
-                        text_search_extension=text_search_extension,
-                        pg_search_tokenizer=pg_search_tokenizer,
-                        check_only=True,
-                    ),
-                    False,
-                ):
-                    routes_needing_fts.append(route)
-
-            buckets_needing_fts: list[StorageBucket] = []
-            for bucket in buckets:
-                if not bucket.table_prefix or not await all_shard_tables_exist(conn, schema, bucket.table_prefix):
-                    continue
-                prefix = bucket.table_prefix
-                if await run_ignoring_missing_table(
-                    conn,
-                    lambda s=schema, p=prefix: ensure_shard_text_search_reconciled(
-                        conn,
-                        s,
-                        p,
-                        text_search_extension=text_search_extension,
-                        pg_search_tokenizer=pg_search_tokenizer,
-                        check_only=True,
-                    ),
-                    False,
-                ):
-                    buckets_needing_fts.append(bucket)
-
-            # Reconcile text-search column/index under per-bank advisory lock for eligible shards.
-            for route in routes_needing_fts:
-                if not route.table_prefix:
-                    continue
-                async with bank_advisory_lock(conn, schema, route.bank_id):
-                    if not await all_shard_tables_exist(conn, schema, route.table_prefix):
-                        continue
-                    still_active = await r_conn.fetchval(
-                        f"SELECT EXISTS (SELECT 1 FROM {ROUTES_TABLE} "
-                        "WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'sharded' AND table_prefix = $3)",
-                        schema,
-                        route.bank_id,
-                        route.table_prefix,
-                    )
-                    if still_active and await ensure_shard_text_search_reconciled(
-                        conn,
-                        schema,
-                        route.table_prefix,
-                        bank_id=route.bank_id,
-                        text_search_extension=text_search_extension,
-                        pg_search_tokenizer=pg_search_tokenizer,
-                        concurrently=conc,
-                    ):
-                        synced_bank_ids.add(route.bank_id)
-
-            # Reconcile text-search column/index under per-bucket advisory lock for eligible rollover pools.
-            for bucket in buckets_needing_fts:
-                if not bucket.table_prefix:
-                    continue
-                async with bucket_advisory_lock(conn, schema, bucket.table_prefix):
-                    if not await all_shard_tables_exist(conn, schema, bucket.table_prefix):
-                        continue
-                    still_active = await r_conn.fetchval(
-                        f"SELECT EXISTS (SELECT 1 FROM {BUCKETS_TABLE} "
-                        "WHERE tenant_schema = $1 AND table_prefix = $2 AND state IN ('active', 'sealed'))",
-                        schema,
-                        bucket.table_prefix,
-                    )
-                    if still_active and await ensure_shard_text_search_reconciled(
-                        conn,
-                        schema,
-                        bucket.table_prefix,
-                        text_search_extension=text_search_extension,
-                        pg_search_tokenizer=pg_search_tokenizer,
-                        concurrently=conc,
-                    ):
-                        synced_pool_prefixes.add(bucket.table_prefix)
-
+            routes_needing_fts, buckets_needing_fts = await _collect_fts_reconcile_targets(
+                conn,
+                schema,
+                routes,
+                buckets,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+            )
+            fts_banks, fts_pools = await _apply_fts_reconcile_targets(
+                conn,
+                r_conn,
+                schema,
+                routes_needing_fts,
+                buckets_needing_fts,
+                text_search_extension=text_search_extension,
+                pg_search_tokenizer=pg_search_tokenizer,
+                concurrently=conc,
+            )
+            synced_bank_ids |= fts_banks
+            synced_pool_prefixes |= fts_pools
             synced_count += len(synced_bank_ids) + len(synced_pool_prefixes)
     return synced_count
 
