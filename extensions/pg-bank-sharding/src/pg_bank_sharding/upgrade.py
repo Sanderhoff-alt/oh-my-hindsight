@@ -505,7 +505,18 @@ async def _reconcile_scope(
             if schemas is not None
             else await _discover_candidate_schemas(r_conn, route_store, tenant_extension=tenant_extension, context=context)
         )
-        active = [s for s in candidates if await table_exists(conn, s, "memory_units")]
+        if candidates:
+            existing = {
+                str(r["nspname"])
+                for r in await conn.fetch(
+                    "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = ANY($1::text[]) AND c.relname = 'memory_units' AND c.relkind IN ('r', 'p')",
+                    list(candidates),
+                )
+            }
+            active = [s for s in candidates if s in existing]
+        else:
+            active = []
         yield r_conn, route_store, active, (vector_extension or configured_vector_extension()), not conn.is_in_transaction()
     finally:
         route_store.close()
@@ -702,6 +713,16 @@ async def reconcile_schema_templates_and_shards(
         tenant_extension=tenant_extension,
         context=context,
     ) as (r_conn, route_store, active_schemas, vec_ext, conc):
+        routes_by_schema: dict[str, list[BankRoute]] = {}
+        buckets_by_schema: dict[str, list[StorageBucket]] = {}
+        if active_schemas:
+            for route in await route_store.list_sharded_routes(r_conn):
+                routes_by_schema.setdefault(route.tenant_schema, []).append(route)
+            for bucket in await route_store.list_buckets(
+                r_conn, states=("active", "sealed"), include_native=False
+            ):
+                buckets_by_schema.setdefault(bucket.tenant_schema, []).append(bucket)
+
         for schema in active_schemas:
             if embedding_dimension is not None:
                 try:
@@ -719,11 +740,12 @@ async def reconcile_schema_templates_and_shards(
 
             await ensure_mental_models_vector_index(conn, schema, vector_extension=vec_ext, concurrently=conc)
 
+            routes = routes_by_schema.get(schema, [])
+            buckets = buckets_by_schema.get(schema, [])
+            if not routes and not buckets:
+                continue
+
             core_rev = await _get_core_alembic_revision(conn, schema)
-            routes = await route_store.list_sharded_routes(r_conn, tenant_schema=schema)
-            buckets = await route_store.list_buckets(
-                r_conn, tenant_schema=schema, states=("active", "sealed"), include_native=False
-            )
             synced_bank_ids: set[str] = set()
             synced_pool_prefixes: set[str] = set()
 

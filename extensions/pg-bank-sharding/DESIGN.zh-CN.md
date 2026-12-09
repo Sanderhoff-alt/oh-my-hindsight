@@ -552,3 +552,19 @@ OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCK
 
 - **发布顺序**：必须先将**全部 API 与 Worker 节点**升级重启到支持 `'pooled'` 的版本（期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`），待全集群无旧节点后再调大至 `200` 启用 rollover，防止旧节点将 `'pooled'` 行误路由至原生 `memory_units`。
 - **交付说明**：以单一完整实现交付 `0004_pooled_rollover.py`、`ShardingConfig.pool_max_banks`、正交 `BankRoute` 属性、`BUCKET` 锁层次、`storage_buckets` 准入/封口与空池 GC、`_vector_indexes.py` + `_seams.py` 局部向量索引路由、泛化 `Promotion`（`source_prefix`）与 `PromotionWorker` 恢复、锁安全的按桶分组跨 Bank 查询、按桶去重 `upgrade.py` 及运维 CLI（`reembed`、`rename-bank`、`check-backup`、`set-bank-policy`、`sharding-status`、`seal-pool`）。
+
+## 多租户后台扫描收敛与共享 Fence 多路复用
+
+为消除高并发下连接池耗尽风险及百~千租户多副本场景下的 `O(R × S)` 后台查询风暴：
+
+1. **共享 `FENCE` 会话锁多路复用（`coordination.SharedFenceMux`）**：
+   - 进程内所有共享 `FENCE` 租约通过按 32 位锁键引用计数复用到 **1 条专用 PostgreSQL 连接**（仅在 `0 -> 1` 时调用 `pg_try_advisory_lock_shared`，`1 -> 0` 时调用 `pg_advisory_unlock_shared`，并将共享连接 RPC 与单调用方的取消/超时隔离，避免单个超时调用断开连接影响其他在飞租约）。
+   - 长耗时请求（LLM 抽取、Embedding、Reranker、Reflect 循环）不再每并发占 1 条 `_coord_pool` 连接，解除 32 连接上限，同时与 `_coord_pool`（缩容至 `max_size=8`）上的排他 `FENCE` 锁保持完全一致的 PostgreSQL 会话级互斥语义。
+2. **`PromotionWorker` 集群串行化与 $O(1)$ 冷租户预过滤（`promotion.py`、`0005_active_routes_partial_idx.py`）**：
+   - `PromotionWorker.tick()` 使用短生命周期独立连接（彻底不碰 `_coord_pool`，杜绝冷租户 `relcache` 污染），仅在快速发现/采样阶段持有非阻塞集群锁 `SCANNER(0)`，并在执行耗时 `Promotion.run()` 前立即释放并关闭连接，确保多副本 `max_concurrent_migrations > 1` 并发与崩溃恢复不受阻塞。
+   - 探测 `banks`/`memory_units` 前，`_prefilter_active_schemas()` 仅执行 1 条无表锁的目录/统计 + 路由元数据查询，同时覆盖原生 `memory_units` 与滚桶 `pool_NNNN_memory_units`（综合 `pg_stat_get_live_tuples`、`reltuples`、`pg_stat_get_tuples_inserted - pg_stat_get_tuples_deleted` 及无锁 `c.relpages` 页数下限），并联合 `policy = 'pinned_sharded' OR migration_state <> 'idle'` 路由行（由 `0005_active_routes_partial_idx.py` 新增局部索引 `bank_storage_routes_active_work_idx` 支撑）。
+   - `_evaluate_candidate()` 先只读检查，对低于阈值且 `threshold_samples == 0` 的小 Bank 仅在有界 `OrderedDict`（上限 4,096 条）中内存冷却 `AUTO_SAMPLE_INTERVAL`，避免为小 Bank 创建路由行或持续更新 `sampled_at` 造成写放大。
+3. **后台任务、列表聚合与启动同步的元数据优先剪枝（`memories.py`、`upgrade.py`）**：
+   - `reconcile_sharded_consolidation()` 先全局查一次分片与滚桶元数据，仅扫描真正存在分片/滚桶的租户（并加 `SET LOCAL enable_seqscan = off` 防止 observation 占比高时退化为全表扫描）。
+   - `count_consolidation_backlog` / `count_consolidation_failed` 对纯 `shared` 租户直接走上游 `super()` 快路径，并为专属分片补齐 `SET LOCAL enable_seqscan = off`。
+   - `list_bank_rows` 在无迁移进行时走单次执行快路径（读后复核无并发晋升），`_overlay_prefixed_watermarks` 改为关联单行索引探测 `MAX(updated_at)`，启动期 `upgrade.py` 将 `table_exists`/分片/滚桶查询合并为全局批量查询。

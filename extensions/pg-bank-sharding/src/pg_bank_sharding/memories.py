@@ -70,8 +70,8 @@ from pg_bank_sharding.router import (
 )
 
 from pg_bank_sharding.coordination import (
-    ADMISSION, BUCKET, FENCE, OWNER, Frame, Lease, active_lease, operation_frame, session_lock,
-    transaction_fence, database_identity,
+    ADMISSION, BUCKET, FENCE, OWNER, Frame, Lease, SharedFenceMux, active_lease, operation_frame,
+    session_lock, transaction_fence, database_identity,
 )
 from pg_bank_sharding.ddl import _advisory_key
 
@@ -164,7 +164,10 @@ class ShardedEntityResolver(EntityResolver):
             return
         schema = self._store._schema()
         bucket = (self._raw_task_id(), schema, bank_id)
-        found = next((v for k,v in self._buffer_leases.items() if k[:3]==bucket and v[1].live), None)
+        found = next(
+            (v for k, v in self._buffer_leases.items() if k[:3] == bucket and v[1].live and not v[1].conn.is_closed()),
+            None,
+        )
         if found is None:
             manager = self._store._new_lease(schema,bank_id,caller=conn)
             lease = await manager.__aenter__()
@@ -258,7 +261,7 @@ class ShardedEntityResolver(EntityResolver):
                 if lease is None:
                     entry = self._buffer_leases.get(key)
                     lease = entry[1] if entry else None
-                if lease is None or not lease.live or id(lease)!=lease_id:
+                if lease is None or not lease.live or lease.conn.is_closed() or id(lease)!=lease_id:
                     raise RuntimeError("Buffered entity flush lost its owning operation lease")
                 token = _current_schema.set(schema)
                 key_token = self._flush_key.set(key)
@@ -293,6 +296,7 @@ class ShardedPostgresMemories(PostgresMemories):
         self._owns_core_backend = False
         self._core_dsn: str | None = None
         self._coord_pool: asyncpg.Pool | None = None
+        self._fence_mux = SharedFenceMux(self._resolve_coord_dsn)
         self._promotion_task: asyncio.Task | None = None
         self._promotion_stopping = False
         self._route_pool: asyncpg.Pool | None = None
@@ -515,14 +519,25 @@ class ShardedPostgresMemories(PostgresMemories):
         if not _is_in_transaction(conn_or_pool):
             await raise_if_bank_gone(bank_id)
 
+    async def _resolve_coord_dsn(self) -> str:
+        await self._ensure_core_backend()
+        dsn = self._core_dsn or self._resolve_core_db_url()
+        if not dsn:
+            raise RuntimeError("ShardedPostgresMemories requires a resolved PostgreSQL URL for coordination")
+        return await resolve_database_url(dsn)
+
     async def _ensure_coord_pool(self) -> Any:
-        if self._coord_pool is None:
-            await self._ensure_core_backend()
-            async with self._get_lock():
-                if self._coord_pool is None:
-                    self._coord_pool = await asyncpg.create_pool(
-                        self._core_dsn or self._resolve_core_db_url(), min_size=0, max_size=32,
-                        statement_cache_size=0)
+        if self._coord_pool is not None:
+            pool_loop = getattr(self._coord_pool, "_loop", None)
+            if not getattr(self._coord_pool, "_closed", False) and (pool_loop is None or not pool_loop.is_closed()):
+                return self._coord_pool
+            self._coord_pool = None
+        dsn = await self._resolve_coord_dsn()
+        async with self._get_lock():
+            if self._coord_pool is None:
+                self._coord_pool = await asyncpg.create_pool(
+                    dsn, min_size=0, max_size=8, statement_cache_size=0
+                )
         return self._coord_pool
 
     @asynccontextmanager
@@ -558,6 +573,18 @@ class ShardedPostgresMemories(PostgresMemories):
 
     @asynccontextmanager
     async def _new_lease(self, schema: str, bank: str, *, exclusive: bool = False, caller: Any = None, connection: Any = None):
+        if not exclusive and connection is None:
+            async with self._fence_mux.shared_fence(schema, bank) as conn:
+                lease = Lease(schema, bank, conn, exclusive=False)
+                try:
+                    # Route selection follows BOTH boundaries for caller transactions.
+                    await transaction_fence(caller, schema, bank)
+                    async with self._acquire_route_conn(caller) as route_conn:
+                        lease.route = await self._route_store.get_route(route_conn, schema, bank)
+                    yield lease
+                finally:
+                    lease.live = False
+            return
         async with self._coord_connection(connection) as conn:
             async with session_lock(conn, FENCE, _advisory_key(schema, bank), shared=not exclusive):
                 lease = Lease(schema, bank, conn, exclusive=exclusive)
@@ -611,12 +638,8 @@ class ShardedPostgresMemories(PostgresMemories):
                 async with mutex:
                     lease = frame.leases.get(key)
                     if lease is None or not lease.live or lease.conn.is_closed():
-                        async with frame.connection_lock:
-                            if frame.connection is None:
-                                pool = await self._ensure_coord_pool()
-                                frame.connection = await frame.stack.enter_async_context(pool.acquire(timeout=5))
-                            lease = await frame.stack.enter_async_context(self._new_lease(schema,bank_id,caller=conn_or_pool,connection=frame.connection))
-                            frame.leases[key] = lease
+                        lease = await frame.stack.enter_async_context(self._new_lease(schema,bank_id,caller=conn_or_pool))
+                        frame.leases[key] = lease
             else:
                 lease = await stack.enter_async_context(self._new_lease(schema,bank_id,caller=conn_or_pool))
             if not lease.exclusive:
@@ -743,6 +766,7 @@ class ShardedPostgresMemories(PostgresMemories):
             self._promotion_task.cancel()
             await asyncio.gather(self._promotion_task, return_exceptions=True)
             self._promotion_task = None
+        await self._fence_mux.close()
         if self._coord_pool is not None:
             try:
                 async with asyncio.timeout(5):
@@ -1350,7 +1374,7 @@ class ShardedPostgresMemories(PostgresMemories):
                     r["last_fact_at"],
                 )
 
-        # One GROUP BY query per rollover pool (never UNION ALL across multiple pool_* tables).
+        # One correlated per-bank index probe per rollover pool (never UNION ALL across multiple pool_* tables).
         for prefix in sorted(pooled_by_prefix):
             pool_banks = pooled_by_prefix[prefix]
             fq = make_table_resolver(tenant_schema, prefix)
@@ -1358,16 +1382,13 @@ class ShardedPostgresMemories(PostgresMemories):
             pool_rows = await run_ignoring_missing_table(
                 conn,
                 lambda dt=docs_tbl, mt=mu_tbl, b=pool_banks: conn.fetch(
-                    f"SELECT b.bank_id, d.last_document_at, d.last_document_write_at, m.last_fact_at "
+                    f"SELECT b.bank_id, d.last_document_at, d.last_document_write_at, "
+                    f"(SELECT MAX(m.updated_at) FROM {mt} m WHERE m.bank_id = b.bank_id) AS last_fact_at "
                     f"FROM unnest($1::text[]) AS b(bank_id) "
                     f"LEFT JOIN ("
                     f"  SELECT bank_id, MAX(created_at) AS last_document_at, MAX(updated_at) AS last_document_write_at "
                     f"  FROM {dt} WHERE bank_id = ANY($1::text[]) GROUP BY bank_id"
-                    f") d ON d.bank_id = b.bank_id "
-                    f"LEFT JOIN ("
-                    f"  SELECT bank_id, MAX(updated_at) AS last_fact_at "
-                    f"  FROM {mt} WHERE bank_id = ANY($1::text[]) GROUP BY bank_id"
-                    f") m ON m.bank_id = b.bank_id",
+                    f") d ON d.bank_id = b.bank_id",
                     b,
                 ),
                 None,
@@ -1507,8 +1528,26 @@ class ShardedPostgresMemories(PostgresMemories):
         return pool0_banks, pooled_by_prefix, dedicated
 
     @staticmethod
+    async def _run_with_seqscan_off(
+        c: Any,
+        fn: Callable[[], Awaitable[Any]],
+        default: Any,
+        *,
+        regclass_name: str | None = None,
+        enabled: bool = True,
+    ) -> Any:
+        if enabled and not _is_in_transaction(c):
+            async def _run() -> Any:
+                async with c.transaction():
+                    await c.execute("SET LOCAL enable_seqscan = off")
+                    return await fn()
+
+            return await run_ignoring_missing_table(c, _run, default, regclass_name=regclass_name)
+        return await run_ignoring_missing_table(c, fn, default, regclass_name=regclass_name)
+
+    @classmethod
     async def _count_consolidation_bucket_grouped(
-        c: Any, mu_tbl: str, members: list[str], predicate: str, *, use_index_nudge: bool
+        cls, c: Any, mu_tbl: str, members: list[str], predicate: str, *, use_index_nudge: bool
     ) -> list[Any]:
         if not members:
             return []
@@ -1516,14 +1555,9 @@ class ShardedPostgresMemories(PostgresMemories):
             f"SELECT bank_id, COUNT(*) AS cnt FROM {mu_tbl} "
             f"WHERE bank_id = ANY($1::text[]) AND {predicate} GROUP BY bank_id"
         )
-        if use_index_nudge and not _is_in_transaction(c):
-            async def _run() -> list[Any]:
-                async with c.transaction():
-                    await c.execute("SET LOCAL enable_seqscan = off")
-                    return await c.fetch(sql, members)
-
-            return await run_ignoring_missing_table(c, _run, [], regclass_name=mu_tbl)
-        return await run_ignoring_missing_table(c, lambda: c.fetch(sql, members), [], regclass_name=mu_tbl)
+        return await cls._run_with_seqscan_off(
+            c, lambda: c.fetch(sql, members), [], regclass_name=mu_tbl, enabled=use_index_nudge
+        )
 
     async def _count_consolidation_metric(
         self,
@@ -1539,6 +1573,22 @@ class ShardedPostgresMemories(PostgresMemories):
         use_index_nudge = predicate == _BACKLOG_PREDICATE
 
         async with self._with_conn(conn) as c:
+            async with self._acquire_route_conn(c) as rconn:
+                has_non_shared = await self._route_store._query_routes_table(
+                    rconn,
+                    lambda: rconn.fetchval(
+                        f"SELECT EXISTS ("
+                        f"SELECT 1 FROM {ROUTES_TABLE} "
+                        "WHERE tenant_schema = $1 "
+                        "  AND (backend IN ('sharded', 'pooled') OR migration_state <> 'idle')"
+                        ")",
+                        schema,
+                    ),
+                    False,
+                )
+            if not has_non_shared:
+                return await shared_fn(conn=c, schema=schema, per_bank=per_bank, bank_ids=bank_ids)
+
             bank_rows = await c.fetch(f"SELECT bank_id FROM {fq_ident(schema, 'banks')} ORDER BY bank_id")
             all_banks = [str(r["bank_id"]) for r in bank_rows]
             if not all_banks:
@@ -1581,15 +1631,18 @@ class ShardedPostgresMemories(PostgresMemories):
                     self._accumulate_consolidation_counts(counts, rows, per_bank=per_bank)
 
                 if dedicated:
-                    rows = await self._query_sharded_batches(
-                        c,
-                        schema,
-                        dedicated,
-                        lambda fq, p: (
+                    def _build_ded(fq: Callable[[str], str], p: str) -> str:
+                        return (
                             f"SELECT {p}::text AS bank_id, "
                             f"(SELECT COUNT(*) FROM {fq('memory_units')} WHERE bank_id = {p} AND {predicate}) AS cnt"
-                        ),
-                    )
+                        )
+
+                    if use_index_nudge and not _is_in_transaction(c):
+                        async with c.transaction():
+                            await c.execute("SET LOCAL enable_seqscan = off")
+                            rows = await self._query_sharded_batches(c, schema, dedicated, _build_ded)
+                    else:
+                        rows = await self._query_sharded_batches(c, schema, dedicated, _build_ded)
                     self._accumulate_consolidation_counts(counts, rows, per_bank=per_bank)
         return counts
 
@@ -1627,12 +1680,21 @@ class ShardedPostgresMemories(PostgresMemories):
             bank_ids=bank_ids,
         )
 
-    async def _find_due_sharded_consolidation_banks(self, conn: Any, schema: str) -> list[str]:
+    async def _find_due_sharded_consolidation_banks(
+        self,
+        conn: Any,
+        schema: str,
+        *,
+        sharded_routes: list[BankRoute] | None = None,
+        pool_buckets: list[Any] | None = None,
+    ) -> list[str]:
         async with self._acquire_route_conn(conn) as rconn:
-            sharded_routes = await self._route_store.list_sharded_routes(rconn, tenant_schema=schema)
-            pool_buckets = await self._route_store.list_buckets(
-                rconn, tenant_schema=schema, states=("active", "sealed"), include_native=False
-            )
+            if sharded_routes is None:
+                sharded_routes = await self._route_store.list_sharded_routes(rconn, tenant_schema=schema)
+            if pool_buckets is None:
+                pool_buckets = await self._route_store.list_buckets(
+                    rconn, tenant_schema=schema, states=("active", "sealed"), include_native=False
+                )
             pool_members_by_prefix: dict[str, list[str]] = {}
             for bucket in pool_buckets:
                 members = await self._route_store.list_pool_members(rconn, schema, bucket.table_prefix)
@@ -1646,42 +1708,92 @@ class ShardedPostgresMemories(PostgresMemories):
         for prefix in sorted(pool_members_by_prefix):
             mu_tbl = make_table_resolver(schema, prefix)("memory_units")
             members = pool_members_by_prefix[prefix]
-            pool_due = await run_ignoring_missing_table(
-                conn,
-                lambda tbl=mu_tbl, bids=members, ot=ops_tbl: conn.fetch(
-                    f"SELECT DISTINCT m.bank_id FROM {tbl} m "
-                    f"WHERE m.bank_id = ANY($1::text[]) AND {_BACKLOG_PREDICATE} "
-                    f"AND NOT EXISTS (SELECT 1 FROM {ot} o WHERE o.bank_id = m.bank_id "
-                    "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing')) "
-                    "ORDER BY m.bank_id",
-                    bids,
-                ),
-                [],
-                regclass_name=mu_tbl,
+            pool_sql = (
+                f"SELECT DISTINCT m.bank_id FROM {mu_tbl} m "
+                f"WHERE m.bank_id = ANY($1::text[]) AND {_BACKLOG_PREDICATE} "
+                f"AND NOT EXISTS (SELECT 1 FROM {ops_tbl} o WHERE o.bank_id = m.bank_id "
+                "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing')) "
+                "ORDER BY m.bank_id"
+            )
+            pool_due = await self._run_with_seqscan_off(
+                conn, lambda sql=pool_sql, bids=members: conn.fetch(sql, bids), [], regclass_name=mu_tbl
             )
             due_banks.extend(str(r["bank_id"]) for r in pool_due)
         for route in sharded_routes:
             mu_tbl = make_table_resolver(schema, route.table_prefix)("memory_units")
-            if await run_ignoring_missing_table(
-                conn,
-                lambda tbl=mu_tbl, bid=route.bank_id, ot=ops_tbl: conn.fetchval(
-                    f"SELECT EXISTS ("
-                    f"SELECT 1 FROM {tbl} m WHERE m.bank_id = $1 AND {_BACKLOG_PREDICATE} "
-                    f"AND NOT EXISTS (SELECT 1 FROM {ot} o WHERE o.bank_id = $1 "
-                    "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing'))"
-                    ")",
-                    bid,
-                ),
-                False,
-                regclass_name=mu_tbl,
+            ded_sql = (
+                f"SELECT EXISTS ("
+                f"SELECT 1 FROM {mu_tbl} m WHERE m.bank_id = $1 AND {_BACKLOG_PREDICATE} "
+                f"AND NOT EXISTS (SELECT 1 FROM {ops_tbl} o WHERE o.bank_id = $1 "
+                "AND o.operation_type = 'consolidation' AND o.status IN ('pending', 'processing'))"
+                ")"
+            )
+            if await self._run_with_seqscan_off(
+                conn, lambda sql=ded_sql, bid=route.bank_id: conn.fetchval(sql, bid), False, regclass_name=mu_tbl
             ):
                 due_banks.append(route.bank_id)
         return due_banks
 
+    async def _load_consolidation_targets(
+        self, engine: Any
+    ) -> tuple[dict[str, list[BankRoute]], dict[str, list[Any]]] | None:
+        try:
+            async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                async with self._acquire_route_conn(conn) as rconn:
+                    all_sharded = await self._route_store.list_sharded_routes(rconn)
+                    all_buckets = await self._route_store.list_buckets(
+                        rconn, states=("active", "sealed"), include_native=False
+                    )
+        except Exception as exc:
+            logger.warning("Sharded consolidation metadata discovery failed: %s", exc)
+            return None
+        sharded_by_schema: dict[str, list[BankRoute]] = {}
+        buckets_by_schema: dict[str, list[Any]] = {}
+        for route in all_sharded:
+            sharded_by_schema.setdefault(route.tenant_schema, []).append(route)
+        for bucket in all_buckets:
+            buckets_by_schema.setdefault(bucket.tenant_schema, []).append(bucket)
+        return sharded_by_schema, buckets_by_schema
+
+    async def _submit_consolidation_for_schema(
+        self,
+        engine: Any,
+        schema: str,
+        due_banks: list[str],
+        tenant_id: str | None,
+        *,
+        stop_event: asyncio.Event | None,
+    ) -> int:
+        submitted = 0
+        for bank_id in due_banks:
+            if stop_event is not None and stop_event.is_set():
+                break
+            token = _current_schema.set(schema)
+            try:
+                req_ctx = RequestContext(internal=True, tenant_id=tenant_id)
+                resolved = await engine._config_resolver.resolve_full_config(bank_id, req_ctx)
+                if resolved.enable_observations and resolved.enable_auto_consolidation:
+                    await engine.submit_async_consolidation(bank_id=bank_id, request_context=req_ctx)
+                    submitted += 1
+            except Exception as exc:
+                logger.warning("Sharded consolidation reconcile failed for bank %s in %s: %s", bank_id, schema, exc)
+            finally:
+                _current_schema.reset(token)
+        return submitted
+
     async def reconcile_sharded_consolidation(
         self, engine: Any, *, stop_event: asyncio.Event | None = None
     ) -> int:
-        """Schedule background consolidation for sharded banks with eligible unconsolidated facts."""
+        """Schedule background consolidation for sharded/pooled banks with eligible unconsolidated facts."""
+        # Metadata-first discovery: query routing/bucket tables once globally instead of polling every cold tenant.
+        targets = await self._load_consolidation_targets(engine)
+        if targets is None:
+            return 0
+        sharded_by_schema, buckets_by_schema = targets
+        candidate_schemas = sorted(set(sharded_by_schema) | set(buckets_by_schema))
+        if not candidate_schemas:
+            return 0
+
         tenants = []
         if (tenant_ext := getattr(engine, "_tenant_extension", None)) is not None:
             try:
@@ -1691,37 +1803,35 @@ class ShardedPostgresMemories(PostgresMemories):
                 return 0
 
         tenant_by_schema = {t.schema: t for t in tenants if t.schema}
-        schemas = sorted({get_config().database_schema or DEFAULT_DATABASE_SCHEMA, *tenant_by_schema})
+        known_schemas = {get_config().database_schema or DEFAULT_DATABASE_SCHEMA, *tenant_by_schema}
         submitted = 0
 
-        for schema in schemas:
+        for schema in candidate_schemas:
             if stop_event is not None and stop_event.is_set():
                 break
+            if schema not in known_schemas:
+                continue
             try:
                 async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                    due_banks = await self._find_due_sharded_consolidation_banks(conn, schema)
+                    due_banks = await self._find_due_sharded_consolidation_banks(
+                        conn,
+                        schema,
+                        sharded_routes=sharded_by_schema.get(schema, []),
+                        pool_buckets=buckets_by_schema.get(schema, []),
+                    )
             except Exception as exc:
                 logger.warning("Sharded consolidation discovery failed for schema %s: %s", schema, exc)
                 continue
             if not due_banks:
                 continue
-
             tenant = tenant_by_schema.get(schema)
-            tenant_id = tenant.tenant_id if tenant is not None else None
-            for bank_id in due_banks:
-                if stop_event is not None and stop_event.is_set():
-                    break
-                token = _current_schema.set(schema)
-                try:
-                    req_ctx = RequestContext(internal=True, tenant_id=tenant_id)
-                    resolved = await engine._config_resolver.resolve_full_config(bank_id, req_ctx)
-                    if resolved.enable_observations and resolved.enable_auto_consolidation:
-                        await engine.submit_async_consolidation(bank_id=bank_id, request_context=req_ctx)
-                        submitted += 1
-                except Exception as exc:
-                    logger.warning("Sharded consolidation reconcile failed for bank %s in %s: %s", bank_id, schema, exc)
-                finally:
-                    _current_schema.reset(token)
+            submitted += await self._submit_consolidation_for_schema(
+                engine,
+                schema,
+                due_banks,
+                tenant.tenant_id if tenant is not None else None,
+                stop_event=stop_event,
+            )
         return submitted
 
 
@@ -1734,9 +1844,13 @@ async def _raise_if_tombstoned_bank_gone(
     async with store._acquire_route_conn(target_conn_or_pool) as rc:
         _, deleted = await store._route_store.get_route_or_tombstone(rc, lease.schema, bank_id)
     if deleted:
-        source = target_conn_or_pool if callable(getattr(target_conn_or_pool, "fetchval", None)) else lease.conn
-        if not await store._bank_exists_in_core(source, lease.schema, bank_id):
-            await raise_if_bank_gone(bank_id)
+        if callable(getattr(target_conn_or_pool, "fetchval", None)):
+            if not await store._bank_exists_in_core(target_conn_or_pool, lease.schema, bank_id):
+                await raise_if_bank_gone(bank_id)
+        else:
+            async with store._with_conn(None) as core_conn:
+                if not await store._bank_exists_in_core(core_conn, lease.schema, bank_id):
+                    await raise_if_bank_gone(bank_id)
 
 
 def _wrap_postgres_asyncgen(
@@ -1847,6 +1961,61 @@ def _wrap_postgres_method(name: str, orig_fn: Callable[..., Any]) -> Callable[..
     )
 
 
+async def _schema_route_epoch_sig(
+    store: ShardedPostgresMemories, conn: Any, schema: str
+) -> tuple[bool, int, Any]:
+    async with store._acquire_route_conn(conn) as rconn:
+        st = await store._route_store._query_routes_table(
+            rconn,
+            lambda: rconn.fetchrow(
+                f"SELECT "
+                f"  EXISTS (SELECT 1 FROM {ROUTES_TABLE} "
+                f"          WHERE tenant_schema = $1 AND migration_state <> 'idle') AS has_migrating, "
+                f"  (SELECT COUNT(*) FROM {ROUTES_TABLE} "
+                f"   WHERE tenant_schema = $1 AND backend = 'sharded' AND table_prefix IS NOT NULL) AS sharded_cnt, "
+                f"  (SELECT MAX(updated_at) FROM {ROUTES_TABLE} "
+                f"   WHERE tenant_schema = $1 AND backend = 'sharded' AND table_prefix IS NOT NULL) AS max_sharded_updated_at",
+                schema,
+            ),
+            None,
+        )
+    if st is None:
+        return False, 0, None
+    return bool(st["has_migrating"]), int(st["sharded_cnt"]), st["max_sharded_updated_at"]
+
+
+def _wrap_aggregate_method(original: Any) -> Any:
+    @functools.wraps(original)
+    async def wrapped(self: ShardedPostgresMemories, *args: Any, **kwargs: Any):
+        conn = kwargs['conn']
+        schema = self._schema()
+        banks = kwargs.get('bank_ids')
+        if banks is not None:
+            async with self._coherent_banks(conn, schema, banks):
+                return await original(self, *args, **kwargs)
+        for _ in range(3):
+            migrating_before, cnt_before, ts_before = await _schema_route_epoch_sig(self, conn, schema)
+            if not migrating_before:
+                rows = await original(self, *args, **kwargs)
+                migrating_after, cnt_after, ts_after = await _schema_route_epoch_sig(self, conn, schema)
+                if not migrating_after and (cnt_before, ts_before) == (cnt_after, ts_after):
+                    return rows
+            with shard_prefix_scope(None):
+                candidates = await super(ShardedPostgresMemories, self).list_bank_rows(*args, **kwargs)
+            banks = [str(r['bank_id']) for r in candidates]
+            token = operation_frame.set(None)
+            try:
+                async with self._coherent_banks(conn, schema, banks):
+                    rows = await original(self, *args, **kwargs)
+                    if {str(r['bank_id']) for r in rows} <= set(banks):
+                        return rows
+            finally:
+                operation_frame.reset(token)
+        raise StoreWriteUnavailable("Bank membership changed during listing; retry")
+
+    return wrapped
+
+
 def _install_postgres_method_wrappers() -> None:
     explicit_overrides = set(ShardedPostgresMemories.__dict__)
     for name,fn in list(ShardedPostgresMemories.__dict__.items()):
@@ -1855,31 +2024,7 @@ def _install_postgres_method_wrappers() -> None:
         if 'bank_id' in inspect.signature(fn).parameters:
             setattr(ShardedPostgresMemories,name,_wrap_postgres_method(name,fn))
     for name in ('bank_page_rows','bank_fact_counts','list_bank_rows'):
-        fn = getattr(ShardedPostgresMemories,name)
-        def aggregate(original: Any) -> Any:
-            @functools.wraps(original)
-            async def wrapped(self: ShardedPostgresMemories, *args: Any, **kwargs: Any):
-                conn = kwargs['conn']
-                schema = self._schema()
-                banks = kwargs.get('bank_ids')
-                if banks is not None:
-                    async with self._coherent_banks(conn,schema,banks):
-                        return await original(self,*args,**kwargs)
-                for _ in range(3):
-                    with shard_prefix_scope(None):
-                        candidates = await super(ShardedPostgresMemories,self).list_bank_rows(*args,**kwargs)
-                    banks = [str(r['bank_id']) for r in candidates]
-                    token = operation_frame.set(None)
-                    try:
-                        async with self._coherent_banks(conn,schema,banks):
-                            rows = await original(self,*args,**kwargs)
-                            if {str(r['bank_id']) for r in rows} <= set(banks):
-                                return rows
-                    finally:
-                        operation_frame.reset(token)
-                raise StoreWriteUnavailable("Bank membership changed during listing; retry")
-            return wrapped
-        setattr(ShardedPostgresMemories,name,aggregate(fn))
+        setattr(ShardedPostgresMemories, name, _wrap_aggregate_method(getattr(ShardedPostgresMemories, name)))
     for attr_name, attr_val in PostgresMemories.__dict__.items():
         if attr_name.startswith("_") or attr_name in explicit_overrides or not callable(attr_val):
             continue
