@@ -1,6 +1,6 @@
 """Manual microbenchmark for pg-bank-sharding online promotion on PostgreSQL 18.
 
-Not run in CI. See benchmarks/README.md for Docker setup and recorded baselines.
+Not run in CI. See benchmarks/online-promotion/README.md for Docker setup and recorded baselines.
 """
 
 from __future__ import annotations
