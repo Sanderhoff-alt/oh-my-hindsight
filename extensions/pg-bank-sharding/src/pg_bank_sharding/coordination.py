@@ -12,9 +12,13 @@ from sqlalchemy.engine import make_url
 from pg_bank_sharding.ddl import _advisory_key
 from pg_bank_sharding.router import _unwrap_conn
 
+# Global strictly acyclic advisory lock partial order:
+#   OWNER(schema, bank_id) -> FENCE(schema, bank_id) -> SLOTS(slot) -> BUCKET(schema, key) -> ADMISSION(0)
+# No holder of BUCKET may ever acquire OWNER, FENCE, or SLOTS.
 FENCE = 0x4F4D4846
 OWNER = 0x4F4D4853
 SLOTS = 0x4F4D484A
+BUCKET = 0x4F4D4842  # 'OMHB'
 ADMISSION = 0x4F4D4841
 LOCK_BUDGET = 5.0
 

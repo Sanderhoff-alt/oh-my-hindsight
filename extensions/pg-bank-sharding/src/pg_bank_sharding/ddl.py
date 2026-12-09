@@ -142,6 +142,30 @@ async def bank_advisory_lock(
             yield
 
 
+@asynccontextmanager
+async def bucket_advisory_lock(
+    conn: asyncpg.Connection,
+    tenant_schema: str,
+    bucket_key: str,
+    *,
+    budget: float | None = None,
+) -> AsyncIterator[None]:
+    """Serialize shared-pool bucket maintenance/allocation using the ``BUCKET`` lock namespace."""
+    from pg_bank_sharding.coordination import BUCKET, LOCK_BUDGET, session_lock
+
+    key = _advisory_key(tenant_schema, bucket_key)
+    if conn.is_in_transaction():
+        deadline = time.monotonic() + (LOCK_BUDGET if budget is None else budget)
+        while not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1,$2)", BUCKET, key):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Bucket advisory lock acquisition timed out")
+            await asyncio.sleep(0.025)
+        yield
+        return
+    async with session_lock(conn, BUCKET, key, budget=budget):
+        yield
+
+
 async def table_exists(conn: asyncpg.Connection, schema: str, table_name: str) -> bool:
     """Return True when regular or partitioned table ``schema.table_name`` exists in ``pg_catalog``."""
     return bool(
@@ -778,6 +802,57 @@ async def shard_tables_and_vector_index_ready(
     return expected_dimension is None or row["embedding_dim"] == int(expected_dimension)
 
 
+async def _provision_prefixed_tables(
+    conn: asyncpg.Connection,
+    schema: str,
+    prefix: str,
+    *,
+    embedding_dimension: int | None = None,
+    vector_extension: str | None = None,
+    create_full_vector_index: bool = True,
+    defer_secondary_indexes: bool = False,
+) -> None:
+    """Clone the 8 ``STORE_TABLES`` under ``prefix`` with intra-group FKs and non-vector indexes."""
+    for logical_table in SHARD_TABLE_ORDER:
+        shard_name = f"{prefix}_{logical_table}"
+        shard_fq = fq_ident(schema, shard_name)
+        existed = logical_table == "memory_units" and await table_exists(conn, schema, shard_name)
+        await conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {shard_fq} "
+            f"(LIKE {fq_ident(schema, logical_table)} INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY)"
+        )
+        if logical_table == "memory_units" and not existed:
+            await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS embedding_next")
+
+    if embedding_dimension is not None:
+        await ensure_empty_vector_dimension(
+            conn,
+            schema,
+            f"{prefix}_memory_units",
+            embedding_dimension,
+            drop_existing_vector_indexes=False,
+        )
+
+    for logical_table in SHARD_TABLE_ORDER:
+        await sync_table_constraints_and_indexes(
+            conn,
+            schema,
+            logical_table,
+            prefix,
+            concurrently=False,
+            include_non_unique_indexes=not defer_secondary_indexes,
+        )
+
+    if create_full_vector_index and not await is_shard_reembed_active(conn, schema, f"{prefix}_memory_units"):
+        await ensure_shard_vector_index(
+            conn,
+            schema,
+            prefix,
+            vector_extension=vector_extension,
+            concurrently=False,
+        )
+
+
 async def provision_bank_tables(
     conn: asyncpg.Connection,
     route: BankRoute,
@@ -788,50 +863,39 @@ async def provision_bank_tables(
     defer_secondary_indexes: bool = False,
 ) -> None:
     """Provision the 8 ``<prefix>_*`` shard tables, intra-group FKs, and full-table vector index."""
-    if not route.is_sharded or route.table_prefix is None:
+    if not route.is_dedicated or route.table_prefix is None:
         return
     schema = route.tenant_schema
     prefix = route.table_prefix
 
     async with bank_xact_advisory_lock(conn, schema, route.bank_id):
-        for logical_table in SHARD_TABLE_ORDER:
-            shard_name = f"{prefix}_{logical_table}"
-            shard_fq = fq_ident(schema, shard_name)
-            existed = logical_table == "memory_units" and await table_exists(conn, schema, shard_name)
-            await conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {shard_fq} "
-                f"(LIKE {fq_ident(schema, logical_table)} INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY)"
-            )
-            if logical_table == "memory_units" and not existed:
-                await conn.execute(f"ALTER TABLE {shard_fq} DROP COLUMN IF EXISTS embedding_next")
+        await _provision_prefixed_tables(
+            conn,
+            schema,
+            prefix,
+            embedding_dimension=embedding_dimension,
+            vector_extension=vector_extension,
+            create_full_vector_index=not defer_vector_index,
+            defer_secondary_indexes=defer_secondary_indexes,
+        )
 
-        if embedding_dimension is not None:
-            await ensure_empty_vector_dimension(
-                conn,
-                schema,
-                f"{prefix}_memory_units",
-                embedding_dimension,
-                drop_existing_vector_indexes=False,
-            )
 
-        for logical_table in SHARD_TABLE_ORDER:
-            await sync_table_constraints_and_indexes(
-                conn,
-                schema,
-                logical_table,
-                prefix,
-                concurrently=False,
-                include_non_unique_indexes=not defer_secondary_indexes,
-            )
-
-        if not defer_vector_index and not await is_shard_reembed_active(conn, schema, f"{prefix}_memory_units"):
-            await ensure_shard_vector_index(
-                conn,
-                schema,
-                prefix,
-                vector_extension=vector_extension,
-                concurrently=False,
-            )
+async def provision_pool_tables(
+    conn: asyncpg.Connection,
+    schema: str,
+    pool_prefix: str,
+    *,
+    embedding_dimension: int | None = None,
+) -> None:
+    """Provision the 8 empty ``pool_NNNN_*`` tables without a full-table vector index."""
+    await _provision_prefixed_tables(
+        conn,
+        schema,
+        pool_prefix,
+        embedding_dimension=embedding_dimension,
+        create_full_vector_index=False,
+        defer_secondary_indexes=False,
+    )
 
 
 async def drop_bank_tables(conn: asyncpg.Connection, tenant_schema: str, table_prefix: str) -> None:

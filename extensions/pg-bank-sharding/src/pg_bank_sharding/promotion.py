@@ -27,7 +27,7 @@ from pg_bank_sharding.coordination import ADMISSION, FENCE, OWNER, SLOTS, databa
 from pg_bank_sharding.ddl import (SHARD_TABLE_ORDER, _advisory_key, _fetch_table_constraints,
     drop_bank_tables, ensure_shard_vector_index, provision_bank_tables, safe_prefixed_ident,
     shard_tables_and_vector_index_ready, sync_table_constraints_and_indexes)
-from pg_bank_sharding.router import BankRoute, ROUTES_TABLE, fq_ident, quote_ident
+from pg_bank_sharding.router import BUCKETS_TABLE, BankRoute, ROUTES_TABLE, fq_ident, quote_ident
 
 logger = logging.getLogger(__name__)
 LEDGER = '_omh_pg_bank_sharding.promotion_deltas'
@@ -65,6 +65,7 @@ class Table:
     index_keys: list[str]
     identities: list[str]
     nullable_keys: list[str]
+    source_prefix: str | None = None
 
     def key_expressions(self, alias: str) -> list[str]:
         expressions = []
@@ -78,7 +79,10 @@ class Table:
         return ",".join(self.key_expressions(alias))
 
     def relation(self, target: bool = False) -> str:
-        return fq_ident(self.schema, f'{self.prefix}_{self.name}' if target else self.name)
+        if target:
+            return fq_ident(self.schema, f'{self.prefix}_{self.name}')
+        src_name = f'{self.source_prefix}_{self.name}' if self.source_prefix else self.name
+        return fq_ident(self.schema, src_name)
 
     def key(self, alias: str = 's') -> str:
         args = ','.join(f"'{c}',{alias}.{quote_ident(c)}" for c in self.pk)
@@ -105,17 +109,21 @@ class Table:
         if self.direct:
             return f'{alias}.bank_id = {bank}'
         if self.name == 'unit_entities':
-            return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema,"memory_units")} owner_bank WHERE owner_bank.id={alias}.unit_id AND owner_bank.bank_id={bank})'
-        return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema,"entities")} owner_bank WHERE owner_bank.id={alias}.entity_id_1 AND owner_bank.bank_id={bank})'
+            mu = f'{self.source_prefix}_memory_units' if self.source_prefix else 'memory_units'
+            return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, mu)} owner_bank WHERE owner_bank.id={alias}.unit_id AND owner_bank.bank_id={bank})'
+        ent = f'{self.source_prefix}_entities' if self.source_prefix else 'entities'
+        return f'EXISTS (SELECT 1 FROM {fq_ident(self.schema, ent)} owner_bank WHERE owner_bank.id={alias}.entity_id_1 AND owner_bank.bank_id={bank})'
 
 
-async def catalog(conn: Any, schema: str, prefix: str) -> dict[str, Table]:
+async def catalog(conn: Any, schema: str, prefix: str, *, source_prefix: str | None = None) -> dict[str, Table]:
     out = {}
+    src_prefix = source_prefix or None
     for name in SHARD_TABLE_ORDER:
+        phys_name = f'{src_prefix}_{name}' if src_prefix else name
         attrs = await conn.fetch('''SELECT a.attname, a.attnotnull, a.attgenerated::text AS generated, a.attidentity::text AS identity
             FROM pg_attribute a WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped
-            ORDER BY a.attnum''', fq_ident(schema, name))
-        constraints = await _fetch_table_constraints(conn, schema, name)
+            ORDER BY a.attnum''', fq_ident(schema, phys_name))
+        constraints = await _fetch_table_constraints(conn, schema, phys_name)
         pk = next((list(c['local_cols']) for c in constraints if c['contype']=='p'), None)
         index_keys = list(pk or [])
         if not pk:
@@ -125,15 +133,25 @@ async def catalog(conn: Any, schema: str, prefix: str) -> dict[str, Table]:
                   ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid
                   WHERE d.objid=i.indexrelid AND d.refobjid=i.indrelid AND d.refobjsubid>0 ORDER BY a.attname) AS columns
                 FROM pg_index i WHERE i.indrelid=$1::regclass AND i.indisunique AND i.indisvalid
-                  AND i.indpred IS NULL ORDER BY i.indnkeyatts LIMIT 1""",fq_ident(schema,name))
+                  AND i.indpred IS NULL ORDER BY i.indnkeyatts LIMIT 1""",fq_ident(schema,phys_name))
             if index:
                 pk,index_keys = list(index['columns']),list(index['expressions'])
         if not pk:
-            raise RuntimeError(f'Promotion requires a unique catalog key on {schema}.{name}')
+            raise RuntimeError(f'Promotion requires a unique catalog key on {schema}.{phys_name}')
         cols = [a['attname'] for a in attrs if not a['generated'] and a['attname'] != 'embedding_next']
-        fks = [c for c in constraints if c['contype']=='f' and c['ref_schema']==schema and c['ref_table'] in SHARD_TABLE_ORDER]
+        fks = []
+        for c in constraints:
+            if c['contype'] != 'f' or c['ref_schema'] != schema:
+                continue
+            ref_tbl = c['ref_table']
+            if src_prefix and ref_tbl and ref_tbl.startswith(f'{src_prefix}_'):
+                ref_tbl = ref_tbl.removeprefix(f'{src_prefix}_')
+            if ref_tbl in SHARD_TABLE_ORDER:
+                fk_dict = dict(c)
+                fk_dict['ref_table'] = ref_tbl
+                fks.append(fk_dict)
         out[name] = Table(name, schema, prefix, pk, cols, fks, 'bank_id' in cols,index_keys,[a['attname'] for a in attrs if a['identity']],
-                          [a['attname'] for a in attrs if a['attname'] in pk and not a['attnotnull']])
+                          [a['attname'] for a in attrs if a['attname'] in pk and not a['attnotnull']], source_prefix=src_prefix)
     return out
 
 
@@ -150,7 +168,15 @@ class Promotion:
         self.schema = ''
         self.attempt = ''
         self.prefix = ''
+        self.source_prefix: str | None = None
         self.progress: dict = {}
+
+    def _source_prefix_key(self) -> str:
+        return self.source_prefix or ''
+
+    def _capture_function(self, table_name: str) -> str:
+        suffix = f'{self.schema}_{self.source_prefix}_{table_name}' if self.source_prefix else f'{self.schema}_{table_name}'
+        return fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', suffix))
 
     async def validate(self) -> str:
         await self.store._ensure_core_backend()
@@ -176,16 +202,31 @@ class Promotion:
             raise RuntimeError('Promotion attempt lost ownership')
 
     async def report(self, conn: Any, bank: str, schema: str) -> dict:
-        tables = await catalog(conn, schema, '')
+        row = await conn.fetchrow(
+            f'SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND bank_id=$2',
+            schema,
+            bank,
+        ) if await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', ROUTES_TABLE) else None
+        src_prefix = row['table_prefix'] if row and row['backend'] == 'pooled' and row['table_prefix'] else None
+        tables = await catalog(conn, schema, '', source_prefix=src_prefix)
         counts, sizes, estimates = {}, {}, {}
         for name, t in tables.items():
             counts[name] = await conn.fetchval(f'SELECT count(*) FROM {t.relation()} s WHERE {t.predicate()}', bank)
             sizes[name] = await conn.fetchval('SELECT pg_total_relation_size($1::regclass)', t.relation())
             total = await conn.fetchval('SELECT reltuples FROM pg_class WHERE oid=$1::regclass',t.relation())
             estimates[name] = int(sizes[name]*counts[name]/max(float(total),counts[name],1))
-        return {'bank_id': bank, 'schema': schema, 'rows': counts, 'shared_relation_bytes': sizes,'estimated_bank_bytes':estimates}
+        return {
+            'bank_id': bank,
+            'schema': schema,
+            'source_prefix': src_prefix or '',
+            'rows': counts,
+            'shared_relation_bytes': sizes,
+            'estimated_bank_bytes': estimates,
+        }
 
     async def schema_signature(self, conn: Any, *, target: bool = False) -> list:
+        active_prefix = self.prefix if target else self.source_prefix
+        rel_names = [f'{active_prefix}_{n}' if active_prefix else n for n in SHARD_TABLE_ORDER]
         rows = await conn.fetch("""SELECT c.relname,a.attname,a.atttypid,a.atttypmod,
             a.attnotnull,a.attgenerated::text,a.attidentity::text,
             CASE WHEN a.attidentity='' THEN pg_get_expr(d.adbin,d.adrelid) END AS expression
@@ -193,12 +234,11 @@ class Promotion:
             JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
             LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
             WHERE n.nspname=$1 AND c.relname=ANY($2::text[]) AND a.attname<>'embedding_next'
-            ORDER BY c.relname,a.attnum""",self.schema,
-            [f'{self.prefix}_{n}' if target else n for n in SHARD_TABLE_ORDER])
-        columns = [[r['relname'].removeprefix(self.prefix+'_') if target else r['relname'],*list(r)[1:]] for r in rows]
+            ORDER BY c.relname,a.attnum""",self.schema, rel_names)
+        columns = [[r['relname'].removeprefix(active_prefix+'_') if active_prefix else r['relname'],*list(r)[1:]] for r in rows]
         semantics = []
         for name in SHARD_TABLE_ORDER:
-            relation = fq_ident(self.schema, f'{self.prefix}_{name}' if target else name)
+            relation = fq_ident(self.schema, f'{active_prefix}_{name}' if active_prefix else name)
             constraints = await conn.fetch("""SELECT c.contype::text, pg_get_constraintdef(c.oid,true) AS definition,
                 c.convalidated, rn.nspname AS ref_schema, rc.relname AS ref_table
                 FROM pg_constraint c LEFT JOIN pg_class rc ON rc.oid=c.confrelid
@@ -208,7 +248,7 @@ class Promotion:
             for c in constraints:
                 definition = c['definition']
                 if c['contype']=='f':
-                    ref = c['ref_table'].removeprefix(self.prefix+'_') if target else c['ref_table']
+                    ref = c['ref_table'].removeprefix(active_prefix+'_') if active_prefix else c['ref_table']
                     if c['ref_schema']!=self.schema or ref not in SHARD_TABLE_ORDER:
                         continue  # Shared bank/control references intentionally remain outside the shard.
                     definition = re.sub(r'REFERENCES [^(]+\(', f'REFERENCES {quote_ident(ref)}(', definition, count=1)
@@ -231,8 +271,13 @@ class Promotion:
                 if await conn.fetchval(f'''SELECT EXISTS(SELECT 1 FROM {t.relation()} s
                     JOIN {parent.relation()} p ON {join} WHERE {t.predicate()} AND NOT ({parent.predicate('p')}))''', self.bank):
                     raise ValueError(f'Cross-bank foreign key in {t.name} cannot be isolated')
+        mu_rel = (
+            self.tables['memory_units'].relation()
+            if 'memory_units' in self.tables
+            else fq_ident(self.schema, f'{self.source_prefix}_memory_units' if self.source_prefix else 'memory_units')
+        )
         if await conn.fetchval('''SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass
-            AND tgname='hindsight_reembed' AND NOT tgisinternal)''', fq_ident(self.schema,'memory_units')):
+            AND tgname='hindsight_reembed' AND NOT tgisinternal)''', mu_rel):
             raise ValueError('Finish reembedding before online promotion')
         mwm = await conn.fetchval("SELECT pg_size_bytes(current_setting('maintenance_work_mem'))")
         if mwm is not None and int(mwm) <= LOW_MAINTENANCE_WORK_MEM_BYTES:
@@ -259,7 +304,7 @@ class Promotion:
 
     async def _resume_deferred_cutover(self, conn: Any, row: Any) -> dict:
         self.load(row)
-        self.tables = await catalog(conn, self.schema, self.prefix)
+        self.tables = await catalog(conn, self.schema, self.prefix, source_prefix=self.source_prefix)
         try:
             for _ in range(100):
                 async with conn.transaction(isolation='repeatable_read'):
@@ -273,7 +318,7 @@ class Promotion:
             return await self.defer(conn)
         except BaseException as exc:
             current = await self.state(conn)
-            if current['backend'] == 'shared' and not isinstance(exc, asyncio.CancelledError):
+            if current and current['backend'] in {'shared', 'pooled'} and not isinstance(exc, asyncio.CancelledError):
                 await self.abort(conn, str(exc))
             raise
 
@@ -298,7 +343,7 @@ class Promotion:
         if row and row['migration_state'] != 'idle':
             self.load(row)
             await self.abort(conn, 'Recovered interrupted pre-cutover attempt')
-            return {'bank_id': self.bank, 'backend': 'shared', 'migration_state': 'failed'}
+            return {'bank_id': self.bank, 'backend': row['backend'], 'migration_state': 'failed'}
         if row and row['policy'] == 'pinned_shared':
             raise ValueError('Bank is pinned_shared; change policy explicitly before promoting')
         return None
@@ -306,9 +351,7 @@ class Promotion:
     async def _admit_promotion(self, conn: Any, *, automatic: bool) -> None:
         async with session_lock(conn, ADMISSION, 0):
             async with conn.transaction():
-                capacity = await conn.fetchval(
-                    f"SELECT count(*) FROM {ROUTES_TABLE} WHERE backend='sharded' OR promotion_prefix IS NOT NULL"
-                )
+                capacity = (await self.store._route_store.count_total_capacity(conn))['total']
                 if capacity >= self.config.max_sharded_banks:
                     if automatic:
                         raise ValueError('Automatic shard capacity circuit breaker is open')
@@ -329,17 +372,22 @@ class Promotion:
                     self.prefix = 'bank_' + secrets.token_hex(4)
                 else:
                     raise RuntimeError('Cannot reserve a unique promotion prefix')
-                reserved = await conn.execute(
+                reserved = await conn.fetchrow(
                     f'''UPDATE {ROUTES_TABLE} SET migration_state='preparing',promotion_prefix=$3,
+                        promotion_source_prefix=COALESCE(table_prefix, ''),
                         attempt_id=$4,capture_ready=false,progress='{{}}',last_error=NULL,retry_after=NULL,
-                        updated_at=clock_timestamp() WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' AND policy<>'pinned_shared' ''',
+                        updated_at=clock_timestamp()
+                        WHERE tenant_schema=$1 AND bank_id=$2
+                          AND backend IN ('shared', 'pooled') AND policy<>'pinned_shared'
+                        RETURNING backend, table_prefix, promotion_source_prefix''',
                     self.schema,
                     self.bank,
                     self.prefix,
                     self.attempt,
                 )
-                if reserved != 'UPDATE 1':
+                if reserved is None:
                     raise ValueError('Bank route or pinned policy changed before admission')
+                self.source_prefix = reserved['promotion_source_prefix'] or None
 
     async def _execute_promotion(self, conn: Any) -> dict:
         try:
@@ -351,7 +399,7 @@ class Promotion:
             return await self.defer(conn)
         except BaseException as exc:
             row = await self.state(conn)
-            if row and row['backend'] == 'shared':
+            if row and row['backend'] in {'shared', 'pooled'}:
                 # Cancellation leaves a durable attempt; a fresh owner aborts it safely.
                 if not isinstance(exc, asyncio.CancelledError):
                     backoff = (
@@ -387,11 +435,17 @@ class Promotion:
                     return existing
                 if not await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {fq_ident(schema,"banks")} WHERE bank_id=$1)', bank):
                     raise ValueError(f'Bank {bank!r} does not exist')
+                current_row = await self.state(conn)
+                self.source_prefix = (
+                    current_row['table_prefix']
+                    if current_row and current_row['backend'] == 'pooled' and current_row['table_prefix']
+                    else None
+                )
                 self.prefix, self.attempt = 'bank_' + secrets.token_hex(4), secrets.token_hex(16)
-                self.tables = await catalog(conn, schema, self.prefix)
+                self.tables = await catalog(conn, schema, self.prefix, source_prefix=self.source_prefix)
                 await self.preflight(conn)
                 await self._admit_promotion(conn, automatic=automatic)
-                self.tables = await catalog(conn, schema, self.prefix)
+                self.tables = await catalog(conn, schema, self.prefix, source_prefix=self.source_prefix)
                 return await self._execute_promotion(conn)
         finally:
             await conn.close()
@@ -400,6 +454,13 @@ class Promotion:
         self.prefix = row['promotion_prefix'] or row['table_prefix'] or ''
         self.attempt = row['attempt_id'] or ''
         self.progress = decode(row['progress'])
+        promo_src = row['promotion_source_prefix'] if 'promotion_source_prefix' in row else None
+        if promo_src is not None:
+            self.source_prefix = promo_src or None
+        elif row['backend'] == 'pooled' and row['table_prefix']:
+            self.source_prefix = row['table_prefix']
+        else:
+            self.source_prefix = None
 
     async def _yield_blocking_autovacuum(self, conn: Any, relation: str | None) -> bool:
         if not relation:
@@ -475,15 +536,18 @@ class Promotion:
     async def _active_promotion_banks(self, conn: Any) -> list[str]:
         rows = await conn.fetch(
             f'''SELECT bank_id FROM {ROUTES_TABLE}
-                WHERE tenant_schema=$1 AND backend='shared'
+                WHERE tenant_schema=$1
+                  AND backend IN ('shared', 'pooled')
+                  AND COALESCE(promotion_source_prefix, COALESCE(table_prefix, '')) = $2
                   AND migration_state IN ('preparing','backfilling','catching_up','cutting_over')
                 ORDER BY bank_id''',
             self.schema,
+            self._source_prefix_key(),
         )
         return [r['bank_id'] for r in rows]
 
     async def _install_trigger_function(self, conn: Any, t: Table, active_banks: list[str]) -> str:
-        function = fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', self.schema + '_' + t.name))
+        function = self._capture_function(t.name)
         declare = 'DECLARE v_bank_id text; ' if not t.direct and active_banks else ''
         await conn.execute(
             f'CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql '
@@ -492,25 +556,31 @@ class Promotion:
         return function
 
     def emit(self, table: Table, alias: str, bank_expr: str, op: str) -> str:
+        src_filter = quote_literal(self._source_prefix_key())
         return f'''INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
             SELECT TG_TABLE_SCHEMA,r.bank_id,r.attempt_id,'{table.name}','{op}',{table.key(alias)}
             FROM {ROUTES_TABLE} r WHERE r.tenant_schema=TG_TABLE_SCHEMA AND r.bank_id={bank_expr}
-              AND r.backend='shared' AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over');'''
+              AND r.backend IN ('shared','pooled')
+              AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter}
+              AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over');'''
 
     def _indirect_emit_lines(self, t: Table, alias: str, active_array: str | None) -> list[str]:
-        parent, col = ('memory_units', 'unit_id') if t.name == 'unit_entities' else ('entities', 'entity_id_1')
+        parent_base, col = ('memory_units', 'unit_id') if t.name == 'unit_entities' else ('entities', 'entity_id_1')
+        parent_rel = fq_ident(self.schema, f'{self.source_prefix}_{parent_base}' if self.source_prefix else parent_base)
         op = 'D' if alias == 'OLD' else 'U'
-        parent_lookup = f'(SELECT p.bank_id FROM {fq_ident(self.schema, parent)} p WHERE p.id={alias}.{col})'
+        src_filter = quote_literal(self._source_prefix_key())
+        parent_lookup = f'(SELECT p.bank_id FROM {parent_rel} p WHERE p.id={alias}.{col})'
         cascade_lookup = (
             f"(SELECT d.bank_id FROM {LEDGER} d JOIN {ROUTES_TABLE} r "
             f"ON r.tenant_schema=d.tenant_schema AND r.bank_id=d.bank_id AND r.attempt_id=d.attempt_id "
             f"WHERE d.tenant_schema=TG_TABLE_SCHEMA AND d.table_name='{t.name}' "
-            f"AND d.row_pk={t.key(alias)} AND r.backend='shared' LIMIT 1)"
+            f"AND d.row_pk={t.key(alias)} AND r.backend IN ('shared','pooled') "
+            f"AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter} LIMIT 1)"
         )
         if not active_array:
             bank_expr = f'COALESCE({parent_lookup},{cascade_lookup})' if alias == 'OLD' else parent_lookup
             return [self.emit(t, alias, bank_expr, op)]
-        lines = [f'SELECT p.bank_id INTO v_bank_id FROM {fq_ident(self.schema, parent)} p WHERE p.id={alias}.{col};']
+        lines = [f'SELECT p.bank_id INTO v_bank_id FROM {parent_rel} p WHERE p.id={alias}.{col};']
         if alias == 'OLD':
             # Cascades may already have removed the parent; only short-circuit when the
             # parent is still present and definitely belongs to an unrelated shared bank.
@@ -536,6 +606,7 @@ class Promotion:
             if active_banks
             else None
         )
+        src_filter = quote_literal(self._source_prefix_key())
         lines: list[str] = []
         if t.direct and active_array:
             lines.append(
@@ -564,7 +635,8 @@ class Promotion:
                           INSERT INTO {LEDGER}(tenant_schema,bank_id,attempt_id,table_name,op,row_pk)
                           SELECT TG_TABLE_SCHEMA,r.bank_id,r.attempt_id,'{child.name}','D',{child.key('c')}
                           FROM {child.relation()} c JOIN {ROUTES_TABLE} r ON r.tenant_schema=TG_TABLE_SCHEMA
-                          AND r.bank_id=OLD.bank_id AND r.backend='shared'
+                          AND r.bank_id=OLD.bank_id AND r.backend IN ('shared','pooled')
+                          AND COALESCE(r.promotion_source_prefix, COALESCE(r.table_prefix, ''))={src_filter}
                           AND r.migration_state IN ('preparing','backfilling','catching_up','cutting_over') WHERE {predicate};
                           END IF;''')
             lines.append('END IF;')
@@ -580,7 +652,7 @@ class Promotion:
         self.progress['schema_signature'] = await self.schema_signature(conn)
         if self.progress['schema_signature'] != await self.schema_signature(conn, target=True):
             raise RuntimeError('Source/shadow schema constraint parity failed')
-        async with session_lock(conn, ADMISSION, _advisory_key(self.schema, 'trigger_registry')):
+        async with session_lock(conn, ADMISSION, _advisory_key(self.schema, f'trigger_registry:{self._source_prefix_key()}')):
             active_banks = await self._active_promotion_banks(conn)
             if self.bank not in active_banks:
                 active_banks = sorted({*active_banks, self.bank})
@@ -988,7 +1060,7 @@ class Promotion:
                             relations = [t.relation() for t in self.tables.values()]+[t.relation(True) for t in self.tables.values()]
                             await conn.execute('LOCK TABLE '+','.join(relations)+' IN ACCESS SHARE MODE NOWAIT')
                             row = await self.state(conn)
-                            if row['backend']!='shared' or row['attempt_id']!=self.attempt or row['policy']=='pinned_shared':
+                            if row['backend'] not in {'shared', 'pooled'} or row['attempt_id']!=self.attempt or row['policy']=='pinned_shared':
                                 raise RuntimeError('Cutover route/policy/attempt changed')
                             if not self.progress.get('index_ready') or any(self.progress.get('verify',{}).get(n)!='done' for n in self.tables):
                                 raise RuntimeError('Cutover requires complete equality certificate')
@@ -1021,10 +1093,10 @@ class Promotion:
             await conn.execute(f"""UPDATE {ROUTES_TABLE} SET retry_after=clock_timestamp()+interval '60 seconds',
                 last_error='Cutover budget yielded; capture and equality certificate remain active'
                 WHERE tenant_schema=$1 AND bank_id=$2 AND attempt_id=$3""",self.schema,self.bank,self.attempt)
-        return {'bank_id':self.bank,'backend':'shared','migration_state':'catching_up','deferred':True}
+        return {'bank_id':self.bank,'backend':'pooled' if self.source_prefix else 'shared','migration_state':'catching_up','deferred':True}
 
     async def detach(self, conn: Any) -> None:
-        async with session_lock(conn, ADMISSION, _advisory_key(self.schema, 'trigger_registry')):
+        async with session_lock(conn, ADMISSION, _advisory_key(self.schema, f'trigger_registry:{self._source_prefix_key()}')):
             active_banks = await self._active_promotion_banks(conn)
             if active_banks:
                 for t in self.tables.values():
@@ -1036,16 +1108,16 @@ class Promotion:
                     f'DROP TRIGGER IF EXISTS omh_promotion_capture ON {t.relation()}',
                     relation=t.relation(),
                 )
-                function = fq_ident('_omh_pg_bank_sharding', safe_prefixed_ident('capture', self.schema + '_' + t.name))
+                function = self._capture_function(t.name)
                 await conn.execute(f'DROP FUNCTION IF EXISTS {function}()')
 
     async def abort(self, conn: Any, error: str, *, backoff: int = FAILURE_BACKOFF) -> None:
-        self.tables = await catalog(conn, self.schema, self.prefix)
+        self.tables = await catalog(conn, self.schema, self.prefix, source_prefix=self.source_prefix)
         async with session_lock(conn, FENCE, _advisory_key(self.schema, self.bank)):
             await conn.execute(
                 f'''UPDATE {ROUTES_TABLE} SET migration_state='failed',capture_ready=false,
                     last_error=$3,retry_after=clock_timestamp()+$4*interval '1 second',updated_at=clock_timestamp()
-                    WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' ''',
+                    WHERE tenant_schema=$1 AND bank_id=$2 AND backend IN ('shared','pooled') ''',
                 self.schema,
                 self.bank,
                 error,
@@ -1053,10 +1125,11 @@ class Promotion:
             )
         await self.detach(conn)
         await conn.execute(f'DELETE FROM {LEDGER} WHERE tenant_schema=$1 AND bank_id=$2 AND attempt_id=$3',self.schema,self.bank,self.attempt)
-        if self.prefix:
+        if self.prefix and self.prefix != self.source_prefix:
             await drop_bank_tables(conn,self.schema,self.prefix)
-        await conn.execute(f'''UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,attempt_id=NULL,progress='{{}}'
-            WHERE tenant_schema=$1 AND bank_id=$2 AND backend='shared' ''',self.schema,self.bank)
+        await conn.execute(f'''UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,promotion_source_prefix=NULL,
+            attempt_id=NULL,progress='{{}}'
+            WHERE tenant_schema=$1 AND bank_id=$2 AND backend IN ('shared','pooled') ''',self.schema,self.bank)
 
     async def _delete_ctids(self, conn: Any, t: Table, ctids: list[Any], batch: int) -> int:
         idx = 0
@@ -1136,8 +1209,12 @@ class Promotion:
             return
 
     async def cleanup(self, conn: Any) -> None:
-        self.tables = await catalog(conn,self.schema,self.prefix)
         row = await self.state(conn)
+        if row is not None and self.source_prefix is None:
+            promo_src = row['promotion_source_prefix'] if 'promotion_source_prefix' in row else None
+            if promo_src:
+                self.source_prefix = promo_src
+        self.tables = await catalog(conn,self.schema,self.prefix,source_prefix=self.source_prefix)
         self.progress = decode(row['progress'])
         remaining = STABILITY_GRACE-(time.time()-self.progress.get('published_at',0))
         if remaining>0:
@@ -1149,30 +1226,52 @@ class Promotion:
         from hindsight_api.engine.retain.bank_utils import _BANK_INDEX_FACT_TYPES, _bank_index_name
         internal_id = await conn.fetchval(f'SELECT internal_id FROM {fq_ident(self.schema,"banks")} WHERE bank_id=$1',self.bank)
         names = {_bank_index_name(ft,str(internal_id)):ft for ft in _BANK_INDEX_FACT_TYPES} if internal_id else {}
-        indexes = await conn.fetch("""SELECT i.relname,pg_get_expr(x.indpred,x.indrelid) predicate
-            FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid JOIN pg_am am ON am.oid=i.relam
-            WHERE x.indrelid=$1::regclass AND x.indpred IS NOT NULL AND i.relname=ANY($2::text[])
-              AND am.amname=ANY($3::text[])""",fq_ident(self.schema,'memory_units'),list(names),
-              ['hnsw','diskann','vchordrq','scann','ivfflat'])
+        src_mu_rel = self.tables['memory_units'].relation()
+        indexes = await conn.fetch(
+            """SELECT i.relname
+               FROM pg_index x
+               JOIN pg_class i ON i.oid=x.indexrelid
+               JOIN pg_am am ON am.oid=i.relam
+               JOIN unnest($2::text[], $3::text[]) AS expected(index_name, fact_type)
+                 ON expected.index_name = i.relname
+               WHERE x.indrelid=$1::regclass
+                 AND x.indpred IS NOT NULL
+                 AND am.amname=ANY($4::text[])
+                 AND (
+                     strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || quote_literal($5::text) || '::text)') > 0
+                     OR strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || CASE
+                         WHEN current_setting('standard_conforming_strings') = 'on'
+                         THEN '''' || replace($5::text, '''', '''''') || ''''
+                         ELSE ltrim(quote_literal($5::text), 'E')
+                     END || '::text)') > 0
+                 )
+                 AND strpos(pg_get_expr(x.indpred,x.indrelid), '(fact_type = ' || quote_literal(expected.fact_type) || '::text)') > 0""",
+            src_mu_rel,
+            list(names.keys()),
+            list(names.values()),
+            ['hnsw','diskann','vchordrq','scann','ivfflat'],
+            self.bank,
+        )
         for idx in indexes:
-            predicate = idx['predicate'] or ''
-            if f"bank_id = {quote_literal(self.bank)}::text" in predicate and f"fact_type = {quote_literal(names[idx['relname']])}::text" in predicate:
-                await self.ddl(
-                    conn,
-                    f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(self.schema, idx["relname"])}',
-                    relation=fq_ident(self.schema, 'memory_units'),
-                    transactional=False,
-                    statement_timeout='5s',
-                )
+            await self.ddl(
+                conn,
+                f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(self.schema, idx["relname"])}',
+                relation=src_mu_rel,
+                transactional=False,
+                statement_timeout='5s',
+            )
         for t in reversed(list(self.tables.values())):
             await self._cleanup_table(conn, t)
         for t in self.tables.values():
             if await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM {t.relation()} s WHERE {t.predicate()})',self.bank):
                 raise RuntimeError('Cleanup leftovers remain')
             await conn.execute(f'ANALYZE (SKIP_LOCKED) {t.relation()}')
-        await conn.execute(f'''UPDATE {ROUTES_TABLE} SET migration_state='idle',promotion_prefix=NULL,attempt_id=NULL,
+        await conn.execute(f'''UPDATE {ROUTES_TABLE} SET migration_state='idle',promotion_prefix=NULL,
+            promotion_source_prefix=NULL,attempt_id=NULL,
             progress='{{}}',retry_after=NULL,last_error=NULL,updated_at=clock_timestamp()
             WHERE tenant_schema=$1 AND bank_id=$2 AND backend='sharded' ''',self.schema,self.bank)
+        if self.source_prefix and callable(getattr(self.store, '_try_gc_empty_sealed_pool', None)):
+            await self.store._try_gc_empty_sealed_pool(conn, self.schema, self.source_prefix, budget=1.0)
 
     async def cancel_deleted(self, bank: str, schema: str) -> None:
         self.bank,self.schema = bank,schema
@@ -1182,13 +1281,49 @@ class Promotion:
             if not row or not row['promotion_prefix']:
                 return
             self.load(row)
-            self.tables = await catalog(conn,schema,self.prefix)
+            self.tables = await catalog(conn,schema,self.prefix,source_prefix=self.source_prefix)
+            was_cleaning_up = row['backend'] == 'sharded' and row['migration_state'] == 'cleaning_up'
             await conn.execute(f"UPDATE {ROUTES_TABLE} SET migration_state='failed',capture_ready=false WHERE tenant_schema=$1 AND bank_id=$2",schema,bank)
             await self.detach(conn)
             await conn.execute(f'DELETE FROM {LEDGER} WHERE tenant_schema=$1 AND bank_id=$2',schema,bank)
-            if row['backend']=='shared':
+            if row['backend'] in {'shared', 'pooled'} and self.prefix and self.prefix != self.source_prefix:
                 await drop_bank_tables(conn,schema,self.prefix)
-            await conn.execute(f"UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,attempt_id=NULL,migration_state='idle' WHERE tenant_schema=$1 AND bank_id=$2",schema,bank)
+            if was_cleaning_up:
+                src_mu_rel = self.tables['memory_units'].relation()
+                indexes = await conn.fetch(
+                    """SELECT i.relname
+                       FROM pg_index x
+                       JOIN pg_class i ON i.oid=x.indexrelid
+                       JOIN pg_am am ON am.oid=i.relam
+                       WHERE x.indrelid=$1::regclass
+                         AND x.indpred IS NOT NULL
+                         AND i.relname LIKE 'idx\\_mu\\_emb\\_%'
+                         AND am.amname=ANY($3::text[])
+                         AND (
+                             strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || quote_literal($2::text) || '::text)') > 0
+                             OR strpos(pg_get_expr(x.indpred,x.indrelid), '(bank_id = ' || CASE
+                                 WHEN current_setting('standard_conforming_strings') = 'on'
+                                 THEN '''' || replace($2::text, '''', '''''') || ''''
+                                 ELSE ltrim(quote_literal($2::text), 'E')
+                             END || '::text)') > 0
+                         )""",
+                    src_mu_rel,
+                    self.bank,
+                    ['hnsw','diskann','vchordrq','scann','ivfflat'],
+                )
+                for idx in indexes:
+                    await self.ddl(
+                        conn,
+                        f'DROP INDEX CONCURRENTLY IF EXISTS {fq_ident(schema, idx["relname"])}',
+                        relation=src_mu_rel,
+                        transactional=False,
+                        statement_timeout='5s',
+                    )
+                for t in reversed(list(self.tables.values())):
+                    await self._cleanup_table(conn, t)
+            await conn.execute(f"UPDATE {ROUTES_TABLE} SET promotion_prefix=NULL,promotion_source_prefix=NULL,attempt_id=NULL,migration_state='idle' WHERE tenant_schema=$1 AND bank_id=$2",schema,bank)
+            if was_cleaning_up and self.source_prefix and callable(getattr(self.store, '_try_gc_empty_sealed_pool', None)):
+                await self.store._try_gc_empty_sealed_pool(conn, schema, self.source_prefix, budget=1.0)
 
 
 def quote_literal(value: str) -> str:
@@ -1214,6 +1349,32 @@ class PromotionWorker:
                 await Promotion(self.store).run(row['bank_id'], row['tenant_schema'])
             except Exception as exc:
                 logger.warning('Promotion recovery deferred: %s', exc)
+        # Sweep sealed/dropping rollover pools for crash-resumable empty-pool GC.
+        if callable(getattr(self.store, '_try_gc_empty_sealed_pool', None)):
+            async with pool.acquire(timeout=5) as conn:
+                if await conn.fetchval('SELECT to_regclass($1) IS NOT NULL', BUCKETS_TABLE):
+                    buckets = await conn.fetch(
+                        f'''SELECT tenant_schema, table_prefix FROM {BUCKETS_TABLE}
+                            WHERE table_prefix <> '' AND state IN ('sealed', 'dropping')
+                            ORDER BY tenant_schema, table_prefix'''
+                    )
+                else:
+                    buckets = []
+            for bucket in buckets:
+                if self.store._promotion_stopping:
+                    return False
+                try:
+                    async with pool.acquire(timeout=5) as conn:
+                        await self.store._try_gc_empty_sealed_pool(
+                            conn, bucket['tenant_schema'], bucket['table_prefix'], budget=1.0
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        'Sealed pool GC sweep deferred for %s.%s: %s',
+                        bucket['tenant_schema'],
+                        bucket['table_prefix'],
+                        exc,
+                    )
         return True
 
     async def _discover_schemas(self) -> list[str]:
@@ -1237,7 +1398,7 @@ class PromotionWorker:
                 schema,
                 bank,
             )
-            if row['backend'] != 'shared' or row['policy'] == 'pinned_shared' or row['migration_state'] != 'idle':
+            if row['backend'] not in {'shared', 'pooled'} or row['policy'] == 'pinned_shared' or row['migration_state'] != 'idle':
                 return False
             if row['retry_after'] and row['retry_after'] > row['sampled_now']:
                 return False
@@ -1247,8 +1408,9 @@ class PromotionWorker:
                 return False
             if row['sampled_at'] and (row['sampled_now'] - row['sampled_at']).total_seconds() < AUTO_SAMPLE_INTERVAL:
                 return False
+            mu_name = f"{row['table_prefix']}_memory_units" if row['backend'] == 'pooled' and row['table_prefix'] else 'memory_units'
             n = await conn.fetchval(
-                f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema,"memory_units")} WHERE bank_id=$1 LIMIT $2) s',
+                f'SELECT count(*) FROM (SELECT 1 FROM {fq_ident(schema, mu_name)} WHERE bank_id=$1 LIMIT $2) s',
                 bank,
                 config.promote_min_rows,
             )
@@ -1263,7 +1425,7 @@ class PromotionWorker:
 
     @staticmethod
     def _should_evaluate_candidate(row: Any, *, auto_enabled: bool) -> bool:
-        if row['backend'] and row['backend'] != 'shared':
+        if row['backend'] and row['backend'] not in {'shared', 'pooled'}:
             return False
         if row['policy'] == 'pinned_shared' or (row['migration_state'] and row['migration_state'] != 'idle'):
             return False

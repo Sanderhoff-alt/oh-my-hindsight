@@ -23,6 +23,11 @@ from hindsight_api.engine.memories import postgres as _postgres_mod
 from hindsight_api.engine.schema import STORE_TABLES, _is_oracle, get_current_schema
 from hindsight_api.engine.search import bm25_term_selection as _bm25_mod
 
+from pg_bank_sharding._vector_indexes import (
+    routed_apply_bank_index_plan,
+    routed_drop_orphaned_bank_indexes,
+    routed_plan_bank_vector_indexes,
+)
 from pg_bank_sharding.router import fq_ident, quote_ident
 
 _active_shard_prefix: ContextVar[str | None] = ContextVar("omh_pg_bank_sharding_active_prefix", default=None)
@@ -39,7 +44,9 @@ _orig_fq_store_table_explicit = _schema_mod.fq_store_table_explicit
 _orig_build_bm25_query_text = _bm25_mod.build_bm25_query_text
 _orig_select_selective_bm25_tokens = _bm25_mod.select_selective_bm25_tokens
 _orig_plan_bank_vector_indexes = _vih_mod.plan_bank_vector_indexes
+_orig_apply_bank_index_plan = _vih_mod.apply_bank_index_plan
 _orig_reconcile_bank_vector_indexes = _vih_mod.reconcile_bank_vector_indexes
+_orig_drop_orphaned_bank_indexes = _vih_mod.drop_orphaned_bank_indexes
 _orig_delete_bank: Any = None
 _orig_run_consolidation_reconcile: Any = None
 
@@ -118,11 +125,32 @@ async def _sharded_plan_bank_vector_indexes(
     *,
     trigger: Any = _vih_mod.CoverageTrigger.FULL,
 ) -> Any:
-    store = get_memories()
-    is_sharded_fn = getattr(store, "is_sharded_on_conn", None)
-    if callable(is_sharded_fn) and await is_sharded_fn(conn, schema, bank_id):
-        return _vih_mod.BankIndexPlan(bank_id=bank_id)
-    return await _orig_plan_bank_vector_indexes(conn, schema, bank_id, trigger=trigger)
+    return await routed_plan_bank_vector_indexes(
+        _orig_plan_bank_vector_indexes,
+        conn,
+        schema,
+        bank_id,
+        trigger=trigger,
+    )
+
+
+@functools.wraps(_orig_apply_bank_index_plan)
+async def _sharded_apply_bank_index_plan(
+    conn: Any,
+    schema: str,
+    index_clause: str,
+    plan: Any,
+    *,
+    dry_run: bool = False,
+) -> Any:
+    return await routed_apply_bank_index_plan(
+        _orig_apply_bank_index_plan,
+        conn,
+        schema,
+        index_clause,
+        plan,
+        dry_run=dry_run,
+    )
 
 
 @functools.wraps(_orig_reconcile_bank_vector_indexes)
@@ -136,13 +164,30 @@ async def _sharded_reconcile_bank_vector_indexes(*args: Any, **kwargs: Any) -> A
             return await _orig_reconcile_bank_vector_indexes(*args, **kwargs)
 
 
+@functools.wraps(_orig_drop_orphaned_bank_indexes)
+async def _sharded_drop_orphaned_bank_indexes(
+    conn: Any,
+    schema: str,
+    *,
+    dry_run: bool = False,
+) -> Any:
+    return await routed_drop_orphaned_bank_indexes(
+        _orig_drop_orphaned_bank_indexes,
+        conn,
+        schema,
+        dry_run=dry_run,
+    )
+
+
 _SEAM_PAIRS: tuple[tuple[Any, Any], ...] = (
     (_orig_fq_store_table, _sharded_fq_store_table),
     (_orig_fq_store_table_explicit, _sharded_fq_store_table_explicit),
     (_orig_build_bm25_query_text, _sharded_build_bm25_query_text),
     (_orig_select_selective_bm25_tokens, _sharded_select_selective_bm25_tokens),
     (_orig_plan_bank_vector_indexes, _sharded_plan_bank_vector_indexes),
+    (_orig_apply_bank_index_plan, _sharded_apply_bank_index_plan),
     (_orig_reconcile_bank_vector_indexes, _sharded_reconcile_bank_vector_indexes),
+    (_orig_drop_orphaned_bank_indexes, _sharded_drop_orphaned_bank_indexes),
 )
 
 
@@ -307,6 +352,8 @@ def _verify_module_rebindings(pg_mods: dict[str, ModuleType]) -> None:
         ),
         (pg_mods["recall"], "build_bm25_query_text", _sharded_build_bm25_query_text, "pg.recall.build_bm25_query_text"),
         (_vih_mod, "plan_bank_vector_indexes", _sharded_plan_bank_vector_indexes, "vector_index_health.plan_bank_vector_indexes"),
+        (_vih_mod, "apply_bank_index_plan", _sharded_apply_bank_index_plan, "vector_index_health.apply_bank_index_plan"),
+        (_vih_mod, "drop_orphaned_bank_indexes", _sharded_drop_orphaned_bank_indexes, "vector_index_health.drop_orphaned_bank_indexes"),
     ):
         if getattr(mod, attr, None) is not expected:
             raise RuntimeError(f"Seam contract violation: {label} is not bound")
@@ -317,7 +364,9 @@ def _verify_original_signatures() -> None:
         ("select_selective_bm25_tokens", _orig_select_selective_bm25_tokens, {"schema", "table", "language", "max_terms"}),
         ("build_bm25_query_text", _orig_build_bm25_query_text, {"tokens", "query_text", "table", "language", "config"}),
         ("plan_bank_vector_indexes", _orig_plan_bank_vector_indexes, {"conn", "schema", "bank_id", "trigger"}),
+        ("apply_bank_index_plan", _orig_apply_bank_index_plan, {"conn", "schema", "index_clause", "plan", "dry_run"}),
         ("reconcile_bank_vector_indexes", _orig_reconcile_bank_vector_indexes, {"conn", "schema", "bank_id"}),
+        ("drop_orphaned_bank_indexes", _orig_drop_orphaned_bank_indexes, {"conn", "schema", "dry_run"}),
         ("MemoryEngine.delete_bank", _orig_delete_bank, {"bank_id", "fact_type", "delete_bank_profile"}),
     ):
         if fn is None:

@@ -387,3 +387,168 @@ CDC 账本保存**待处理脏键**，不回放行镜像，也不使用序列水
 三处 `ctid` 块级顺序扫描（`_copy_table`、`_verify_source_blocks`、`_cleanup_table`）在开始前记录 `pg_class.relfilenode`，并在断点续跑及单趟扫完时复核；若中途发生 `VACUUM FULL` / `CLUSTER` 等物理表重写导致 `relfilenode` 变更，会自动重置为 `block = 0` 重扫，杜绝静默行因物理重排被跳过。该相等证明配合持续捕获，使排他 fence 内只需验证有界小尾部。取得 fence 后开启新事务，协调并确认尾部、原子发布路由与 `cleaning_up`，提交后才解锁。尾部过大或预算不足时保持共享表权威并重试。正常预算让步保留捕获和已完成证明，以同一前缀继续；没有这个安全检查点的发布前进程中断仍保守回滚。
 
 清理可重复执行并恢复：短暂稳定检查，仅在无其他捕获任务时移除或收缩触发器白名单，只清本次 attempt 的账本，经非事务 `ddl()`（`DROP INDEX CONCURRENTLY`，`50ms` 锁超时、`5s` 语句超时、有界重试与普通 `autovacuum` 取消）删除已验证的原生 Bank 局部向量索引，按反向 FK 顺序通过 32 MB `ctid` 块扫描与 AIMD 自适应 `DELETE WHERE ctid = ANY(...)` 批量删除共享行（带空表 `EXISTS` 快路径与 `relfilenode` 重写保护），最后对源表执行 `ANALYZE (SKIP_LOCKED)`。不 TRUNCATE 共享账本，不自动 VACUUM FULL、VACUUM 或 REINDEX；控制面表仍留在租户 Schema 内。
+
+## `auto` 模式下的单向池化滚动扩容（Forward-Only Pooled Rollover，Issue #67）
+
+> **当前状态**：已实现。通过隔离的运行时接缝（`_vector_indexes.py` + `_seams.py`）在 `extensions/pg-bank-sharding` 内非侵入落地，待上游开放表感知的 `vector_index_health` 原生钩子（[#7072](https://github.com/vectorize-io/hindsight/issues/7072)）后直接清理对应接缝，无需迁移元数据或表结构。
+
+### 1. 问题本质与最小不变量
+
+PostgreSQL 17.12 与 18.7 对照压测（详见 [partial-index 扩展性报告](benchmarks/partial-index-scaling/reports/2026-12-09-pg17-pg18-partial-index-cliff.zh-CN.md)）证实，多 Bank 共享 `memory_units` 时的性能退化与故障根因是**单表索引数量**，而非数据行数：
+
+1. **规划期 VFD LRU 抖动**：PostgreSQL planner 在 `get_relation_info()` 中会为 SQL 语句里的每一个表引用（RTE）独立遍历全表索引并调用 `RelationGetNumberOfBlocks()`（`lseek(SEEK_END)`）。Hindsight 默认 4-arm recall 包含约 22–25 个 `memory_units` RTE 且关闭 statement cache；当打开文件数突破 `min(RLIMIT_NOFILE, max_files_per_process)`（Linux 默认 `1000`，扣除固定表/索引/目录约 150–250 个 FD 后对应约 **~250 个已建索引 Bank**）时，VFD LRU 命中率从 100% 骤降至 0%，触发 Linux VFS **2.0×** 阶跃（macOS APFS **14–15×**）。
+2. **锁表耗尽（`#3485`）**：每次查询须为 `memory_units` 的全部索引加 `AccessShareLock`，超过 ~2,100 个已建索引 Bank（`> 6,400` 锁槽）即撞默认锁表上限，导致查询与 `DELETE bank` 同时失效。
+3. **1-to-1 `all_new` 的反向物理上限**：给每个中小 Bank 单独拆 8 张表会新增约 45–50 个 `pg_class` 对象，受 `pg_upgrade`/`pg_dump` 元数据锁、`relcache` 内存和线性维护开销限制，单 PG 实例有效上限约 1,000–2,000 个独立分片。
+
+因此，`auto` 模式通过**两个严格正交、零耦合的维度**覆盖高 Bank 数租户：
+
+- **宽度上限（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`；`0` 关闭）**：限制单个活跃共享池准入的 live Bank 上限；达到上限后不可逆封口并开辟下一个 `pool_NNNN_*` 池（`O(1)` 零拷贝 rollover）。所有共享池统一复用 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS > 0` 使小 Bank 保持零索引，同时把最坏单表局部向量索引数在数学上封顶为 `≤ 600`（免疫群体同时增长）。
+- **深度上限（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`；`0` 关闭）**：无论是原生 `pool 0` 还是 `pool_NNNN` 中的单个大 Bank，跨过阈值后单跳在线 Promote 为独立 `bank_<hex>_*`（单张整表向量索引）。
+
+**奥卡姆剃刀显式裁剪项**：
+- 不新增 `mode = pooled`（直接内化为 `auto` 的宽度维度，`pool_max_banks = 0` 即可独立关闭）。
+- 不引入池级行数上限（如 500 万行 rollover）及反倒置检查；`200 × 500k` 已自然界定池体积上界。
+- 不支持跨池自动搬迁（`pool_A -> pool_B`，#72 已按 not planned 关闭）及 `dedicated -> pool` 降级。
+- 不引入后台预创建（standby pre-provisioning）状态机：克隆 8 张空表（无 HNSW）仅需 ~20–40ms，且每 200 个新建 Bank 才触发一次。
+- `storage_buckets` **只跟踪共享池**（`pool 0` + `pool_NNNN`），不冗余存储已在 `bank_storage_routes` 中 1:1 映射的独立 `bank_<hex>` 分片。
+
+### 2. 三层存储模型与无环生命周期 DAG
+
+| 层级 | 表命名 | `bank_storage_routes.backend` | 是否入 `storage_buckets` | 向量索引策略 | 生命周期 |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **原生共享池（`pool 0`）** | `memory_units`, …（`table_prefix IS NULL`） | `'shared'` | 是（`table_prefix = ''`） | Per-bank partial（`VECTOR_INDEX_MIN_ROWS`） | 默认初始活跃池；满后封口，**永不 DROP** |
+| **滚动共享池（`pool_1..N`）** | `pool_NNNN_memory_units`, … | `'pooled'` | 是（`table_prefix = 'pool_NNNN'`） | Per-bank partial（`VECTOR_INDEX_MIN_ROWS`） | 自动开辟（`≤ pool_max_banks` live Bank）；封口且清空后安全 GC |
+| **独立大象分片** | `bank_<8_hex>_memory_units`, … | `'sharded'` | 否（`bank_storage_routes` 1:1 记录） | 单张全表向量索引 | 终态隔离；删 Bank 时立即 `DROP TABLE CASCADE` |
+
+```mermaid
+flowchart LR
+    subgraph Admission["Shared Pools（O(1) 零拷贝 Rollover）"]
+        direction LR
+        P0["pool 0（原生共享表）<br/>backend = 'shared'"]
+        P1["pool_0001（已封口）<br/>backend = 'pooled'"]
+        PN["pool_N（当前活跃）<br/>backend = 'pooled'"]
+        P0 -.->|"live banks >= pool_max_banks<br/>封口 P0 + 开辟 P1（0 拷贝）"| P1
+        P1 -.->|"live banks >= pool_max_banks<br/>封口 P1 + 开辟 PN（0 拷贝）"| PN
+    end
+
+    subgraph Terminal["Terminal States（无出边数据迁移）"]
+        direction TB
+        Ded["独立大象分片<br/>bank_hex_* (backend = 'sharded')"]
+        GC["回收空封口池<br/>（仅 sealed pool_1..N；永不 DROP pool 0）"]
+    end
+
+    P0 ==>|"Online Promote<br/>单 Bank >= promote_min_rows"| Ded
+    P1 ==>|"Online Promote<br/>单 Bank >= promote_min_rows"| Ded
+    PN ==>|"Online Promote<br/>单 Bank >= promote_min_rows"| Ded
+    P1 -.->|"sealed 且无 live/cleaning_up Bank"| GC
+```
+
+### 3. 元数据 Schema（`0004_pooled_rollover.py`）与 `BankRoute` 语义拆分
+
+#### 3.1 `storage_buckets` 与 `bank_storage_routes` 扩展
+
+```sql
+CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.storage_buckets (
+    tenant_schema         TEXT NOT NULL,
+    table_prefix          TEXT NOT NULL,  -- '' 表示原生 pool 0；'pool_0001'.. 表示滚动共享池
+    state                 TEXT NOT NULL CHECK (state IN ('active', 'sealed', 'dropping', 'dropped')),
+    synced_core_revision  TEXT,
+    shard_schema_version  INTEGER NOT NULL DEFAULT 0,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sealed_at             TIMESTAMPTZ,
+    dropped_at            TIMESTAMPTZ,
+    PRIMARY KEY (tenant_schema, table_prefix)
+);
+
+-- 数据库层强制不变量：每个租户 Schema 同一时刻至多只有 1 个 active 共享池
+CREATE UNIQUE INDEX storage_buckets_one_active_per_tenant
+    ON _omh_pg_bank_sharding.storage_buckets (tenant_schema)
+    WHERE state = 'active';
+```
+
+对 `_omh_pg_bank_sharding.bank_storage_routes` 的向后兼容扩展（Expand-and-Contract）：
+1. 放宽 `backend` 检查约束至 `IN ('shared', 'pooled', 'sharded', 'deleted')`（使用独立枚举 `'pooled'` 避免与独立分片 `'sharded'` 的整表删除语义混淆）。
+2. 将全局 `UNIQUE (tenant_schema, table_prefix)` 替换为仅作用于独立分片的部分唯一索引（`WHERE backend = 'sharded' AND table_prefix IS NOT NULL`），允许同一 `pool_NNNN` 下存在多个 `'pooled'` 行。
+3. 更新 `bank_storage_reserved_prefix` 表达式为 `COALESCE(CASE WHEN backend = 'sharded' THEN table_prefix END, promotion_prefix)`，保证 `promotion_prefix` 既不与独立分片冲突也不与并发提升冲突，同时不与共享池前缀互相踩踏。
+4. 新增 `promotion_source_prefix TEXT`（准入提升时写入 `COALESCE(table_prefix, '')`，`cleanup()` 或 `abort()` 完成后清为 `NULL`）：既让 `cleaning_up` 崩溃恢复明确知道源池表名，又阻止空池 GC 误删仍有在途清理任务的源池。
+5. 新增辅助索引 `bank_storage_routes_pool_members_idx (tenant_schema, table_prefix, bank_id) WHERE backend IN ('shared', 'pooled')`，加速按池计数与按桶分组聚合。
+
+池前缀采用严格单调递增的 `pool_0001`、`pool_0002`、…（即使超过 `pool_999999` 也仅 11 字节，所有 `<prefix>_<core_name>` 标识符仍严格满足 `≤ 58 ≤ 63` 字节限制）。`dropped` 行保留在 `storage_buckets` 中，历史池前缀永不复用。
+
+#### 3.2 正交的 `BankRoute` 属性
+
+将原先语义重载的 `BankRoute.is_sharded` 拆分为显式正交属性：
+- `has_prefix`：`backend in ('pooled', 'sharded') and bool(table_prefix)` —— 控制 SQL 表名重写（`_scoped_bank_route`、`fq_store_table`、`ShardedEntityResolver`）。
+- `is_dedicated`：`backend == 'sharded' and bool(table_prefix)` —— 独占 8 张表 + 单张全表向量索引；删 Bank 时 `DROP TABLE CASCADE`；跳过局部向量索引。
+- `is_pooled`：`backend == 'pooled' and bool(table_prefix)` —— 共享 `pool_NNNN_*` 表；删 Bank 时仅删行和局部向量索引，并尝试回收空封口池。
+- `uses_partial_vector_indexes`：`backend in ('shared', 'pooled')` —— 局部向量索引规划、修复与重命名均路由至 `memory_units` 或 `pool_NNNN_memory_units`。
+- `backend_name_for(bank_id)` 分别返回 `"postgres"`（`shared`）、`"pg_bank_sharding:pooled"`（`pooled`）与 `"pg_bank_sharding:sharded"`（`sharded`）。
+
+### 4. 锁层次、准入扩容、容量熔断与空池 GC
+
+#### 4.1 全局锁层次（`coordination.py`）
+
+新增 advisory lock 命名空间 `BUCKET = 0x4F4D4842`（`'OMHB'`），全局强制统一加锁顺序以杜绝死锁：
+
+```text
+OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCKET(schema, key)  -->  ADMISSION(0)
+```
+
+任何 `BUCKET` 持锁方严禁再获取 `OWNER`、`FENCE` 或 `SLOTS`。
+
+- **常规单 Bank 读写**：继续只拿共享 `FENCE(schema, bank_id)`，热路径零 `BUCKET` 锁开销（只要池内还剩至少 1 个 live Bank 或活跃 `promotion_source_prefix`，池绝不会进入 `dropping`，而删掉最后一个 Bank 必先拿 `OWNER` + 排他 `FENCE`）。
+- **Rollover 准入**（`auto` 且 `pool_max_banks > 0` 新建 Bank 时）获取 `BUCKET(schema, 'allocator')`：
+  1. 确保 `storage_buckets` 中存在 1 条 `state = 'active'` 记录（首次初始化时插入 `table_prefix = ''` 代表原生 `pool 0`）。
+  2. 统计当前活跃池中的 `kind = 'memory'` 活跃 Bank 数（对 `pool 0` 合并统计 `banks WHERE kind = 'memory'` 中未建路由的存量老 Bank 与 `'shared'` 路由行；对 `pool_NNNN` 直接查 `bank_storage_routes WHERE backend = 'pooled' AND table_prefix = $2`）。
+  3. 若 `live_count < pool_max_banks`，直接准入当前活跃池（`''` 写 `'shared'`，`pool_NNNN` 写 `'pooled'`）。
+  4. 若 `live_count >= pool_max_banks`，校验总容量（`dedicated_shards + reserved_promotions + live_pools < max_sharded_banks`）：
+     - **触发容量上限时**：打印高优告警并回退准入当前活跃池，优先保障业务新建 Bank 可用性、同时保护实例 `pg_class` 总对象数上限。
+     - **未触顶时**：分配下一个单调 `pool_NNNN`，调用 `provision_pool_tables()` 克隆 8 张空 `STORE_TABLES` + 组内外键 + 非向量索引（**不建整表向量索引**），将旧活跃池置为 `'sealed'`，插入 `(schema, next_prefix, 'active')` 并原子写入新 Bank 的 `'pooled'` 路由。
+- **独立路由库约束**：当 `EXT_PG_BANK_SHARDING_DATABASE_URL` 与核心数据库指向不同数据库时，pooled rollover 在首次新建 Bank 准入时懒触发一次告警并保持禁用（保持与在线提升一致的同库契约）。
+
+#### 4.2 删除 `'pooled'` Bank 与空封口池 GC
+
+- 删除 `'pooled'` Bank 时，上游 `purge_bank_rows`（已 scope 至 `pool_NNNN_*`）删行，`drop_bank_vector_indexes` 执行 `DROP INDEX CONCURRENTLY IF EXISTS {schema}.idx_mu_emb_*`（索引名按 `banks.internal_id` 在 Schema 内全局唯一，自动命中池表上的局部索引），随后写 `'deleted'` 墓碑（`table_prefix = NULL`）防止并发重建裂脑，并在释放 Bank 事务锁后触发尽力而为的 `try_gc_empty_sealed_pool(schema, pool_prefix)`。
+- **空池 GC 协议**（同时由 `PromotionWorker._recover_pending()` 周期补扫实现崩溃恢复）：
+  1. 获取排他 `BUCKET(schema, pool_prefix)` 锁；
+  2. 单事务校验 `state = 'sealed'`、`table_prefix <> ''`（永不删原生 `pool 0`），且不存在任何 `(backend = 'pooled' AND table_prefix = pool_prefix) OR promotion_source_prefix = pool_prefix` 的路由行；
+  3. 更新 `storage_buckets.state = 'dropping'` 并提交；
+  4. 调用 `drop_bank_tables(conn, schema, pool_prefix)` 逆序幂等删除 8 张池表；
+  5. 更新 `state = 'dropped', dropped_at = clock_timestamp()`。
+
+### 5. 非侵入局部向量索引路由（`_vector_indexes.py` + `_seams.py`）
+
+由于原生局部向量索引名 `idx_mu_emb_{suffix}_{uid}` 基于 `banks.internal_id`（UUID 前缀）生成，在租户 Schema 内天然全局唯一，因此 `pool_NNNN_memory_units` **无需自定义局部索引命名规则**。
+
+在上游 `#7072` 落地表感知钩子之前，本扩展将全部局部向量索引接缝集中收敛在 `_vector_indexes.py` 中并通过 `_seams.py` 注册（保持 `upstream/hindsight/` 零改动）：
+1. `ShardedPostgresMemories.create_bank_vector_indexes`：仅对 `route.is_dedicated` 跳过；对 `'pooled'` Bank 在 `shard_route_scope` 内放行，使 eager 建索引自动落到 `pool_NNNN_memory_units`。
+2. `ShardedPostgresMemories.capped_memory_counts`：仅对 `route.is_dedicated` 返回 `{}`；对 `'shared'` / `'pooled'` 查询 `make_table_resolver(schema, route.table_prefix)("memory_units")`。
+3. `vector_index_health.plan_bank_vector_indexes`：对 `is_dedicated` 返回空计划；对 `'pooled'` Bank 以 `t.relname = '{pool_prefix}_memory_units'` 检查健康度，并返回携带 `table_name = '{pool_prefix}_memory_units'` 的 `_RoutedBankIndexPlan(BankIndexPlan)`。
+4. `vector_index_health.apply_bank_index_plan`：识别 `_RoutedBankIndexPlan` 的自定义 `table_name` 并在对应 `pool_NNNN_memory_units` 上执行 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`，其余直接委托原函数。
+5. `vector_index_health.drop_orphaned_bank_indexes`：先运行原生 `memory_units` 清理，再对所有 `active`/`sealed` 的 `pool_*_memory_units` 执行等价目录扫描与孤儿索引清理。
+6. **上游 `#7072` 合入后**：整体删除 `_vector_indexes.py` 及对应 `_seams.py` 绑定，零数据结构迁移即可收敛。
+
+### 6. 在线提升泛化、按桶聚合查询、Schema 演进与运维 CLI
+
+1. **泛化 `Promotion`（`pool 0` 或 `pool_NNNN` $\to$ 全新 `bank_<hex>`）**：
+   - 在 `Table`、`catalog()`、间接表谓词（`unit_entities` / `entity_cooccurrences`）、`preflight()` 重嵌入检测、`cleanup()` 删局部 HNSW 与 `PromotionWorker._evaluate_candidate()` 中全面参数化 `source_prefix: str | None`。
+   - 将 `trigger_registry` 锁（`_advisory_key(schema, f'trigger_registry:{source_prefix or ""}')`）、捕获触发器函数名与 `_active_promotion_banks`（按 `promotion_source_prefix = $2` 过滤）按源桶隔离，使不同池的在线提升可并发互不干扰。
+   - 准入时记录 `promotion_source_prefix`，仅在 `cleanup()` 完成后清零（并对非空 `source_prefix` 触发空池 GC），或在切流前 `abort()`/`cancel_deleted()` 时清零（保留原 `table_prefix` 不变）。
+2. **锁安全的按桶分组跨 Bank 查询（`memories.py`）**：
+   - **严禁把多个 `pool_*` 池表拼入同一条 `UNION ALL`**（50 个满载池 × 615 索引 = 30,750 把锁会直接击穿默认 6,400 锁表上限）。
+   - `list_bank_rows`、`bank_page_rows`、`bank_fact_counts`、`count_consolidation_backlog`、`count_consolidation_failed` 与 `reconcile_sharded_consolidation` 均将 `'pooled'` Bank 按 `table_prefix` 分组，**每个池在 autocommit 下独立发 1 条 `GROUP BY bank_id` 查询**（仅对每张只有 ~16 个索引的独立 `bank_<hex>` 保留 50 分片 `UNION ALL` 批处理）。
+   - `_first_across_shards`（`bank_id=None` 时的 `locate_memory` / `get_chunk_row`）按不重复物理表（`pool 0`、各 `active`/`sealed` `pool_*`、各独立 `bank_*`）逐表探测，避免按万级 `banks` 行逐个循环。
+3. **按桶去重的 Schema 演进（`upgrade.py`）**：
+   - 在 `BUCKET(schema, pool_prefix)` 锁下对每个 `active`/`sealed` `pool_NNNN` 桶仅同步一次 `ShardStep`、template-diff、FTS 与空表维度，并更新 `storage_buckets.{synced_core_revision, shard_schema_version}`；绝不为 `pool_NNNN_memory_units` 创建全表向量索引。
+4. **运维 CLI（`cli.py`）**：
+   - `reembed`：在 `core_reembed_only_scope()` 内执行内核 `reembed_schema`（避免将 `pool_*` 成员的局部索引建回原生 `memory_units`），仅对正在迁移的 Bank 及逐个独立分片紧作用域持有 `OWNER` 锁，并在 `BUCKET` 锁下对每个 `pool_NNNN` 桶调用 `reconcile_table_bank_vector_indexes`（切列前在 `embedding_next`、切列后及断点续跑时在 `embedding` 上对齐各成员局部向量索引），而非建全表 HNSW。
+   - `rename-bank`：只要 `route.uses_partial_vector_indexes`（`shared` 与 `pooled`）即重建目标池表上的局部向量索引（因局部索引谓词内联了 `bank_id`）。
+   - `check-backup`：只要存在 `backend IN ('sharded', 'pooled')` 或非 dropped `pool_*` 桶即拦截不安全的原生 `backup`/`restore`。
+   - `set-bank-policy`：允许对 `'pooled'` Bank 设置 `auto` / `pinned_shared` / `pinned_sharded`（`'pooled'` 下的 `pinned_shared` 表示留在当前共享池、不自动提升为独立分片）。
+   - `sharding-status`：输出新增 `buckets` 明细（`table_prefix`、`state`、`live_banks`、`partial_vector_indexes`、版本、`sealed_at`）及 `capacity_used` 分项统计（`dedicated_shards`、`reserved_promotions`、`active_and_sealed_pools`）。
+   - `seal-pool --schema <schema>`：在 `BUCKET(schema, 'allocator')` 锁下主动封口当前活跃池并立即开启下一个 `pool_NNNN`。
+
+### 7. 滚动升级契约与交付说明
+
+- **发布顺序**：必须先将**全部 API 与 Worker 节点**升级重启到支持 `'pooled'` 的版本（期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`），待全集群无旧节点后再调大至 `200` 启用 rollover，防止旧节点将 `'pooled'` 行误路由至原生 `memory_units`。
+- **交付说明**：以单一完整实现交付 `0004_pooled_rollover.py`、`ShardingConfig.pool_max_banks`、正交 `BankRoute` 属性、`BUCKET` 锁层次、`storage_buckets` 准入/封口与空池 GC、`_vector_indexes.py` + `_seams.py` 局部向量索引路由、泛化 `Promotion`（`source_prefix`）与 `PromotionWorker` 恢复、锁安全的按桶分组跨 Bank 查询、按桶去重 `upgrade.py` 及运维 CLI（`reembed`、`rename-bank`、`check-backup`、`set-bank-policy`、`sharding-status`、`seal-pool`）。

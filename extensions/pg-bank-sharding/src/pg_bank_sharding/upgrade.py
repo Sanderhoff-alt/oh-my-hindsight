@@ -23,10 +23,12 @@ from hindsight_api.pg0 import resolve_database_url
 from hindsight_api.schema_context import _current_schema
 from hindsight_ext_composite.migrations import resolve_extension_database_url, run_extension_migrations
 
+from pg_bank_sharding._vector_indexes import reconcile_table_bank_vector_indexes
 from pg_bank_sharding.ddl import (
     SHARD_TABLE_ORDER,
     all_shard_tables_exist,
     bank_advisory_lock,
+    bucket_advisory_lock,
     detect_vector_extension_async,
     ensure_empty_vector_dimension,
     ensure_full_table_vector_index,
@@ -40,10 +42,12 @@ from pg_bank_sharding.ddl import (
 )
 from pg_bank_sharding.manifest import MANIFEST, MIGRATIONS_VERSIONS_DIR
 from pg_bank_sharding.router import (
+    BUCKETS_TABLE,
     ROUTES_TABLE,
     BankRoute,
     RouteStore,
     ShardingConfig,
+    StorageBucket,
     fq_ident,
     quote_ident,
     resolve_core_database_url,
@@ -53,6 +57,7 @@ from pg_bank_sharding.shard_steps import (
     SHARD_STEPS,
     ShardRouteInactiveError,
     ShardStep,
+    apply_pending_bucket_steps,
     apply_pending_shard_steps,
     initial_shard_schema_version_for_revisions,
     validate_route_conn_transaction,
@@ -189,7 +194,7 @@ async def sync_route_tables_and_revision(
 ) -> bool:
     """Apply pending linear ``ShardStep`` entries and template-diff sync for ``route``."""
     validated_steps = validate_shard_steps(SHARD_STEPS if steps is None else steps)
-    if not route.is_sharded or route.table_prefix is None:
+    if not route.is_dedicated or route.table_prefix is None:
         return False
 
     schema = route.tenant_schema
@@ -304,6 +309,152 @@ async def sync_route_tables_and_revision(
         return True
 
 
+async def _restore_pool_memory_units_vector_indexes(
+    conn: asyncpg.Connection,
+    schema: str,
+    pool_prefix: str,
+    route_store: RouteStore,
+    *,
+    route_conn: asyncpg.Connection,
+    vector_extension: str,
+) -> None:
+    """Restore eager per-bank partial vector indexes on an empty resized pool table."""
+    resolved_ext = await detect_vector_extension_async(conn, vector_extension)
+    if not uses_per_bank_vector_indexes(resolved_ext) or not per_bank_indexes_are_eager():
+        return
+    members = await route_store.list_pool_members(route_conn, schema, pool_prefix)
+    if not members:
+        return
+
+    idx_clause = index_using_clause(resolved_ext)
+    pool_mu = f"{pool_prefix}_memory_units"
+    for bank_id in members:
+        await reconcile_table_bank_vector_indexes(conn, schema, pool_mu, bank_id, idx_clause)
+
+
+async def sync_bucket_tables_and_revision(
+    conn: asyncpg.Connection,
+    bucket: StorageBucket,
+    core_revision: str | None,
+    *,
+    route_conn: asyncpg.Connection | None = None,
+    route_store: RouteStore | None = None,
+    embedding_dimension: int | None = None,
+    vector_extension: str | None = None,
+    text_search_extension: str | None = None,
+    pg_search_tokenizer: str | None = None,
+    concurrently: bool = True,
+    steps: Sequence[ShardStep] | None = None,
+    reconcile_text_search: bool = True,
+) -> bool:
+    """Apply pending ``ShardStep`` entries and template-diff sync once per rollover pool bucket."""
+    validated_steps = validate_shard_steps(SHARD_STEPS if steps is None else steps)
+    if bucket.is_native or not bucket.table_prefix:
+        return False
+
+    schema = bucket.tenant_schema
+    prefix = bucket.table_prefix
+    pool_mu = f"{prefix}_memory_units"
+    r_conn = route_conn or conn
+    validate_route_conn_transaction(conn, r_conn)
+
+    async def _reconcile_fts() -> bool:
+        return await ensure_shard_text_search_reconciled(
+            conn,
+            schema,
+            prefix,
+            text_search_extension=text_search_extension,
+            pg_search_tokenizer=pg_search_tokenizer,
+            concurrently=concurrently,
+        )
+
+    async with bucket_advisory_lock(conn, schema, prefix):
+        if not await all_shard_tables_exist(conn, schema, prefix):
+            return False
+
+        state_row = await r_conn.fetchrow(
+            f"SELECT synced_core_revision, shard_schema_version FROM {BUCKETS_TABLE} "
+            "WHERE tenant_schema = $1 AND table_prefix = $2 AND state IN ('active', 'sealed')",
+            schema,
+            prefix,
+        )
+        if state_row is None:
+            return False
+
+        recorded_core_rev: str | None = state_row["synced_core_revision"]
+        recorded_shard_ver = int(state_row["shard_schema_version"] or 0)
+        max_step_version = (
+            initial_shard_schema_version_for_revisions(
+                [rev.strip() for rev in core_revision.split(",") if rev.strip()],
+                validated_steps,
+            )
+            if core_revision is not None
+            else None
+        )
+
+        try:
+            _, steps_applied = await apply_pending_bucket_steps(
+                conn,
+                bucket,
+                recorded_shard_ver,
+                route_conn=r_conn,
+                steps=validated_steps,
+                max_version=max_step_version,
+            )
+        except ShardRouteInactiveError:
+            logger.info("Aborting pool sync for (%s, prefix=%s): bucket became inactive", schema, prefix)
+            return False
+
+        if steps_applied == 0 and core_revision is not None and recorded_core_rev == core_revision:
+            dim_matches = (
+                embedding_dimension is None
+                or await get_column_vector_dimension(conn, schema, pool_mu, "embedding") == embedding_dimension
+            )
+            if dim_matches:
+                return await _reconcile_fts() if reconcile_text_search else False
+
+        for logical_table in SHARD_TABLE_ORDER:
+            await sync_shard_table_from_template(
+                conn,
+                schema,
+                logical_table,
+                prefix,
+                concurrently=concurrently,
+                include_text_search_index=False,
+            )
+
+        if reconcile_text_search:
+            await _reconcile_fts()
+
+        dim_aligned = True
+        if embedding_dimension is not None:
+            try:
+                resized = await ensure_empty_vector_dimension(conn, schema, pool_mu, embedding_dimension)
+                if resized and route_store is not None:
+                    await _restore_pool_memory_units_vector_indexes(
+                        conn,
+                        schema,
+                        prefix,
+                        route_store,
+                        route_conn=r_conn,
+                        vector_extension=vector_extension or configured_vector_extension(),
+                    )
+            except RuntimeError as exc:
+                dim_aligned = False
+                logger.warning("Skipping memory_units dimension alignment on pool %s.%s: %s", schema, pool_mu, exc)
+
+        # Rollover pools NEVER build a full-table vector index; they use per-bank partial indexes.
+        if core_revision is not None and dim_aligned:
+            await r_conn.execute(
+                f"UPDATE {BUCKETS_TABLE} SET synced_core_revision = $1 "
+                "WHERE tenant_schema = $2 AND table_prefix = $3 AND state IN ('active', 'sealed')",
+                core_revision,
+                schema,
+                prefix,
+            )
+        return True
+
+
 async def _discover_candidate_schemas(
     route_conn: asyncpg.Connection,
     route_store: RouteStore,
@@ -327,7 +478,11 @@ async def _discover_candidate_schemas(
         except Exception as exc:
             logger.debug("Skipping tenant_ext.list_tenants() during sharding sync: %s", exc)
 
-    schemas.extend(r.tenant_schema for r in await route_store.list_sharded_routes(route_conn))
+    schemas.extend(r.tenant_schema for r in await route_store.list_prefixed_routes(route_conn))
+    schemas.extend(
+        b.tenant_schema
+        for b in await route_store.list_buckets(route_conn, states=("active", "sealed"), include_native=False)
+    )
     return list(dict.fromkeys(schemas))
 
 
@@ -395,12 +550,12 @@ async def _restore_shared_memory_units_vector_indexes(
     if not bank_rows:
         return
 
-    sharded_ids = {r.bank_id for r in await route_store.list_sharded_routes(route_conn, tenant_schema=schema)}
+    prefixed_ids = {r.bank_id for r in await route_store.list_prefixed_routes(route_conn, tenant_schema=schema)}
     idx_clause = index_using_clause(resolved_ext)
     token = _current_schema.set(schema)
     try:
         for row in bank_rows:
-            if (bid := str(row["bank_id"])) not in sharded_ids:
+            if (bid := str(row["bank_id"])) not in prefixed_ids:
                 await reconcile_bank_vector_indexes(conn, schema, bid, idx_clause)
     finally:
         _current_schema.reset(token)
@@ -451,7 +606,11 @@ async def reconcile_schema_templates_and_shards(
 
             core_rev = await _get_core_alembic_revision(conn, schema)
             routes = await route_store.list_sharded_routes(r_conn, tenant_schema=schema)
+            buckets = await route_store.list_buckets(
+                r_conn, tenant_schema=schema, states=("active", "sealed"), include_native=False
+            )
             synced_bank_ids: set[str] = set()
+            synced_pool_prefixes: set[str] = set()
 
             # Apply ShardSteps, template-diff, and vector reconciliation first so any newly added
             # or step-migrated search_vector column is present before validating text-search config.
@@ -471,7 +630,24 @@ async def reconcile_schema_templates_and_shards(
                 ):
                     synced_bank_ids.add(route.bank_id)
 
-            # Validate text-search compatibility across all provisioned shards before mutating any empty shard.
+            for bucket in buckets:
+                if await sync_bucket_tables_and_revision(
+                    conn,
+                    bucket,
+                    core_rev,
+                    route_conn=r_conn,
+                    route_store=route_store,
+                    embedding_dimension=embedding_dimension,
+                    vector_extension=vec_ext,
+                    text_search_extension=text_search_extension,
+                    pg_search_tokenizer=pg_search_tokenizer,
+                    concurrently=conc,
+                    steps=validated_steps,
+                    reconcile_text_search=False,
+                ):
+                    synced_pool_prefixes.add(bucket.table_prefix)
+
+            # Validate text-search compatibility across all provisioned shards AND pools before mutating any empty one.
             routes_needing_fts: list[BankRoute] = []
             for route in routes:
                 if not route.table_prefix or not await all_shard_tables_exist(conn, schema, route.table_prefix):
@@ -491,6 +667,25 @@ async def reconcile_schema_templates_and_shards(
                     False,
                 ):
                     routes_needing_fts.append(route)
+
+            buckets_needing_fts: list[StorageBucket] = []
+            for bucket in buckets:
+                if not bucket.table_prefix or not await all_shard_tables_exist(conn, schema, bucket.table_prefix):
+                    continue
+                prefix = bucket.table_prefix
+                if await run_ignoring_missing_table(
+                    conn,
+                    lambda s=schema, p=prefix: ensure_shard_text_search_reconciled(
+                        conn,
+                        s,
+                        p,
+                        text_search_extension=text_search_extension,
+                        pg_search_tokenizer=pg_search_tokenizer,
+                        check_only=True,
+                    ),
+                    False,
+                ):
+                    buckets_needing_fts.append(bucket)
 
             # Reconcile text-search column/index under per-bank advisory lock for eligible shards.
             for route in routes_needing_fts:
@@ -517,7 +712,30 @@ async def reconcile_schema_templates_and_shards(
                     ):
                         synced_bank_ids.add(route.bank_id)
 
-            synced_count += len(synced_bank_ids)
+            # Reconcile text-search column/index under per-bucket advisory lock for eligible rollover pools.
+            for bucket in buckets_needing_fts:
+                if not bucket.table_prefix:
+                    continue
+                async with bucket_advisory_lock(conn, schema, bucket.table_prefix):
+                    if not await all_shard_tables_exist(conn, schema, bucket.table_prefix):
+                        continue
+                    still_active = await r_conn.fetchval(
+                        f"SELECT EXISTS (SELECT 1 FROM {BUCKETS_TABLE} "
+                        "WHERE tenant_schema = $1 AND table_prefix = $2 AND state IN ('active', 'sealed'))",
+                        schema,
+                        bucket.table_prefix,
+                    )
+                    if still_active and await ensure_shard_text_search_reconciled(
+                        conn,
+                        schema,
+                        bucket.table_prefix,
+                        text_search_extension=text_search_extension,
+                        pg_search_tokenizer=pg_search_tokenizer,
+                        concurrently=conc,
+                    ):
+                        synced_pool_prefixes.add(bucket.table_prefix)
+
+            synced_count += len(synced_bank_ids) + len(synced_pool_prefixes)
     return synced_count
 
 
