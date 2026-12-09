@@ -397,3 +397,168 @@ Verification (`_verify_table`) certifies all eight tables in two phases before d
 All three `ctid` block-range scanners (`_copy_table`, `_verify_source_blocks`, and `_cleanup_table`) record `pg_class.relfilenode` before scanning and re-verify it on resume and pass completion; if a physical table rewrite (`VACUUM FULL` / `CLUSTER`) changes `relfilenode` mid-scan, the scanner automatically resets to `block = 0` and re-scans so unmodified rows cannot be skipped. This equality certificate plus ongoing capture permits final validation of only the bounded dirty tail. Under the exclusive fence, a fresh transaction reconciles/acknowledges the tail and atomically publishes route plus `cleaning_up`; it commits before unlocking. Tail/budget failures keep shared authoritative and retry. A healthy budget deferral persists capture and the completed certificate for the same-prefix retry; an interrupted uncheckpointed pre-publication owner is conservatively aborted.
 
 Cleanup is idempotent and resumable: short stability check, remove or shrink triggers only when no sibling job captures, purge only this attempt's deltas, drop verified native bank partial vector indexes via non-transactional `ddl()` (`DROP INDEX CONCURRENTLY` with `50ms` lock timeout, `5s` statement timeout, bounded retry, and regular `autovacuum` yield), delete shared rows in reverse FK order via 32 MB `ctid` block-range scans and AIMD `DELETE WHERE ctid = ANY(...)` batches (with empty-table `EXISTS` fast-path and `relfilenode` rewrite guard), then `ANALYZE (SKIP_LOCKED)` on source tables. No shared ledger TRUNCATE, VACUUM FULL, automatic VACUUM or REINDEX. Control-plane tables stay in the tenant schema.
+
+## Forward-Only Pooled Rollover in `auto` Mode (Issue #67)
+
+> **Status**: Implemented. Delivered non-invasively in `extensions/pg-bank-sharding` via isolated runtime seams (`_vector_indexes.py` + `_seams.py`), with clean seam removal once upstream exposes native table-aware `vector_index_health` hooks ([#7072](https://github.com/vectorize-io/hindsight/issues/7072)).
+
+### 1. Problem Essence & Minimal Invariants
+
+Controlled PostgreSQL 17.12 & 18.7 benchmarks ([partial-index scaling report](benchmarks/partial-index-scaling/reports/2026-12-09-pg17-pg18-partial-index-cliff.md)) established that multi-bank degradation on shared `memory_units` is driven by **per-table index count**, not row count:
+
+1. **Planning VFD LRU thrashing**: PostgreSQL inspects every index on `memory_units` (`get_relation_info()` -> `RelationGetNumberOfBlocks()` -> `lseek(SEEK_END)`) independently for every table reference (~22–25 RTEs per default 4-arm recall with `statement_cache_size = 0`). Crossing `min(RLIMIT_NOFILE, max_files_per_process)` (~250 indexed banks on Linux default `max_files_per_process = 1000` after ~150–250 fixed FDs) drops VFD LRU hit rate from 100% to 0%, causing a **2.0×** planning cliff on Linux VFS (**14–15×** on macOS APFS).
+2. **Lock-table exhaustion (`#3485`)**: Locking every index on `memory_units` exhausts default 6,400 lock slots past ~2,100 indexed banks, breaking both queries and `DELETE bank`.
+3. **1-to-1 `all_new` ceiling**: Giving every small/medium bank its own 8 tables multiplies `pg_class` entries (~45–50 relations/bank), limiting single-instance deployments to ~1,000–2,000 sharded banks.
+
+Therefore, `auto` mode solves high bank-count tenants with **two strictly orthogonal dimensions** and zero cross-coupling:
+
+- **Width cap (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`, default `200`; `0` disables)**: Caps live banks admitted into the active shared pool before irreversibly sealing it and opening the next `pool_NNNN_*` bucket (`O(1)` zero-copy rollover). Every pool reuses `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS > 0` so small banks stay index-free while capping worst-case per-table partial vector indexes at `<= 600` (immune to cohort growth).
+- **Depth cap (`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`, default `500000`; `0` disables)**: Any elephant bank in `pool 0` or `pool_NNNN` promotes online (1 hop) into a dedicated `bank_<hex>_*` shard with a single full-table vector index.
+
+**Explicit Occam's-razor exclusions**:
+- No new `mode = pooled` (integrated into `auto`; disabled via `pool_max_banks = 0`).
+- No pool-level row-count rollover cap (e.g., 5M rows) or anti-inversion checks; `200 × 500k` naturally bounds pool size.
+- No cross-pool rebalancing (`pool_A -> pool_B`, #72 closed as not planned) and no `dedicated -> pool` demotion.
+- No background standby pre-provisioning state machine: cloning 8 empty tables (`CREATE TABLE LIKE` without HNSW) takes ~20–40ms and runs only once per 200 newly created banks.
+- `storage_buckets` tracks **only shared pools** (`pool 0` + `pool_NNNN`), never duplicating dedicated `bank_<hex>` rows already tracked 1:1 in `bank_storage_routes`.
+
+### 2. Three-Tier Storage Model & Acyclic Lifecycle DAG
+
+| Tier | Table Naming | `bank_storage_routes.backend` | Tracked in `storage_buckets` | Vector Index Strategy | Lifecycle |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **Native shared (`pool 0`)** | `memory_units`, … (`table_prefix IS NULL`) | `'shared'` | Yes (`table_prefix = ''`) | Per-bank partial (`VECTOR_INDEX_MIN_ROWS`) | Default initial active pool; seals when full; **never dropped** |
+| **Rollover pool (`pool_1..N`)** | `pool_NNNN_memory_units`, … | `'pooled'` | Yes (`table_prefix = 'pool_NNNN'`) | Per-bank partial (`VECTOR_INDEX_MIN_ROWS`) | Auto-provisioned `<= pool_max_banks` live banks; GC'd when sealed & empty |
+| **Dedicated elephant shard** | `bank_<8_hex>_memory_units`, … | `'sharded'` | No (1:1 in `bank_storage_routes`) | Single full-table vector index | Terminal per-bank isolation; `DROP TABLE CASCADE` on bank delete |
+
+```mermaid
+flowchart LR
+    subgraph Admission["Shared Pools (O(1) Zero-Copy Rollover)"]
+        direction LR
+        P0["pool 0 (native shared)<br/>backend = 'shared'"]
+        P1["pool_0001 (sealed)<br/>backend = 'pooled'"]
+        PN["pool_N (active)<br/>backend = 'pooled'"]
+        P0 -.->|"live banks >= pool_max_banks<br/>Seal P0 + Open P1 (0 copy)"| P1
+        P1 -.->|"live banks >= pool_max_banks<br/>Seal P1 + Open PN (0 copy)"| PN
+    end
+
+    subgraph Terminal["Terminal States (No Outgoing Data Migration)"]
+        direction TB
+        Ded["Dedicated Shard<br/>bank_hex_* (backend = 'sharded')"]
+        GC["Dropped Empty Pool<br/>(sealed pool_1..N only; never pool 0)"]
+    end
+
+    P0 ==>|"Online Promote<br/>single bank >= promote_min_rows"| Ded
+    P1 ==>|"Online Promote<br/>single bank >= promote_min_rows"| Ded
+    PN ==>|"Online Promote<br/>single bank >= promote_min_rows"| Ded
+    P1 -.->|"sealed AND 0 live/cleaning banks"| GC
+```
+
+### 3. Metadata Schema (`0004_pooled_rollover.py`) & `BankRoute` Semantics
+
+#### 3.1 `storage_buckets` & `bank_storage_routes` Extensions
+
+```sql
+CREATE TABLE IF NOT EXISTS _omh_pg_bank_sharding.storage_buckets (
+    tenant_schema         TEXT NOT NULL,
+    table_prefix          TEXT NOT NULL,  -- '' = native pool 0; 'pool_0001'.. = rollover pools
+    state                 TEXT NOT NULL CHECK (state IN ('active', 'sealed', 'dropping', 'dropped')),
+    synced_core_revision  TEXT,
+    shard_schema_version  INTEGER NOT NULL DEFAULT 0,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sealed_at             TIMESTAMPTZ,
+    dropped_at            TIMESTAMPTZ,
+    PRIMARY KEY (tenant_schema, table_prefix)
+);
+
+-- Database-enforced invariant: at most one active shared pool per tenant schema.
+CREATE UNIQUE INDEX storage_buckets_one_active_per_tenant
+    ON _omh_pg_bank_sharding.storage_buckets (tenant_schema)
+    WHERE state = 'active';
+```
+
+Expand-and-contract updates to `_omh_pg_bank_sharding.bank_storage_routes`:
+1. Widen `backend` check constraint to `IN ('shared', 'pooled', 'sharded', 'deleted')` (distinct `'pooled'` value prevents rolling-upgrade confusion with dedicated `'sharded'` teardown).
+2. Replace global `UNIQUE (tenant_schema, table_prefix)` with a partial unique index scoped to dedicated shards (`WHERE backend = 'sharded' AND table_prefix IS NOT NULL`), allowing up to `pool_max_banks` `'pooled'` rows to share one `pool_NNNN` prefix.
+3. Update `bank_storage_reserved_prefix` to index `COALESCE(CASE WHEN backend = 'sharded' THEN table_prefix END, promotion_prefix)` so `promotion_prefix` remains unique against dedicated prefixes and sibling promotions without colliding with shared `pool_NNNN` rows.
+4. Add `promotion_source_prefix TEXT` (set to `COALESCE(table_prefix, '')` at promotion admission and cleared at end of `cleanup()`/`abort()`), ensuring crash-resumable cleanup knows the exact source pool (`''` vs `'pool_NNNN'`) and preventing empty-pool GC from dropping a bucket while a promoted bank is still in `cleaning_up`.
+5. Add index `bank_storage_routes_pool_members_idx (tenant_schema, table_prefix, bank_id) WHERE backend IN ('shared', 'pooled')` for fast per-pool live-bank counting and bucket-grouped queries.
+
+Pool prefix allocation generates strictly monotonic `pool_0001`, `pool_0002`, … (`<= 11` chars even past `pool_999999`, keeping all prefixed constraint/index names `<= 58 <= 63` bytes). Because `dropped` rows are retained in `storage_buckets`, historical `pool_NNNN` prefixes are never reused.
+
+#### 3.2 Orthogonal `BankRoute` Properties
+
+Replace overloaded `BankRoute.is_sharded` checks with explicit orthogonal properties:
+- `has_prefix`: `backend in ('pooled', 'sharded') and bool(table_prefix)` — controls SQL table rewriting (`_scoped_bank_route`, `fq_store_table`, `ShardedEntityResolver`).
+- `is_dedicated`: `backend == 'sharded' and bool(table_prefix)` — owns 8 exclusive tables + single full-table vector index; `DROP TABLE CASCADE` on full bank delete; skips per-bank partial vector indexes.
+- `is_pooled`: `backend == 'pooled' and bool(table_prefix)` — shares `pool_NNNN_*` tables with sibling banks; deletes rows + partial indexes on bank delete and triggers best-effort empty sealed pool GC.
+- `uses_partial_vector_indexes`: `backend in ('shared', 'pooled')` — routes per-bank partial vector index planning/reconcile/rename to `memory_units` or `pool_NNNN_memory_units`.
+- `backend_name_for(bank_id)` emits `"postgres"` (`shared`), `"pg_bank_sharding:pooled"` (`pooled`), or `"pg_bank_sharding:sharded"` (`sharded`).
+
+### 4. Lock Hierarchy, Admission, Capacity Cap & Empty-Pool GC
+
+#### 4.1 Global Lock Hierarchy (`coordination.py`)
+
+Add advisory namespace `BUCKET = 0x4F4D4842` (`'OMHB'`) and enforce a strict global acquisition order to eliminate deadlocks:
+
+```text
+OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCKET(schema, key)  -->  ADMISSION(0)
+```
+
+No holder of `BUCKET` may ever acquire `OWNER`, `FENCE`, or `SLOTS`.
+
+- **Normal per-bank reads/writes** take only shared `FENCE(schema, bank_id)` (zero `BUCKET` lock overhead on the hot path): a pool cannot enter `dropping` while any live bank or active `promotion_source_prefix` references it, and deleting the final bank requires `OWNER` + exclusive `FENCE`.
+- **Rollover admission** (`auto` mode with `pool_max_banks > 0` for a brand-new bank) acquires `BUCKET(schema, 'allocator')`:
+  1. Ensures an `active` row exists in `storage_buckets` (seeding `table_prefix = ''` for native `pool 0` on first use).
+  2. Counts live `kind = 'memory'` banks in the active bucket (for `pool 0`, counts the union of unrouted `banks WHERE kind = 'memory'` and `'shared'` route rows so legacy pre-sharding banks are respected; for `pool_NNNN`, counts `bank_storage_routes WHERE backend = 'pooled' AND table_prefix = $2`).
+  3. If `live_count < pool_max_banks`, admits the bank into the active bucket (`'shared'` if `''`, `'pooled'` if `pool_NNNN`).
+  4. If `live_count >= pool_max_banks`, checks capacity (`dedicated_shards + reserved_promotions + live_pools < max_sharded_banks`):
+     - **If capacity cap is reached**: logs a high-severity warning and admits the new bank into the current active pool rather than failing bank creation (preserving write availability while protecting `pg_class` ceiling).
+     - **Otherwise**: allocates next `pool_NNNN`, calls `provision_pool_tables()` (clones 8 empty `STORE_TABLES` + intra-group FKs + non-vector indexes, **no full-table vector index**), seals the current bucket (`state = 'sealed'`), inserts `(schema, next_prefix, 'active')`, and commits the new `'pooled'` route atomically.
+- **Separate Routing DB**: When `EXT_PG_BANK_SHARDING_DATABASE_URL` resolves to a different PostgreSQL database than core data, pooled rollover emits a lazy one-time warning on first new-bank admission and stays disabled (matching Online Promotion's same-DB contract).
+
+#### 4.2 Bank Deletion & Empty Sealed Pool GC
+
+- Deleting a `'pooled'` bank runs upstream `purge_bank_rows` (scoped to `pool_NNNN_*`) and `drop_bank_vector_indexes` (`DROP INDEX CONCURRENTLY IF EXISTS {schema}.idx_mu_emb_*`, which is schema-unique by `banks.internal_id`), writes a `'deleted'` tombstone (`table_prefix = NULL`) to prevent split-brain recreation, and then triggers best-effort `try_gc_empty_sealed_pool(schema, pool_prefix)`.
+- **GC protocol** (also re-swept by `PromotionWorker._recover_pending()` for crash recovery):
+  1. Acquire exclusive `BUCKET(schema, pool_prefix)`.
+  2. In one transaction, verify `state = 'sealed'`, `table_prefix <> ''` (never drop native `pool 0`), and `NOT EXISTS` any route with `(backend = 'pooled' AND table_prefix = pool_prefix) OR promotion_source_prefix = pool_prefix`.
+  3. Transition `storage_buckets.state = 'dropping'` and commit.
+  4. Execute `drop_bank_tables(conn, schema, pool_prefix)` (idempotent reverse-FK `DROP TABLE IF EXISTS ... CASCADE`).
+  5. Mark `state = 'dropped', dropped_at = clock_timestamp()`.
+
+### 5. Non-Invasive Partial Vector Index Routing (`_vector_indexes.py` + `_seams.py`)
+
+Because `idx_mu_emb_{suffix}_{uid}` is derived from `banks.internal_id` (UUID prefix), index names are already unique across the entire tenant schema — **no custom partial-index naming scheme is needed for `pool_NNNN_memory_units`**.
+
+Until upstream lands table-aware hooks (`#7072`), `extensions/pg-bank-sharding` isolates all partial-index seams in `_vector_indexes.py` and rebinds them through `_seams.py` (zero edits to `upstream/hindsight/`):
+1. `ShardedPostgresMemories.create_bank_vector_indexes`: skip only when `route.is_dedicated`; scope `shard_route_scope` to `pool_NNNN` for `'pooled'` banks so eager creation targets `pool_NNNN_memory_units`.
+2. `ShardedPostgresMemories.capped_memory_counts`: return `{}` only when `route.is_dedicated`; query `make_table_resolver(schema, route.table_prefix)("memory_units")` for `'shared'` and `'pooled'` banks.
+3. `vector_index_health.plan_bank_vector_indexes`: return an empty plan for `is_dedicated`; for `'pooled'` banks, evaluate `_index_health` against `t.relname = '{pool_prefix}_memory_units'` and return a `_RoutedBankIndexPlan(BankIndexPlan)` carrying `table_name = '{pool_prefix}_memory_units'`.
+4. `vector_index_health.apply_bank_index_plan`: when given a `_RoutedBankIndexPlan` with a custom `table_name`, issue `CREATE INDEX CONCURRENTLY IF NOT EXISTS ... ON {qschema}.{qtable} ...`; otherwise delegate directly to `_orig_apply_bank_index_plan`.
+5. `vector_index_health.drop_orphaned_bank_indexes`: run upstream cleanup on `memory_units` plus an equivalent catalog sweep over `pool_*_memory_units` for all `active`/`sealed` pools.
+6. **Post-`#7072` cleanup**: delete `_vector_indexes.py` and the extra `_seams.py` rebindings with zero schema or metadata migration.
+
+### 6. Generalized Promotion, Bucket-Grouped Queries, Upgrades & CLI
+
+1. **Generalized `Promotion` (`pool 0` or `pool_NNNN` -> fresh `bank_<hex>`)**:
+   - Parameterize `source_prefix: str | None` on `Table`, `catalog()`, indirect predicates (`unit_entities`, `entity_cooccurrences`), `preflight()` reembed check, `cleanup()` partial HNSW drop, and `PromotionWorker._evaluate_candidate()`.
+   - Scope `trigger_registry` lock (`_advisory_key(schema, f'trigger_registry:{source_prefix or ""}')`), capture function names, and `_active_promotion_banks` queries per source bucket (`promotion_source_prefix = $2`), enabling concurrent promotions from different pools without cross-bucket trigger contention.
+   - Persist `promotion_source_prefix` on admission; clear it only at the end of `cleanup()` (and trigger `try_gc_empty_sealed_pool` if `source_prefix` is non-empty) or `abort()`/`cancel_deleted()` (leaving `table_prefix` untouched on pre-cutover abort).
+2. **Lock-safe bucket-grouped cross-bank queries (`memories.py`)**:
+   - **Never combine multiple `pool_*` tables into one `UNION ALL` statement** (50 pools × 615 indexes = 30,750 locks would immediately blow past default 6,400 lock slots).
+   - Group `'pooled'` banks by `table_prefix` and execute **one autocommit `GROUP BY bank_id` statement per pool** for `list_bank_rows`, `bank_page_rows`, `bank_fact_counts`, `count_consolidation_backlog`, `count_consolidation_failed`, and `reconcile_sharded_consolidation` (keeping `UNION ALL` batching only for dedicated `bank_<hex>` shards, which carry ~16 indexes each).
+   - Deduplicate `_first_across_shards` (`locate_memory`, `get_chunk_row` with `bank_id=None`) by distinct physical table (`pool 0`, active/sealed `pool_*`, dedicated `bank_*`) instead of scanning `banks` row by row.
+3. **Bucket-deduplicated schema evolution (`upgrade.py`)**:
+   - Evolve `active`/`sealed` `pool_NNNN` buckets once per bucket under `BUCKET(schema, pool_prefix)` lock, updating `storage_buckets.{synced_core_revision, shard_schema_version}` and never creating a full-table vector index on `pool_NNNN_memory_units`.
+4. **Admin CLI (`cli.py`)**:
+   - `reembed`: runs core `reembed_schema` inside `core_reembed_only_scope()` (keeping `pool_*` out of core `memory_units` index reconciliation), acquires `OWNER` only for actively migrating banks plus tightly around each dedicated shard, and processes each `pool_NNNN` bucket under `BUCKET` lock using `reconcile_table_bank_vector_indexes` (pre-swap on `embedding_next` and post-swap/resume on `embedding`) rather than building a full-table HNSW index.
+   - `rename-bank`: reconcile/rebuild partial vector indexes whenever `route.uses_partial_vector_indexes` (`shared` and `pooled`).
+   - `check-backup`: block unsafe `backup`/`restore` whenever `backend IN ('sharded', 'pooled')` or non-dropped `pool_*` buckets exist.
+   - `set-bank-policy`: allow `auto` / `pinned_shared` / `pinned_sharded` on `'pooled'` banks (`pinned_shared` keeps the bank in its pool without auto-promotion).
+   - `sharding-status`: add `buckets` summary (`table_prefix`, `state`, `live_banks`, `partial_vector_indexes`, revision/version, `sealed_at`) and breakdown of `capacity_used` (`dedicated_shards`, `reserved_promotions`, `active_and_sealed_pools`).
+   - `seal-pool --schema <schema>`: proactively seal the active pool and open the next `pool_NNNN` under `BUCKET(schema, 'allocator')`.
+
+### 7. Rolling Upgrade Contract & Delivery Notes
+
+- **Rollout order**: Upgrade and restart **all API and worker nodes** with `pooled`-aware binaries while keeping `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`; only enable `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200` after zero legacy nodes remain (preventing legacy nodes from misrouting `'pooled'` rows to native `memory_units`).
+- **Delivery summary**: Delivered as a single cohesive implementation spanning schema migration (`0004_pooled_rollover.py`), `ShardingConfig.pool_max_banks`, orthogonal `BankRoute` properties, `BUCKET` lock hierarchy, `storage_buckets` admission/rollover and empty-pool GC, isolated `_vector_indexes.py` + `_seams.py` partial-index routing, generalized `Promotion` (`source_prefix`) + `PromotionWorker` recovery, lock-safe bucket-grouped cross-bank queries, bucket-deduplicated `upgrade.py`, and full admin CLI (`reembed`, `rename-bank`, `check-backup`, `set-bank-policy`, `sharding-status`, `seal-pool`).

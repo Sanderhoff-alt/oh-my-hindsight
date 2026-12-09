@@ -32,6 +32,30 @@ def test_manifest_contract_and_resolver() -> None:
     assert make_table_resolver("tenant_a", None)("memory_units") == '"tenant_a"."memory_units"'
     with pytest.raises(ValueError):
         ShardingConfig.from_env({"EXT_PG_BANK_SHARDING_MODE": "invalid"})
+    with pytest.raises(ValueError):
+        ShardingConfig(pool_max_banks=-1)
+    with pytest.raises(ValueError):
+        ShardingConfig.from_env({"EXT_PG_BANK_SHARDING_POOL_MAX_BANKS": "-5"})
+
+    default_cfg = ShardingConfig.from_env({})
+    assert default_cfg.pool_max_banks == 200
+    assert default_cfg.should_use_pooled_rollover() is True
+    assert ShardingConfig(mode="auto", pool_max_banks=0).should_use_pooled_rollover() is False
+    assert ShardingConfig(mode="none", pool_max_banks=200).should_use_pooled_rollover() is False
+    assert ShardingConfig(mode="all_new", pool_max_banks=200).should_use_pooled_rollover() is False
+
+    shared_r = BankRoute("public", "b1", "shared", None)
+    pooled_r = BankRoute("public", "b2", "pooled", "pool_0001")
+    ded_r = BankRoute("public", "b3", "sharded", "bank_deadbeef")
+    assert (shared_r.has_prefix, shared_r.is_dedicated, shared_r.is_pooled, shared_r.uses_partial_vector_indexes) == (
+        False, False, False, True
+    )
+    assert (pooled_r.has_prefix, pooled_r.is_dedicated, pooled_r.is_pooled, pooled_r.uses_partial_vector_indexes) == (
+        True, False, True, True
+    )
+    assert (ded_r.has_prefix, ded_r.is_dedicated, ded_r.is_pooled, ded_r.uses_partial_vector_indexes) == (
+        True, True, False, False
+    )
 
 
 @pytest.mark.parametrize(

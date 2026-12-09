@@ -14,10 +14,10 @@ Guide for application developers, SDK consumers, and Control Plane Web UI users 
 
 All existing `/v1/default/banks/{bank_id}/*` endpoints (`PUT`, `DELETE`, `retain`, `recall`, `reflect`, `documents`, `mental-models`, `operations`, `webhooks`, `export`/`import`, MCP tools) behave identically from the caller's perspective:
 
-- **Mixed-storage Bank Listing (`GET /v1/default/banks`)**: Shared and sharded banks inside the same tenant appear seamlessly in the same list with accurate `memory_count` / timestamps.
-- **Instant Bank Deletion Cleanup**: Deleting a `sharded` bank drops its 8 dedicated tables immediately (`DROP TABLE ... CASCADE`), reclaiming disk space right away without leaving dead tuples on shared tables used by other customers.
+- **Mixed-storage Bank Listing (`GET /v1/default/banks`)**: Native shared (`pool 0`), rollover pooled (`pool_NNNN`), and dedicated sharded (`bank_<hex>`) banks inside the same tenant appear seamlessly in the same list with accurate `memory_count` / timestamps.
+- **Bank Deletion Cleanup**: Deleting a `sharded` bank drops its 8 dedicated tables immediately (`DROP TABLE ... CASCADE`). Deleting a `pooled` bank removes only that bank's rows and partial vector indexes without touching sibling banks, and automatically drops the sealed pool once its last live/cleaning bank is gone (native `pool 0` is never dropped).
 - **Bank Aliasing (`bank_aliases`) & Linked Knowledge Banks (`reflect`)**: Continue working unchanged because `banks`, `bank_aliases`, `mental_models`, and `kb_*` remain unified in the tenant schema.
-- **Metrics Dimension**: Prometheus metrics emitted by Hindsight's `memories_backend_for(bank_id)` helper carry `memories_backend="pg_bank_sharding:sharded"` on sharded banks and `memories_backend="postgres"` on shared banks.
+- **Metrics Dimension**: Prometheus metrics emitted by Hindsight's `memories_backend_for(bank_id)` helper carry `memories_backend="pg_bank_sharding:sharded"` on dedicated sharded banks, `memories_backend="pg_bank_sharding:pooled"` on rollover pooled banks, and `memories_backend="postgres"` on native shared banks.
 
 ### Operational Caveats Visible to API Callers
 
@@ -34,25 +34,27 @@ All existing `/v1/default/banks/{bank_id}/*` endpoints (`PUT`, `DELETE`, `retain
 
 ## Online promotion and recovery
 
-Default `auto` keeps small banks shared. Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when the native vector minimum is set; 10k–500k can use native partial HNSW; at 500k the extension promotes to dedicated full-table HNSW. Set `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` for those native tiers. These counts exclude archived facts and child edges.
+Default `auto` scales high bank-count tenants across three tiers using two orthogonal caps: **width** (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`, default `200`, sealing the active shared pool and rolling over to empty `pool_NNNN_*` tables with zero data copy) and **depth** (`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`, default `500000`, promoting elephant banks online from `pool 0` or `pool_NNNN` to dedicated `bank_<hex>_*` shards). Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` is set; 10k–500k use per-bank partial HNSW on their pool table (`memory_units` or `pool_NNNN_memory_units`); at 500k the extension promotes to dedicated full-table HNSW.
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | Growing shared banks promote; explicit `none`, `allowlist`, `all_new` remain supported |
-| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
+| `EXT_PG_BANK_SHARDING_MODE` | `auto` | Three-tier pooled rollover + online promotion; explicit `none`, `allowlist`, `all_new` remain supported |
+| `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Max live memory banks per active shared pool before sealing and opening `pool_NNNN`; `0` disables rollover |
+| `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart (in `pool 0` or `pool_NNNN`); `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
+| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Unified capacity cap across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
 pg-bank-sharding-admin promote-bank customer-a --schema public
 pg-bank-sharding-admin sharding-status --schema public
+pg-bank-sharding-admin seal-pool --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
 pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
 ```
 
-Dry-run reports all eight row counts and shared-relation size estimates without creating a job or shadow table. `pinned_shared` prevents promotion; change policy explicitly before manual promotion. `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
+Dry-run reports all eight row counts and source-pool relation size estimates without creating a job or shadow table. `pinned_shared` keeps a `shared` or `pooled` bank in its current pool without auto-promotion; change policy explicitly before manual promotion. `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published dedicated shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
 
 The durable states are `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`; `failed` exposes error/backoff and any incomplete teardown. The worker runs through the store's initialize/shutdown lifecycle in both APIs and standalone workers, waits for resolved PostgreSQL/migrated metadata, and recovers interrupted jobs in every mode. Failed pre-publication work is aborted from shared authority and backed off (initially 900 seconds). After publication, recovery only resumes forward cleanup. Status exposes policy, pending intent, phase, errors, backoff and reserved capacity. Temporary CLI stores do not start a threshold scan. Keep cap settings identical across replicas.
 
