@@ -262,7 +262,7 @@ jobs:
             echo '### Coverage'
             echo '- **Skipped**: No Docker packaging, extension runtime, or Control Plane source files changed in this PR.'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: steps.scope.outputs.run == 'true'
       - name: Build slim standalone and cp-only images
         if: steps.scope.outputs.run == 'true'
