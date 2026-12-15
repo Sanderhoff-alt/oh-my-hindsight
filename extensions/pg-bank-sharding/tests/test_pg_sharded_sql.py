@@ -136,12 +136,15 @@ async def test_seams_concurrent_gather_asyncgen_bm25_and_entity_resolver_isolati
                     [(map_a[u], res_a.resolved_entities[i].entity_id, dt) for i, (u, _, dt) in enumerate(res_a.entity_to_unit)],
                     conn=conn, bank_id="bank-alpha",
                 )
-                await store.create_temporal_links(conn=conn, ops=backend.ops, bank_id="bank-alpha", unit_ids=uids_a)
-                await store.create_semantic_links(
-                    conn=conn, ops=backend.ops, bank_id="bank-alpha", unit_ids=uids_a, embeddings=[f.embedding for f in facts_a], threshold=0.5
-                )
-                await store.create_causal_links(
-                    conn=conn, ops=backend.ops, bank_id="bank-alpha", unit_ids=uids_a, causal_relations_per_fact=[f.causal_relations for f in facts_a]
+                await store.create_retain_links(
+                    conn=conn,
+                    ops=backend.ops,
+                    bank_id="bank-alpha",
+                    unit_ids=uids_a,
+                    embeddings=[f.embedding for f in facts_a],
+                    semantic_threshold=0.5,
+                    pre_computed_ann_links=None,
+                    causal_relations_per_fact=[f.causal_relations for f in facts_a],
                 )
 
                 res_b = await store.resolve_entities(
