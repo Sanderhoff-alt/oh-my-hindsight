@@ -7,6 +7,7 @@ name = "hindsight-ext-composite"
 version = "0.1.0"
 description = "Composable backend extension wrappers, package manifest bootstrapper, and PostgreSQL migration helper for oh-my-hindsight"
 readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.17.1",
