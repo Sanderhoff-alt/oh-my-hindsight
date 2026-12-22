@@ -7,6 +7,7 @@ name = "pg-bank-sharding"
 version = "0.1.0"
 description = "Per-bank PostgreSQL STORE_TABLES sharding extension for oh-my-hindsight"
 readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
 dependencies = [
     "hindsight-api-slim",

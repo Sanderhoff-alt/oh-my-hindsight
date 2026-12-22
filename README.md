@@ -12,7 +12,8 @@
   <a href="https://github.com/Sanderhoff-alt/oh-my-hindsight/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Sanderhoff-alt/oh-my-hindsight/ci.yml?branch=main&style=flat-square&label=CI&labelColor=21262d&color=059669"></a>&nbsp;
   <a href="https://github.com/vectorize-io/hindsight/releases/tag/v1.3.2"><img alt="Hindsight Baseline" src="https://img.shields.io/badge/Hindsight-v1.3.2-2563eb?style=flat-square&labelColor=21262d"></a>&nbsp;
   <a href="#engineering-principles"><img alt="Upstream Edits" src="https://img.shields.io/badge/upstream%20edits-0-059669?style=flat-square&labelColor=21262d"></a>&nbsp;
-  <a href="docker/Dockerfile"><img alt="Docker" src="https://img.shields.io/badge/docker-multi--stage-0284c7?style=flat-square&labelColor=21262d"></a>
+  <a href="docker/Dockerfile"><img alt="Docker" src="https://img.shields.io/badge/docker-multi--stage-0284c7?style=flat-square&labelColor=21262d"></a>&nbsp;
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square&labelColor=21262d"></a>
 </p>
 
 <p>
@@ -166,6 +167,10 @@ Write issue titles, pull request titles/descriptions, and git commit messages in
 - **Explicit coverage boundaries:** Test jobs may be split to fit runner resource limits; unavailable or skipped checks must be reported explicitly, not counted as passing.
 - **Isolation from upstream exclusions:** If upstream tests exclude known failures, extension tests must run in dedicated steps with zero exclusions and never share that list.
 - **Behavioral test expectations:** Substantive backend and frontend changes should add or update behavioral tests in the same PR—covering user-facing behavior, state transitions, access/safety boundaries, API contracts, and bug regressions—rather than fragile snapshots, styling assertions, or trivial static declarations.
+
+## License
+
+This repository is licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`). The upstream submodule under `upstream/hindsight/` retains its original upstream license.
 
 ---
 

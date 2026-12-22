@@ -12,7 +12,8 @@
   <a href="https://github.com/Sanderhoff-alt/oh-my-hindsight/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Sanderhoff-alt/oh-my-hindsight/ci.yml?branch=main&style=flat-square&label=CI&labelColor=21262d&color=059669"></a>&nbsp;
   <a href="https://github.com/vectorize-io/hindsight/releases/tag/v1.3.2"><img alt="Hindsight 基线" src="https://img.shields.io/badge/Hindsight-v1.3.2-2563eb?style=flat-square&labelColor=21262d"></a>&nbsp;
   <a href="#工程原则"><img alt="上游改动" src="https://img.shields.io/badge/%E4%B8%8A%E6%B8%B8%E6%94%B9%E5%8A%A8-0-059669?style=flat-square&labelColor=21262d"></a>&nbsp;
-  <a href="docker/Dockerfile"><img alt="Docker" src="https://img.shields.io/badge/docker-multi--stage-0284c7?style=flat-square&labelColor=21262d"></a>
+  <a href="docker/Dockerfile"><img alt="Docker" src="https://img.shields.io/badge/docker-multi--stage-0284c7?style=flat-square&labelColor=21262d"></a>&nbsp;
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square&labelColor=21262d"></a>
 </p>
 
 <p>
@@ -166,6 +167,10 @@ build/                   构建时生成的隔离工作区（Git 忽略）
 - **诚实披露覆盖边界**：可以拆分任务以适应 runner 资源限制；无法运行或被跳过的检查必须显式报告，不能计为通过。
 - **扩展测试与上游排除相互隔离**：若上游测试存在已知失败排除清单，扩展测试必须在独立步骤中零排除运行，绝不共用该清单。
 - **行为测试要求**：实质性的前后端变更应在同一 PR 中同步新增或更新行为测试，覆盖用户可见行为、状态流转、权限与安全边界、API 契约及缺陷回归，避免脆弱的快照、样式断言或无意义的静态声明测试。
+
+## 许可证
+
+本仓库采用 [MIT + NO CLAUDE License（`MITNC-1.0`）](LICENSE)（SPDX：`LicenseRef-MITNC-1.0`）。`upstream/hindsight/` 目录下的上游子模块保留其原有上游许可证。
 
 ---
 
