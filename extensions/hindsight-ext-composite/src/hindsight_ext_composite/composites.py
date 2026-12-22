@@ -219,7 +219,8 @@ _VALIDATE_HOOKS = (
 _COMPLETE_HOOKS = (
     "on_retain_complete", "on_recall_complete", "on_reflect_complete", "on_consolidate_complete",
     "on_file_convert_complete", "on_mental_model_get_complete", "on_mental_model_refresh_complete",
-    "on_memory_update_complete", "on_knowledge_bank_search_complete",
+    "on_memory_update_complete", "on_session_turns_appended", "on_session_search_complete",
+    "on_knowledge_bank_search_complete",
     "on_knowledge_bank_ingest_complete", "on_knowledge_bank_delete_complete",
 )
 

@@ -1,7 +1,7 @@
 diff --git a/src/app/[locale]/banks/[bankId]/page.tsx b/src/app/[locale]/banks/[bankId]/page.tsx
 --- a/src/app/[locale]/banks/[bankId]/page.tsx
 +++ b/src/app/[locale]/banks/[bankId]/page.tsx
-@@ -61,6 +61,8 @@ import { Copy, Download, Trash2, MoreVertical, RotateCcw } from "lucide-react";
+@@ -62,6 +62,8 @@ import { Copy, Download, Trash2, MoreVertical, RotateCcw } from "lucide-react";
  import { FEATURE_ICONS } from "@/lib/feature-icons";
  import { Spinner } from "@/components/ui/spinner";
  import { LlmHealthDialog } from "@/components/llm-health-dialog";
@@ -10,7 +10,7 @@ diff --git a/src/app/[locale]/banks/[bankId]/page.tsx b/src/app/[locale]/banks/[
  
  type NavItem =
    | "home"
-@@ -70,7 +72,8 @@ type NavItem =
+@@ -71,7 +73,8 @@ type NavItem =
    | "documents"
    | "entities"
    | "pages"
@@ -18,9 +18,9 @@ diff --git a/src/app/[locale]/banks/[bankId]/page.tsx b/src/app/[locale]/banks/[
 +  | "profile"
 +  | `ext-${string}`;
  type DataSubTab = "world" | "experience" | "observations";
+ type DocumentsTab = "documents" | "sessions";
  type PagesTab = "pages" | "models" | "tree";
- type BankConfigTab =
-@@ -100,6 +103,7 @@ export default function BankPage() {
+@@ -102,6 +105,7 @@ export default function BankPage() {
    const t = useTranslations("bank");
    const tCommon = useTranslations("common");
    const { features } = useFeatures();
@@ -28,7 +28,7 @@ diff --git a/src/app/[locale]/banks/[bankId]/page.tsx b/src/app/[locale]/banks/[
    const { currentBank: bankId, setCurrentBank, loadBanks } = useBank();
  
    // "knowledge" / knowledgeTab are the tab's old names, still in bookmarked links.
-@@ -755,6 +759,34 @@ export default function BankPage() {
+@@ -823,6 +827,34 @@ export default function BankPage() {
                {view === "home" && bankId && (
                  <HomeView bankId={bankId} onNavigate={(tab) => handleTabChange(tab as NavItem)} />
                )}

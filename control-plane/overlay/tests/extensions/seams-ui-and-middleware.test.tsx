@@ -14,7 +14,7 @@ vi.mock("@/lib/bank-context", () => ({
   useBank: () => ({ currentBank: "alpha", currentBankName: "Alpha Bank", setCurrentBank: setCurrentBankMock }),
 }));
 vi.mock("@/components/bank-selector", () => ({ BankSelector: () => <div data-testid="bank-selector" /> }));
-vi.mock("@/lib/api", () => ({ client: { getVersion: () => Promise.resolve({ api_version: "1.3.2" }) } }));
+vi.mock("@/lib/api", () => ({ client: { getVersion: () => Promise.resolve({ api_version: "1.4.0" }) } }));
 
 import {
   BANK_EXTENSION_TABS,
