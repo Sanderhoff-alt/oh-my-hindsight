@@ -170,7 +170,7 @@ Write issue titles, pull request titles/descriptions, and git commit messages in
 
 ## License
 
-This repository is licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`). The upstream submodule under `upstream/hindsight/` retains its original upstream license.
+Licensed under [MITNC-1.0](LICENSE). The upstream submodule under `upstream/hindsight/` retains its original license.
 
 ---
 

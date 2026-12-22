@@ -170,7 +170,7 @@ build/                   构建时生成的隔离工作区（Git 忽略）
 
 ## 许可证
 
-本仓库采用 [MIT + NO CLAUDE License（`MITNC-1.0`）](LICENSE)（SPDX：`LicenseRef-MITNC-1.0`）。`upstream/hindsight/` 目录下的上游子模块保留其原有上游许可证。
+本仓库采用 [MITNC-1.0](LICENSE) 许可。`upstream/hindsight/` 目录下的上游子模块保留其原有许可证。
 
 ---
 
