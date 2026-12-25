@@ -28,9 +28,11 @@ BUCKETS_TABLE = f"{ROUTES_SCHEMA}.storage_buckets"
 
 ENV_MODE = "EXT_PG_BANK_SHARDING_MODE"
 ENV_POOL_MAX_BANKS = "EXT_PG_BANK_SHARDING_POOL_MAX_BANKS"
+ENV_MAX_TABLE_GROUPS = "EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS"
 
 DEFAULT_MODE: Literal["auto", "none"] = "none"
 DEFAULT_POOL_MAX_BANKS = 200
+DEFAULT_MAX_TABLE_GROUPS = 2000
 _KNOWN_BACKEND_MAX_ENTRIES = 4096
 _VALID_MODES = frozenset({"auto", "none"})
 BackendKind = Literal["shared", "pooled", "sharded"]
@@ -175,14 +177,14 @@ class ShardingConfig:
     mode: Literal["auto", "none"] = DEFAULT_MODE
     promote_min_rows: int = 500000
     max_concurrent_migrations: int = 1
-    max_sharded_banks: int = 2000
+    max_table_groups: int = DEFAULT_MAX_TABLE_GROUPS
     pool_max_banks: int = DEFAULT_POOL_MAX_BANKS
 
     def __post_init__(self) -> None:
         if (
             self.promote_min_rows < 0
             or self.pool_max_banks < 0
-            or min(self.max_concurrent_migrations, self.max_sharded_banks) <= 0
+            or min(self.max_concurrent_migrations, self.max_table_groups) <= 0
         ):
             raise ValueError("Promotion and pool thresholds must be nonnegative and caps positive")
 
@@ -196,7 +198,7 @@ class ShardingConfig:
             mode=cast(Literal["auto", "none"], raw_mode),
             promote_min_rows=int(env.get("EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS", "500000")),
             max_concurrent_migrations=int(env.get("EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS", "1")),
-            max_sharded_banks=int(env.get("EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS", "2000")),
+            max_table_groups=int(env.get(ENV_MAX_TABLE_GROUPS, str(DEFAULT_MAX_TABLE_GROUPS))),
             pool_max_banks=int(env.get(ENV_POOL_MAX_BANKS, str(DEFAULT_POOL_MAX_BANKS))),
         )
 

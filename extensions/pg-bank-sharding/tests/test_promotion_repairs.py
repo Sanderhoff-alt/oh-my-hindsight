@@ -259,7 +259,7 @@ async def test_concurrent_automatic_capacity_reservation_and_slot_release(pg_db_
     async with managed_engine(pg_db_url, mode='none'):
         store = get_memories()
         await stop_worker(store)
-        store._sharding_config = replace(store._sharding_config, max_concurrent_migrations=2, max_sharded_banks=1)
+        store._sharding_config = replace(store._sharding_config, max_concurrent_migrations=2, max_table_groups=1)
         async with pg_conn(pg_db_url) as conn:
             await conn.execute("INSERT INTO banks(bank_id) VALUES('cap-a'),('cap-b')")
         entered = asyncio.Event()

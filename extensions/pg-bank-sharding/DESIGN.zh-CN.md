@@ -315,7 +315,7 @@ extensions/pg-bank-sharding/
 | `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 关闭自动滚动切池与自动在线提升，同时遵守既有路由与当前活跃共享池（原生 `pool 0` 或已开辟的 `pool_NNNN`）；设为 `auto` 启用自动滚动池化与在线提升 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
+| `EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS` | `2000` | 统一表组容量上限（每组 8 张 `STORE_TABLES`），计入已发布独立分片 + 预留提升 + 活跃/封口滚动池；手动提升/`seal-pool` 可警告后超出 |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -501,7 +501,7 @@ OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCK
   1. 确保 `storage_buckets` 中存在 1 条 `state = 'active'` 记录（首次初始化时插入 `table_prefix = ''` 代表原生 `pool 0`）。
   2. 统计当前活跃池中的 `kind = 'memory'` 活跃 Bank 数（对 `pool 0` 合并统计 `banks WHERE kind = 'memory'` 中未建路由的存量老 Bank 与 `'shared'` 路由行；对 `pool_NNNN` 直接查 `bank_storage_routes WHERE backend = 'pooled' AND table_prefix = $2`）。
   3. 若 `live_count < pool_max_banks`，直接准入当前活跃池（`''` 写 `'shared'`，`pool_NNNN` 写 `'pooled'`）。
-  4. 若 `live_count >= pool_max_banks`，校验总容量（`dedicated_shards + reserved_promotions + live_pools < max_sharded_banks`）：
+  4. 若 `live_count >= pool_max_banks`，校验总容量（`dedicated_shards + reserved_promotions + live_pools < max_table_groups`）：
      - **触发容量上限时**：打印高优告警并回退准入当前活跃池，优先保障业务新建 Bank 可用性、同时保护实例 `pg_class` 总对象数上限。
      - **未触顶时**：分配下一个单调 `pool_NNNN`，调用 `provision_pool_tables()` 克隆 8 张空 `STORE_TABLES` + 组内外键 + 非向量索引（**不建整表向量索引**），将旧活跃池置为 `'sealed'`，插入 `(schema, next_prefix, 'active')` 并原子写入新 Bank 的 `'pooled'` 路由。
 

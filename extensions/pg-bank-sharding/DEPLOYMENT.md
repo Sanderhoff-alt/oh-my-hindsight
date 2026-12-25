@@ -34,7 +34,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Maximum live memory banks per active shared pool in `auto` mode before irreversibly sealing it and opening `pool_NNNN`. Set `0` to disable pooled rollover (keep during rolling upgrades until all replicas run `pooled`-aware binaries). |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Active-row threshold for automatic online promotion in `auto` mode (two capped samples at least 10 minutes apart, covering `pool 0` and `pool_NNNN`); `0` disables threshold admission. |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster-wide concurrency cap for online promotion and recovery slots (keep identical across replicas). |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Unified capacity cap across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool (keep identical across replicas). |
+| `EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS` | `2000` | Unified table-group capacity cap (1 group = 8 `STORE_TABLES`) across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool (keep identical across replicas). |
 | `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | Unset | Optional high-privilege/direct PostgreSQL URL (targeting the same database) used when running `_omh_pg_bank_sharding` Alembic migrations (`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`). |
 
 ### Recommended Companion Hindsight Settings

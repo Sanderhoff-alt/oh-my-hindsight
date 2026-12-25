@@ -36,10 +36,16 @@ def test_manifest_contract_and_resolver() -> None:
         ShardingConfig(pool_max_banks=-1)
     with pytest.raises(ValueError):
         ShardingConfig.from_env({"EXT_PG_BANK_SHARDING_POOL_MAX_BANKS": "-5"})
+    with pytest.raises(ValueError):
+        ShardingConfig(max_table_groups=0)
+    with pytest.raises(ValueError):
+        ShardingConfig.from_env({"EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS": "0"})
 
     default_cfg = ShardingConfig.from_env({})
     assert default_cfg.mode == "none"
     assert default_cfg.pool_max_banks == 200
+    assert default_cfg.max_table_groups == 2000
+    assert ShardingConfig.from_env({"EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS": "5000"}).max_table_groups == 5000
     assert default_cfg.should_use_pooled_rollover() is False
     assert ShardingConfig(mode="auto", pool_max_banks=200).should_use_pooled_rollover() is True
     assert ShardingConfig(mode="auto", pool_max_banks=0).should_use_pooled_rollover() is False

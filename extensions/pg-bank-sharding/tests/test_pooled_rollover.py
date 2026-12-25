@@ -211,7 +211,7 @@ async def test_cat2_admission_legacy_kb_exclusion_concurrent_rollover_and_capaci
     # pool_max_banks = 2 -> legacy-1 & legacy-2 already fill pool 0, while kb-1 & kb-2 are excluded!
     # So the very first new memory bank rolls over to pool_0001.
     monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "2")
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS", "2")  # allow pool_0001 and pool_0002 (2 pools total)
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS", "2")  # allow pool_0001 and pool_0002 (2 pools total)
     async with managed_engine(pg_db_url, mode="auto") as mem:
         rc = RequestContext(internal=True)
         # Concurrent admission of 6 brand-new banks triggers monotonic rollovers up to capacity cap

@@ -325,7 +325,7 @@ When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, small banks start shared. Acti
 | `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` disables automatic rollover and online promotion while honoring existing routes and the current active shared pool (native `pool 0` or an active `pool_NNNN`); set `auto` for automatic pooled rollover + online promotion |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
+| `EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS` | `2000` | Unified table-group capacity cap (1 group = 8 `STORE_TABLES`) across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
@@ -511,7 +511,7 @@ No holder of `BUCKET` may ever acquire `OWNER`, `FENCE`, or `SLOTS`.
   1. Ensures an `active` row exists in `storage_buckets` (seeding `table_prefix = ''` for native `pool 0` on first use).
   2. Counts live `kind = 'memory'` banks in the active bucket (for `pool 0`, counts the union of unrouted `banks WHERE kind = 'memory'` and `'shared'` route rows so legacy pre-sharding banks are respected; for `pool_NNNN`, counts `bank_storage_routes WHERE backend = 'pooled' AND table_prefix = $2`).
   3. If `live_count < pool_max_banks`, admits the bank into the active bucket (`'shared'` if `''`, `'pooled'` if `pool_NNNN`).
-  4. If `live_count >= pool_max_banks`, checks capacity (`dedicated_shards + reserved_promotions + live_pools < max_sharded_banks`):
+  4. If `live_count >= pool_max_banks`, checks capacity (`dedicated_shards + reserved_promotions + live_pools < max_table_groups`):
      - **If capacity cap is reached**: logs a high-severity warning and admits the new bank into the current active pool rather than failing bank creation (preserving write availability while protecting `pg_class` ceiling).
      - **Otherwise**: allocates next `pool_NNNN`, calls `provision_pool_tables()` (clones 8 empty `STORE_TABLES` + intra-group FKs + non-vector indexes, **no full-table vector index**), seals the current bucket (`state = 'sealed'`), inserts `(schema, next_prefix, 'active')`, and commits the new `'pooled'` route atomically.
 
