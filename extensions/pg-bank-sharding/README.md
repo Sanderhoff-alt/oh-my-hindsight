@@ -50,11 +50,11 @@ pg-bank-sharding-admin promote-bank customer-a --schema public
 pg-bank-sharding-admin sharding-status --schema public
 pg-bank-sharding-admin seal-pool --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
-pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a inherit --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
 ```
 
-Dry-run reports all eight row counts and shared-relation size estimates without creating a job or shadow table. `pinned_shared` prevents promotion; change policy explicitly before manual promotion. `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
+Dry-run reports all eight row counts and shared-relation size estimates without creating a job or shadow table. `inherit` (default) follows global `EXT_PG_BANK_SHARDING_MODE` without per-bank pinning; `pinned_shared` prevents promotion (change policy explicitly before manual promotion); `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
 
 The durable states are `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`; `failed` exposes error/backoff and any incomplete teardown. The worker runs through the store's initialize/shutdown lifecycle in both APIs and standalone workers, waits for resolved PostgreSQL/migrated metadata, and recovers interrupted jobs in every mode. Failed pre-publication work is aborted from shared authority and backed off (initially 900 seconds). After publication, recovery only resumes forward cleanup. Status exposes policy, pending intent, phase, errors, backoff and reserved capacity. Temporary CLI stores do not start a threshold scan. Keep cap settings identical across replicas.
 

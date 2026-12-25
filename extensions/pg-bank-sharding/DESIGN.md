@@ -332,11 +332,11 @@ pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
 pg-bank-sharding-admin promote-bank customer-a --schema public
 pg-bank-sharding-admin sharding-status --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
-pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a inherit --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
 ```
 
-Dry-run reports all eight row counts and shared-relation size estimates without creating a job or shadow table. `pinned_shared` prevents promotion; change policy explicitly before manual promotion. `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
+Dry-run reports all eight row counts and shared-relation size estimates without creating a job or shadow table. `inherit` (default) follows global `EXT_PG_BANK_SHARDING_MODE`; `pinned_shared` prevents promotion (change policy explicitly before manual promotion); `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
 
 The durable states are `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`; `failed` exposes error/backoff and any incomplete teardown. The worker runs through the store's initialize/shutdown lifecycle in both APIs and standalone workers, waits for resolved PostgreSQL/migrated metadata, and recovers interrupted jobs in every mode. Failed pre-publication work is aborted from shared authority and backed off (initially 900 seconds). After publication, recovery only resumes forward cleanup. Status exposes policy, pending intent, phase, errors, backoff and reserved capacity. Temporary CLI stores do not start a threshold scan. Keep cap settings identical across replicas.
 
@@ -553,7 +553,7 @@ Until upstream lands table-aware hooks (`#7072`), `extensions/pg-bank-sharding` 
    - `reembed`: runs core `reembed_schema` inside `core_reembed_only_scope()` (keeping `pool_*` out of core `memory_units` index reconciliation), acquires `OWNER` only for actively migrating banks plus tightly around each dedicated shard, and processes each `pool_NNNN` bucket under `BUCKET` lock using `reconcile_table_bank_vector_indexes` (pre-swap on `embedding_next` and post-swap/resume on `embedding`) rather than building a full-table HNSW index.
    - `rename-bank`: reconcile/rebuild partial vector indexes whenever `route.uses_partial_vector_indexes` (`shared` and `pooled`).
    - `check-backup`: block unsafe `backup`/`restore` whenever `backend IN ('sharded', 'pooled')` or non-dropped `pool_*` buckets exist.
-   - `set-bank-policy`: allow `auto` / `pinned_shared` / `pinned_sharded` on `'pooled'` banks (`pinned_shared` keeps the bank in its pool without auto-promotion).
+   - `set-bank-policy`: allow `inherit` / `pinned_shared` / `pinned_sharded` on `'pooled'` banks (`pinned_shared` keeps the bank in its pool without auto-promotion).
    - `sharding-status`: add `buckets` summary (`table_prefix`, `state`, `live_banks`, `partial_vector_indexes`, revision/version, `sealed_at`) and breakdown of `capacity_used` (`dedicated_shards`, `reserved_promotions`, `active_and_sealed_pools`).
    - `seal-pool --schema <schema>`: proactively seal the active pool and open the next `pool_NNNN` under `BUCKET(schema, 'allocator')`.
 

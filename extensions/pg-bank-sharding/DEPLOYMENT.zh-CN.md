@@ -98,11 +98,11 @@ pg-bank-sharding-admin promote-bank customer-a --schema public
 pg-bank-sharding-admin sharding-status --schema public
 pg-bank-sharding-admin seal-pool --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
-pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a inherit --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
 ```
 
-Dry-run 展示全部 8 张表的行数和源池关系空间估计，不创建任务或影子表。`pinned_shared` 将 `'shared'` 或 `'pooled'` Bank 固定在当前共享池、阻止自动提升，手动操作前需显式变更策略；`pinned_sharded` 是持久化提升意图，即使阈值为 0 或模式为 `none` 也生效。已发布独立分片不能设置 `pinned_shared`：只支持单向提升，不提供在线降级。退役直接删除分片；确有降级需求时使用离线导出、删除、导入。
+Dry-run 展示全部 8 张表的行数和源池关系空间估计，不创建任务或影子表。`inherit`（默认）表示跟随全局 `EXT_PG_BANK_SHARDING_MODE`；`pinned_shared` 将 `'shared'` 或 `'pooled'` Bank 固定在当前共享池、阻止自动提升，手动操作前需显式变更策略；`pinned_sharded` 是持久化提升意图，即使阈值为 0 或模式为 `none` 也生效。已发布独立分片不能设置 `pinned_shared`：只支持单向提升，不提供在线降级。退役直接删除分片；确有降级需求时使用离线导出、删除、导入。
 
 持久化状态为 `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`；`failed` 保留错误、退避及未完成清理。调度器由存储 initialize/shutdown 生命周期驱动，API 与独立 Worker 都等待已解析 PostgreSQL 和迁移元数据后运行，所有模式都执行恢复，并周期清扫已清空的 `sealed`/`dropping` 滚动池完成崩溃可恢复 GC。发布前中断按源池权威保守回滚，初始失败退避 900 秒；发布后只能继续正向清理。`sharding-status` 展示 `routes`、`buckets`（live Bank 数、局部向量索引数、状态、版本）、`capacity_used`、`capacity_breakdown`、`auto_capacity` 与 `pool_max_banks`。临时 CLI 存储不启动阈值扫描，各副本必须使用相同的容量配置。
 

@@ -364,7 +364,7 @@ async def test_worker_splits_60s_tick_from_10m_auto_sample_and_prefilters_cooldo
 
     def _route_row(bank_id: str, **overrides: Any) -> dict[str, Any]:
         return {
-            'bank_id': bank_id, 'policy': 'auto', 'backend': 'shared',
+            'bank_id': bank_id, 'policy': 'inherit', 'backend': 'shared',
             'migration_state': 'idle', 'retry_after': None, 'sampled_at': None, 'now_ts': now,
             **overrides,
         }
