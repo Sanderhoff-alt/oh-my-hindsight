@@ -13,6 +13,7 @@
 * **零配额前置拦截**：空文件、伪造后缀、损坏文件、超过 `EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS`（默认 `3600` 秒）或超过 500 MB（同时受限于 `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`）的音频，以及不受支持的媒体封装/编码（`.mp4`、`.mov`、`.pcm`、`.amr`、`.ogg`、`.flac`、`.aac`、`.wma`、`.webm`、`.mkv` 等）会在调用千帆前直接失败，**不消耗任何 ASR 配额**。
 * **混合文档自动回退**：对于 `.pdf`、`.docx`、`.txt` 等非音频文档，解析器会抛出 `UnsupportedFileTypeError`，在诸如 `qianfan_asr,markitdown` 的默认链路下无缝交给 `markitdown` 处理。
 * **Web UI 开箱可用（依赖后端配置）**：原生 Control Plane Web UI 上传框可直接选中 `.wav`/`.mp3`/`.m4a` 文件，但弹窗**不暴露解析器下拉选项**，因此需由运维在后端配置 `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown`。
+* **过渡期方案与原生多模态 `retain` 的关系**：若业务已采用支持原生音频的多模态 LLM 且音频较短，直接走普通多模态 `retain`（`FileContentBlock`）无需安装本扩展，这也是更长期的端到端方向；当前 `voice_memory` 用于纯文本主模型解耦、长录音 `multipart` 上传及独立 ASR 对账，未来随时可无副作用卸载并切回原生多模态 `retain`。
 
 ---
 

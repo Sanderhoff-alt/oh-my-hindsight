@@ -13,6 +13,7 @@
 * **Rejected early at zero quota cost**: Empty files, spoofed extensions, corrupt audio, files exceeding `EXT_VOICE_MEMORY_MAX_AUDIO_SECONDS` (default `3600`s) or 500 MB (further bounded by `HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB`), and unsupported media containers/codecs (`.mp4`, `.mov`, `.pcm`, `.amr`, `.ogg`, `.flac`, `.aac`, `.wma`, `.webm`, `.mkv`, etc.) fail immediately before calling Qianfan.
 * **Mixed document fallback**: Non-audio documents (`.pdf`, `.docx`, `.txt`, etc.) yield `UnsupportedFileTypeError` so ordered fallback chains such as `qianfan_asr,markitdown` pass them through to `markitdown`.
 * **Web UI works natively (with one server config rule)**: Hindsight Control Plane Web UI upload modal lets users pick `.wav`/`.mp3`/`.m4a` files right away, **without** showing a parser dropdown — so the backend must configure `HINDSIGHT_API_FILE_PARSER=qianfan_asr,markitdown`.
+* **Transitional bridge vs. native multimodal `retain`**: If your deployment already uses an audio-capable multimodal LLM for extraction and handles short clips, standard multimodal `retain` (`FileContentBlock`) works out of the box without this extension and is the long-term direction. Use `voice_memory` today when decoupling text-only LLMs, ingesting long multipart recordings, or requiring per-bank ASR billing ledgers; uninstalling later leaves all extracted memories intact in native tables.
 
 ---
 
