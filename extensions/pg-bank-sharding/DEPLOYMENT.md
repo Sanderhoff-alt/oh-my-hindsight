@@ -30,7 +30,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes. `auto` scales across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` disables automatic rollover and online promotion while honoring existing routes and the tenant's current active shared pool (native `pool 0` unless an active `pool_NNNN` was opened via `auto` or manual `seal-pool`). `auto` scales automatically across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Maximum live memory banks per active shared pool in `auto` mode before irreversibly sealing it and opening `pool_NNNN`. Set `0` to disable pooled rollover (keep during rolling upgrades until all replicas run `pooled`-aware binaries). |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Active-row threshold for automatic online promotion in `auto` mode (two capped samples at least 10 minutes apart, covering `pool 0` and `pool_NNNN`); `0` disables threshold admission. |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster-wide concurrency cap for online promotion and recovery slots (keep identical across replicas). |
@@ -79,7 +79,7 @@ When bumping `upstream/hindsight` to a newer release:
 Unlike read-side/parser extensions, **`pg-bank-sharding` owns the storage location of sharded banks**.
 
 1. If any banks already have `backend = 'sharded'` (`SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded'`), simply removing `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS` makes native `PostgresMemories` read and write the shared tables for those `bank_id`s—making their existing sharded memories invisible and causing **split-brain** if `pg_bank_sharding` is later re-enabled.
-2. **To pause sharding temporarily and resume later**: keep `pg_bank_sharding` in `OMH_ENABLED_EXTENSIONS` and set `EXT_PG_BANK_SHARDING_MODE=none` (existing sharded/pooled banks continue routing cleanly without split-brain while new banks use native shared tables; switch back to `auto` whenever you want to resume).
+2. **To pause automatic sharding temporarily and resume later**: keep `pg_bank_sharding` in `OMH_ENABLED_EXTENSIONS` and set `EXT_PG_BANK_SHARDING_MODE=none` (existing sharded/pooled banks continue routing cleanly without split-brain while new banks enter the tenant's current active shared pool—native `pool 0` by default or an existing active `pool_NNNN`—without automatic rollover or promotion; switch back to `auto` whenever you want to resume).
 3. To decommission permanently without data loss:
    - While `pg_bank_sharding` is still enabled, export every `sharded` bank (`hindsight-admin export-bank --bank <bank_id> --output <path>`), **delete** those sharded banks so their `<prefix>_*` tables are dropped cleanly, or consolidate them externally;
    - Remove `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS`;

@@ -842,6 +842,19 @@ class ShardedPostgresMemories(PostgresMemories):
             logger.debug("Empty sealed pool GC deferred for %s.%s (bucket lock busy)", schema, pool_prefix)
             return False
 
+    async def _admit_into_existing_active_pool(
+        self, raw_core: Any, tenant_schema: str, bank_id: str
+    ) -> BankRoute:
+        """Admit a brand-new bank into the current active bucket without triggering automatic rollover."""
+        async with session_lock(raw_core, BUCKET, _advisory_key(tenant_schema, "allocator")):
+            existing, _ = await self._route_store.get_route_or_tombstone(raw_core, tenant_schema, bank_id)
+            if existing is not None:
+                return existing
+            bucket = await self._route_store.get_active_bucket(raw_core, tenant_schema)
+            if bucket is None or bucket.is_native:
+                return await self._route_store._insert_shared_route(raw_core, tenant_schema, bank_id)
+            return await self._insert_into_bucket(raw_core, tenant_schema, bank_id, bucket)
+
     async def ensure_bank_storage(self, bank_id: str) -> None:
         tenant_schema = self._schema()
         backend = await self._ensure_core_backend()
@@ -854,8 +867,11 @@ class ShardedPostgresMemories(PostgresMemories):
                 route = existing
             else:
                 in_core = False if is_deleted else await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
-                if not in_core and self._sharding_config.should_use_pooled_rollover():
-                    route = await self._admit_into_active_pool(raw_core, tenant_schema, bank_id)
+                if not in_core:
+                    if self._sharding_config.should_use_pooled_rollover():
+                        route = await self._admit_into_active_pool(raw_core, tenant_schema, bank_id)
+                    else:
+                        route = await self._admit_into_existing_active_pool(raw_core, tenant_schema, bank_id)
                 else:
                     route = await self._route_store.ensure_route(raw_core, tenant_schema, bank_id)
             self._route_epoch += 1

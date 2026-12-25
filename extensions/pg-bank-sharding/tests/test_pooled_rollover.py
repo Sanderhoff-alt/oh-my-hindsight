@@ -1073,3 +1073,125 @@ async def test_r1_seal_pool_rejects_nonexistent_schema_and_set_policy_rejects_kn
             await conn.fetchval(f"SELECT COUNT(*) FROM {ROUTES_TABLE} WHERE bank_id = 'kb-policy-test'")
             == 0
         )
+
+
+async def test_none_and_rollover_disabled_admit_into_existing_active_pool(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify mode=none and auto(pool_max_banks=0) honor an existing non-native active pool without auto-rollover."""
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "none")
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS", "0")
+    clear_config_cache()
+    await migrate_core_and_ext(pg_db_url, ["public", "tenant_b"], dim=384)
+    rc = RequestContext(internal=True)
+
+    # 1. Cold none mode (no storage_buckets rows): new bank lands in native shared pool 0 without seeding buckets.
+    async with managed_engine(pg_db_url, mode="none") as mem:
+        await mem.retain_batch_async("cold-shared-bank", [{"content": "cold shared fact"}], request_context=rc)
+    async with pg_conn(pg_db_url) as conn:
+        assert (
+            await conn.fetchval(
+                f"SELECT backend FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'cold-shared-bank'"
+            )
+            == "shared"
+        )
+        assert await conn.fetchval(f"SELECT COUNT(*) FROM {BUCKETS_TABLE} WHERE tenant_schema = 'public'") == 0
+
+        # Pre-seed an unrouted legacy core bank before sealing pool 0.
+        await conn.execute("INSERT INTO public.banks (bank_id, kind) VALUES ('legacy-core-bank', 'memory')")
+
+    # 2. Operator runs seal-pool in none mode -> pool 0 sealed, pool_0001 active.
+    cfg = HindsightConfig.from_env()
+    sealed1 = await _run_seal_pool(cfg, "public")
+    assert sealed1["sealed_prefix"] == ""
+    assert sealed1["active_prefix"] == "pool_0001"
+
+    # 3. In mode=none, new banks land in pool_0001 (never back in sealed pool 0) and do NOT auto-rollover past pool_max_banks=1.
+    async with managed_engine(pg_db_url, mode="none") as mem:
+        await mem.retain_batch_async("none-p1-a", [{"content": "fact in pool 1 a"}], request_context=rc)
+        await mem.retain_batch_async("none-p1-b", [{"content": "fact in pool 1 b"}], request_context=rc)
+        # Pre-existing unrouted legacy core bank still maps to native shared pool 0.
+        await mem.retain_batch_async("legacy-core-bank", [{"content": "legacy core fact"}], request_context=rc)
+        # Another untouched tenant schema stays on native shared pool 0 without seeding storage_buckets.
+        from hindsight_api.schema_context import _current_schema
+
+        tok = _current_schema.set("tenant_b")
+        try:
+            await mem.retain_batch_async("tenant-b-bank", [{"content": "tenant b fact"}], request_context=rc)
+        finally:
+            _current_schema.reset(tok)
+
+    async with pg_conn(pg_db_url) as conn:
+        routes = {
+            r["bank_id"]: (r["backend"], r["table_prefix"])
+            for r in await conn.fetch(
+                f"SELECT bank_id, backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = 'public'"
+            )
+        }
+        assert routes["none-p1-a"] == ("pooled", "pool_0001")
+        assert routes["none-p1-b"] == ("pooled", "pool_0001")
+        assert routes["legacy-core-bank"] == ("shared", None)
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id = 'none-p1-a'") > 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id = 'none-p1-b'") > 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.memory_units WHERE bank_id = 'none-p1-a'") == 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.memory_units WHERE bank_id = 'none-p1-b'") == 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.memory_units WHERE bank_id = 'legacy-core-bank'") > 0
+        assert (
+            await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id = 'legacy-core-bank'")
+            == 0
+        )
+        assert (
+            await conn.fetchval(
+                f"SELECT COUNT(*) FROM {BUCKETS_TABLE} WHERE tenant_schema = 'public' AND table_prefix = 'pool_0002'"
+            )
+            == 0
+        )
+        tb_row = await conn.fetchrow(
+            f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = 'tenant_b' AND bank_id = 'tenant-b-bank'"
+        )
+        assert (tb_row["backend"], tb_row["table_prefix"]) == ("shared", None)
+        assert await conn.fetchval(f"SELECT COUNT(*) FROM {BUCKETS_TABLE} WHERE tenant_schema = 'tenant_b'") == 0
+
+    # 4. In mode=auto with pool_max_banks=0, new banks also land in existing active pool_0001 without auto-rollover.
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "0")
+    async with managed_engine(pg_db_url, mode="auto") as mem:
+        await mem.retain_batch_async("auto-noroll-p1", [{"content": "auto no-rollover fact"}], request_context=rc)
+
+    async with pg_conn(pg_db_url) as conn:
+        row = await conn.fetchrow(
+            f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'auto-noroll-p1'"
+        )
+        assert (row["backend"], row["table_prefix"]) == ("pooled", "pool_0001")
+        assert (
+            await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id = 'auto-noroll-p1'")
+            > 0
+        )
+        assert (
+            await conn.fetchval(
+                f"SELECT COUNT(*) FROM {BUCKETS_TABLE} WHERE tenant_schema = 'public' AND table_prefix = 'pool_0002'"
+            )
+            == 0
+        )
+
+    # 5. Delete a pooled bank, manually seal pool_0001 -> pool_0002, and recreate under mode=none -> lands in pool_0002.
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
+    async with managed_engine(pg_db_url, mode="none") as mem:
+        await mem.delete_bank("none-p1-a", request_context=rc)
+    sealed2 = await _run_seal_pool(cfg, "public")
+    assert sealed2["sealed_prefix"] == "pool_0001"
+    assert sealed2["active_prefix"] == "pool_0002"
+
+    async with managed_engine(pg_db_url, mode="none") as mem:
+        await mem.retain_batch_async("none-p1-a", [{"content": "recreated in pool 2"}], request_context=rc)
+
+    async with pg_conn(pg_db_url) as conn:
+        row = await conn.fetchrow(
+            f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'none-p1-a'"
+        )
+        assert (row["backend"], row["table_prefix"]) == ("pooled", "pool_0002")
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0002_memory_units WHERE bank_id = 'none-p1-a'") > 0
+        assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id = 'none-p1-a'") == 0
+
