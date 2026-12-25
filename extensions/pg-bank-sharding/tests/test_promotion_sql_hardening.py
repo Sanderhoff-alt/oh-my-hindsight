@@ -35,7 +35,7 @@ def _make_store() -> Any:
     return SimpleNamespace(
         _sharding_config=SimpleNamespace(
             max_concurrent_migrations=2,
-            max_sharded_banks=10,
+            max_table_groups=10,
         )
     )
 

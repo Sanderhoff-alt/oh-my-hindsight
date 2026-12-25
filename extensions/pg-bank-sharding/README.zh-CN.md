@@ -42,7 +42,7 @@ EXT_PG_BANK_SHARDING_MODE=none      # none | auto
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | 单个活跃共享池的 live Bank 上限，达上限封口并开辟 `pool_NNNN`；`0` 关闭滚动池化 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样（覆盖 `pool 0` 与 `pool_NNNN`）；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 统一容量上限，计入已发布独立分片 + 预留提升 + 活跃/封口滚动池；手动提升/`seal-pool` 告警后可超限，自动滚动池满时回退准入当前活跃池 |
+| `EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS` | `2000` | 统一表组容量上限（每组 8 张 `STORE_TABLES`），计入已发布独立分片 + 预留提升 + 活跃/封口滚动池；手动提升/`seal-pool` 告警后可超限，自动滚动池满时回退准入当前活跃池 |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run

@@ -367,7 +367,7 @@ class Promotion:
         async with session_lock(conn, ADMISSION, 0):
             async with conn.transaction():
                 capacity = (await self.store._route_store.count_total_capacity(conn))['total']
-                if capacity >= self.config.max_sharded_banks:
+                if capacity >= self.config.max_table_groups:
                     if automatic:
                         raise ValueError('Automatic shard capacity circuit breaker is open')
                     logger.warning('Manual promotion exceeds automatic shard capacity cap')

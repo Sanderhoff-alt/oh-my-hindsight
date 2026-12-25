@@ -761,12 +761,12 @@ class ShardedPostgresMemories(PostgresMemories):
 
             async with session_lock(raw_core, ADMISSION, 0):
                 cap = await self._route_store.count_total_capacity(raw_core)
-                if cap["total"] >= self._sharding_config.max_sharded_banks:
+                if cap["total"] >= self._sharding_config.max_table_groups:
                     logger.error(
                         "Pooled rollover capacity cap reached (%d/%d: dedicated=%d, promotions=%d, pools=%d); "
                         "admitting bank %r into current active pool %r to preserve write availability.",
                         cap["total"],
-                        self._sharding_config.max_sharded_banks,
+                        self._sharding_config.max_table_groups,
                         cap["dedicated_shards"],
                         cap["reserved_promotions"],
                         cap["active_and_sealed_pools"],

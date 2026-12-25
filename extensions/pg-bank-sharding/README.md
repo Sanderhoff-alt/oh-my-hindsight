@@ -42,7 +42,7 @@ When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, it combines two orthogonal cap
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Max live memory banks per active shared pool before sealing and opening `pool_NNNN`; `0` disables rollover |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart (in `pool 0` or `pool_NNNN`); `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
-| `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Unified capacity cap across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/seal-pool warns and may exceed it, rollover falls back to current active pool |
+| `EXT_PG_BANK_SHARDING_MAX_TABLE_GROUPS` | `2000` | Unified table-group capacity cap (1 group = 8 `STORE_TABLES`) across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool |
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run

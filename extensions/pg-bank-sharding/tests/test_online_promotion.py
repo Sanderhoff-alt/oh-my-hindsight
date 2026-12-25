@@ -334,7 +334,7 @@ async def test_cluster_slots_capacity_threshold_samples_and_policy(pg_db_url,mon
         store = get_memories()
         second = ShardedPostgresMemories(context=mem._ext_ctx)
         try:
-            config = replace(store._sharding_config,mode='auto',promote_min_rows=1,max_sharded_banks=1)
+            config = replace(store._sharding_config,mode='auto',promote_min_rows=1,max_table_groups=1)
             store._sharding_config = second._sharding_config = config
             async with pg_conn(pg_db_url) as conn:
                 async with session_lock(conn,SLOTS,0):
@@ -361,7 +361,7 @@ async def test_cluster_slots_capacity_threshold_samples_and_policy(pg_db_url,mon
                 await Promotion(store).run('pinned')
             async with pg_conn(pg_db_url) as conn:
                 await conn.execute(f"UPDATE {ROUTES_TABLE} SET policy='pinned_sharded' WHERE bank_id='pinned'")
-            store._sharding_config = replace(config,mode='none',promote_min_rows=0,max_sharded_banks=10)
+            store._sharding_config = replace(config,mode='none',promote_min_rows=0,max_table_groups=10)
             await PromotionWorker(store).tick()
             async with pg_conn(pg_db_url) as conn:
                 assert await conn.fetchval(f"SELECT backend FROM {ROUTES_TABLE} WHERE bank_id='pinned'")=='sharded'

@@ -1189,7 +1189,7 @@ async def _status(config: HindsightConfig, schema: str | None) -> dict:
                 "buckets": buckets_out,
                 "capacity_used": cap["total"],
                 "capacity_breakdown": cap,
-                "auto_capacity": cfg.max_sharded_banks,
+                "auto_capacity": cfg.max_table_groups,
                 "pool_max_banks": cfg.pool_max_banks,
             }
     finally:
@@ -1225,11 +1225,11 @@ async def _run_seal_pool(config: HindsightConfig, schema: str) -> dict[str, Any]
                 bucket = await route_store.ensure_active_bucket(conn, schema)
                 async with session_lock(conn, ADMISSION, 0):
                     cap = await route_store.count_total_capacity(conn)
-                    if cap["total"] >= cfg.max_sharded_banks:
+                    if cap["total"] >= cfg.max_table_groups:
                         logger.warning(
-                            "Manual seal-pool exceeds configured shard capacity cap (%d/%d)",
+                            "Manual seal-pool exceeds configured table-group capacity cap (%d/%d)",
                             cap["total"],
-                            cfg.max_sharded_banks,
+                            cfg.max_table_groups,
                         )
                     target_dim = await get_column_vector_dimension(conn, schema, "memory_units")
                     opened, _ = await seal_and_provision_next_pool(
