@@ -37,8 +37,10 @@ def test_manifest_contract_and_resolver() -> None:
         ShardingConfig.from_env({"EXT_PG_BANK_SHARDING_POOL_MAX_BANKS": "-5"})
 
     default_cfg = ShardingConfig.from_env({})
+    assert default_cfg.mode == "none"
     assert default_cfg.pool_max_banks == 200
-    assert default_cfg.should_use_pooled_rollover() is True
+    assert default_cfg.should_use_pooled_rollover() is False
+    assert ShardingConfig(mode="auto", pool_max_banks=200).should_use_pooled_rollover() is True
     assert ShardingConfig(mode="auto", pool_max_banks=0).should_use_pooled_rollover() is False
     assert ShardingConfig(mode="none", pool_max_banks=200).should_use_pooled_rollover() is False
     assert ShardingConfig(mode="all_new", pool_max_banks=200).should_use_pooled_rollover() is False
@@ -60,8 +62,9 @@ def test_manifest_contract_and_resolver() -> None:
 @pytest.mark.parametrize(
     ("env", "expected_mode", "checks"),
     [
-        ({}, "auto", [("public", False)]),
+        ({}, "none", [("public", False)]),
         ({"EXT_PG_BANK_SHARDING_MODE": "none"}, "none", [("public", False)]),
+        ({"EXT_PG_BANK_SHARDING_MODE": "auto"}, "auto", [("public", False)]),
         (
             {
                 "EXT_PG_BANK_SHARDING_MODE": "allowlist",

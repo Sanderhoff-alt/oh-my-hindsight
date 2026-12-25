@@ -309,11 +309,11 @@ extensions/pg-bank-sharding/
 
 ## 在线提升与故障恢复
 
-默认 `auto` 让小 Bank 从共享表起步。设置原生 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行 时使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行可使用原生局部 HNSW， 达到 50 万行后提升至专属表和整表 HNSW。阈值不计算归档事实或子表边。
+启用 `EXT_PG_BANK_SHARDING_MODE=auto` 后，小 Bank 从共享表起步。设置原生 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行 时使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行可使用原生局部 HNSW， 达到 50 万行后提升至专属表和整表 HNSW。阈值不计算归档事实或子表边。
 
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | 共享 Bank 增长后在线提升；保留显式 `none`、`allowlist`、`all_new` |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用滚动池化与在线提升，或使用 `allowlist`、`all_new` |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |

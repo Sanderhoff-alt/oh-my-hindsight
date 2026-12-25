@@ -30,7 +30,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | `auto` 采用三层存储模型：原生共享池（`pool 0`）、零拷贝滚动共享池（`pool_NNNN`）与在线提升的专属分片（`bank_<hex>`）；显式 `all_new`、`none`、`allowlist` 保留原有新建 Bank 分流行为，已持久化路由始终优先。 |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（已持久化路由始终优先）。设为 `auto` 后采用三层存储模型：原生共享池（`pool 0`）、零拷贝滚动共享池（`pool_NNNN`）与在线提升的专属分片（`bank_<hex>`）；显式 `all_new`、`allowlist` 保留原有新建 Bank 分流行为。 |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | `auto` 模式下单个活跃共享池的 live Bank 上限，达上限后不可逆封口并开辟 `pool_NNNN`。设为 `0` 关闭滚动池化（滚动升级期间保持 `0`，待全部副本升级重启后再启用）。 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | `auto` 模式下自动触发在线提升的活跃行阈值（需至少间隔 10 分钟的两次限额采样，覆盖 `pool 0` 与 `pool_NNNN`）；设为 `0` 关闭阈值准入。 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群级并发在线提升/恢复任务槽位上限（所有副本保持一致）。 |
@@ -91,7 +91,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 ## 6. 在线提升与故障恢复
 
-默认 `auto` 通过宽度上限（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`，满后封口当前共享池并零拷贝开辟 `pool_NNNN_*`）与深度上限（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`，将 `pool 0` 或 `pool_NNNN` 中的大 Bank 在线提升至专属 `bank_<hex>_*`）协同治理高 Bank 数与大 Bank。设置 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行在所属池表上使用局部 HNSW，达到 50 万行后提升至专属表和整表 HNSW（各参数默认值见第 2 节）。
+启用 `EXT_PG_BANK_SHARDING_MODE=auto` 后，通过宽度上限（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`，满后封口当前共享池并零拷贝开辟 `pool_NNNN_*`）与深度上限（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`，将 `pool 0` 或 `pool_NNNN` 中的大 Bank 在线提升至专属 `bank_<hex>_*`）协同治理高 Bank 数与大 Bank。设置 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行在所属池表上使用局部 HNSW，达到 50 万行后提升至专属表和整表 HNSW（各参数默认值见第 2 节）。
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
