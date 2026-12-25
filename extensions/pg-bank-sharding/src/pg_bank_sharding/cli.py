@@ -1081,8 +1081,8 @@ def promote_bank(bank: str, schema: str = typer.Option("public", "--schema", "-s
 
 
 async def _set_policy(config: HindsightConfig, bank: str, schema: str, policy: str) -> None:
-    if policy not in {"auto", "pinned_shared", "pinned_sharded"}:
-        raise ValueError("Policy must be auto, pinned_shared or pinned_sharded")
+    if policy not in {"inherit", "pinned_shared", "pinned_sharded"}:
+        raise ValueError("Policy must be inherit, pinned_shared or pinned_sharded")
     from pg_bank_sharding.promotion import Promotion
     resolved = to_libpq_url(await resolve_database_url(config.database_url))
     async with _with_sharded_store(resolved) as store:
@@ -1132,7 +1132,7 @@ async def _set_policy(config: HindsightConfig, bank: str, schema: str, policy: s
 
 @app.command(name="set-bank-policy")
 def set_bank_policy(bank: str, policy: str, schema: str = typer.Option("public", "--schema", "-s")) -> None:
-    """Set durable auto/shared/sharded intent; sharded intent runs promotion."""
+    """Set durable inherit/pinned_shared/pinned_sharded intent; pinned_sharded runs promotion."""
     asyncio.run(_set_policy(_require_db_config(pg_only_cmd="set-bank-policy"),bank,schema,policy))
     typer.echo(f"{schema}/{bank}: {policy}")
 

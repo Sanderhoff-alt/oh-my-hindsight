@@ -718,10 +718,10 @@ async def test_cat7_upgrade_reembed_rename_and_cli_commands(
     # 4. check-backup blocks on schemas with pooled routes or active/sealed pools
     assert await _has_sharded_routes_for_schema(pg_db_url, "public") is True
 
-    # 5. set-bank-policy allows pinned_shared/auto on pooled banks, rejects pinned_shared on dedicated shard
+    # 5. set-bank-policy allows pinned_shared/inherit on pooled banks, rejects pinned_shared on dedicated shard
     cfg = HindsightConfig.from_env()
     await _set_policy(cfg, "u1b", "public", "pinned_shared")
-    await _set_policy(cfg, "u1b", "public", "auto")
+    await _set_policy(cfg, "u1b", "public", "inherit")
     with pytest.raises(ValueError, match="Online demotion is unsupported"):
         await _set_policy(cfg, "u2a", "public", "pinned_shared")
 
@@ -1067,6 +1067,8 @@ async def test_r1_seal_pool_rejects_nonexistent_schema_and_set_policy_rejects_kn
     with pytest.raises(ValueError, match="knowledge bank"):
         await _set_policy(cfg, "kb-policy-test", "public", "pinned_shared")
     with pytest.raises(ValueError, match="knowledge bank"):
+        await _set_policy(cfg, "kb-policy-test", "public", "inherit")
+    with pytest.raises(ValueError, match="Policy must be inherit, pinned_shared or pinned_sharded"):
         await _set_policy(cfg, "kb-policy-test", "public", "auto")
     async with pg_conn(pg_db_url) as conn:
         assert (
@@ -1194,4 +1196,94 @@ async def test_none_and_rollover_disabled_admit_into_existing_active_pool(
         assert (row["backend"], row["table_prefix"]) == ("pooled", "pool_0002")
         assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0002_memory_units WHERE bank_id = 'none-p1-a'") > 0
         assert await conn.fetchval("SELECT COUNT(*) FROM public.pool_0001_memory_units WHERE bank_id = 'none-p1-a'") == 0
+
+
+async def test_migration_0006_policy_auto_to_inherit_roundtrip(pg_db_url: str) -> None:
+    """Verify 0006 migrates existing 'auto' policies and default to 'inherit', enforces CHECK, and downgrades cleanly."""
+    # Upgrade to 0005 first and seed rows with 'auto', 'pinned_shared', and 'pinned_sharded'.
+    await asyncio.to_thread(_run_ext_alembic, pg_db_url, "upgrade", "0005_active_routes_partial_idx")
+    async with pg_conn(pg_db_url) as conn:
+        await conn.execute(
+            f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend) VALUES ('public', 'legacy-default', 'shared')"
+        )
+        await conn.execute(
+            f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, policy) "
+            "VALUES ('public', 'legacy-pinned-shared', 'shared', 'pinned_shared'), "
+            "       ('public', 'legacy-pinned-sharded', 'shared', 'pinned_sharded')"
+        )
+        assert (
+            await conn.fetchval(
+                f"SELECT policy FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'legacy-default'"
+            )
+            == "auto"
+        )
+
+    # Upgrade to head (0006): 'auto' rows become 'inherit', default is 'inherit', 'auto' rejected by CHECK.
+    await asyncio.to_thread(_run_ext_alembic, pg_db_url, "upgrade", "head")
+    from pg_bank_sharding.router import RouteStore, ShardingConfig
+
+    store = RouteStore(ShardingConfig(mode="none"))
+    async with pg_conn(pg_db_url) as conn:
+        await conn.execute(
+            f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend) VALUES ('public', 'new-default', 'shared')"
+        )
+        policies = {
+            r["bank_id"]: r["policy"]
+            for r in await conn.fetch(f"SELECT bank_id, policy FROM {ROUTES_TABLE} WHERE tenant_schema = 'public'")
+        }
+        assert policies == {
+            "legacy-default": "inherit",
+            "legacy-pinned-shared": "pinned_shared",
+            "legacy-pinned-sharded": "pinned_sharded",
+            "new-default": "inherit",
+        }
+        # RouteStore.delete_route resets pinned_shared -> 'inherit' via column DEFAULT at 0006.
+        await store.delete_route(conn, "public", "legacy-pinned-shared")
+        assert (
+            await conn.fetchval(
+                f"SELECT policy FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'legacy-pinned-shared'"
+            )
+            == "inherit"
+        )
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute(
+                f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, policy) "
+                "VALUES ('public', 'bad-auto', 'shared', 'auto')"
+            )
+
+    # Downgrade back to 0005: 'inherit' rows convert back to 'auto', default is 'auto', 'inherit' rejected.
+    await asyncio.to_thread(_run_ext_alembic, pg_db_url, "downgrade", "0005_active_routes_partial_idx")
+    async with pg_conn(pg_db_url) as conn:
+        await conn.execute(
+            f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend) VALUES ('public', 'downgraded-default', 'shared')"
+        )
+        # RouteStore.delete_route remains compatible with 0005 and resets pinned_sharded -> 'auto' via DEFAULT.
+        await store.delete_route(conn, "public", "legacy-pinned-sharded")
+        policies = {
+            r["bank_id"]: r["policy"]
+            for r in await conn.fetch(f"SELECT bank_id, policy FROM {ROUTES_TABLE} WHERE tenant_schema = 'public'")
+        }
+        assert policies == {
+            "legacy-default": "auto",
+            "legacy-pinned-shared": "auto",
+            "legacy-pinned-sharded": "auto",
+            "new-default": "auto",
+            "downgraded-default": "auto",
+        }
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute(
+                f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, policy) "
+                "VALUES ('public', 'bad-inherit', 'shared', 'inherit')"
+            )
+
+    # Re-upgrade cleanly to head.
+    await asyncio.to_thread(_run_ext_alembic, pg_db_url, "upgrade", "head")
+    async with pg_conn(pg_db_url) as conn:
+        assert (
+            await conn.fetchval(
+                f"SELECT policy FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'new-default'"
+            )
+            == "inherit"
+        )
+
 

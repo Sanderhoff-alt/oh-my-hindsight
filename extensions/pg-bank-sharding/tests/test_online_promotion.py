@@ -539,7 +539,7 @@ def test_cli_promotion_dry_run_status_and_policy(pg_db_url,monkeypatch):
     assert policy.exit_code==0,policy.exception
     blocked = runner.invoke(app,['promote-bank','cli-bank'])
     assert blocked.exit_code!=0 and 'pinned_shared' in str(blocked.exception)
-    assert runner.invoke(app,['set-bank-policy','cli-bank','auto']).exit_code==0
+    assert runner.invoke(app,['set-bank-policy','cli-bank','inherit']).exit_code==0
     result = runner.invoke(app,['promote-bank','cli-bank'])
     assert result.exit_code==0,result.exception
     assert json.loads(result.stdout)['backend']=='sharded'

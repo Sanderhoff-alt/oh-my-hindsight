@@ -98,11 +98,11 @@ pg-bank-sharding-admin promote-bank customer-a --schema public
 pg-bank-sharding-admin sharding-status --schema public
 pg-bank-sharding-admin seal-pool --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
-pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a inherit --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
 ```
 
-Dry-run reports all eight row counts and source-pool relation size estimates without creating a job or shadow table. `pinned_shared` keeps a `shared` or `pooled` bank in its current pool without auto-promotion; change policy explicitly before manual promotion. `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published dedicated shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
+Dry-run reports all eight row counts and source-pool relation size estimates without creating a job or shadow table. `inherit` (default) follows global `EXT_PG_BANK_SHARDING_MODE`; `pinned_shared` keeps a `shared` or `pooled` bank in its current pool without auto-promotion (change policy explicitly before manual promotion); `pinned_sharded` is durable promotion intent even with threshold 0 or mode `none`. Setting `pinned_shared` on a published dedicated shard rejects: promotion is one-way. There is no online demotion; retirement drops the shard, and portable export/delete/import is the offline fallback.
 
 The durable states are `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`; `failed` exposes error/backoff and any incomplete teardown. The worker runs through the store's initialize/shutdown lifecycle in both APIs and standalone workers, waits for resolved PostgreSQL/migrated metadata, recovers interrupted jobs in every mode, and sweeps empty `sealed`/`dropping` rollover pools for crash-resumable GC. Failed pre-publication work is aborted from source-pool authority and backed off (initially 900 seconds). After publication, recovery only resumes forward cleanup. `sharding-status` exposes `routes`, `buckets` (live banks, partial vector index count, state, revisions), `capacity_used`, `capacity_breakdown`, `auto_capacity`, and `pool_max_banks`. Temporary CLI stores do not start a threshold scan. Keep cap settings identical across replicas.
 

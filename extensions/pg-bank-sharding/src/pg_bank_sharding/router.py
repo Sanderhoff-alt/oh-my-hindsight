@@ -682,7 +682,7 @@ class RouteStore:
         async def _write_tombstone() -> None:
             has_promo_cols = await column_exists(conn, ROUTES_SCHEMA, "bank_storage_routes", "promotion_source_prefix")
             promo_reset = (
-                ", policy = 'auto', migration_state = 'idle', "
+                ", policy = DEFAULT, migration_state = 'idle', "
                 "promotion_prefix = NULL, promotion_source_prefix = NULL, "
                 "attempt_id = NULL, capture_ready = false, progress = '{}'::jsonb, "
                 "retry_after = NULL, last_error = NULL, "

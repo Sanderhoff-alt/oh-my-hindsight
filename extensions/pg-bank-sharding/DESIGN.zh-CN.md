@@ -322,11 +322,11 @@ pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
 pg-bank-sharding-admin promote-bank customer-a --schema public
 pg-bank-sharding-admin sharding-status --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_shared --schema public
-pg-bank-sharding-admin set-bank-policy customer-a auto --schema public
+pg-bank-sharding-admin set-bank-policy customer-a inherit --schema public
 pg-bank-sharding-admin set-bank-policy customer-a pinned_sharded --schema public
 ```
 
-Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任务或影子表。 `pinned_shared` 阻止提升，手动操作前需显式变更策略；`pinned_sharded` 是持久化提升 意图，即使阈值为 0 或模式为 `none` 也生效。已发布分片不能设置 `pinned_shared`： 只支持单向提升，不提供在线降级。退役直接删除分片；确有降级需求时使用离线导出、 删除、导入。
+Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任务或影子表。`inherit`（默认）表示跟随全局 `EXT_PG_BANK_SHARDING_MODE`；`pinned_shared` 阻止提升，手动操作前需显式变更策略；`pinned_sharded` 是持久化提升意图，即使阈值为 0 或模式为 `none` 也生效。已发布分片不能设置 `pinned_shared`：只支持单向提升，不提供在线降级。退役直接删除分片；确有降级需求时使用离线导出、删除、导入。
 
 持久化状态为 `preparing → backfilling → catching_up → cutting_over → cleaning_up → idle`；`failed` 保留错误、退避及未完成清理。调度器由存储 initialize/shutdown 生命周期驱动，API 与独立 Worker 都等待已解析 PostgreSQL 和迁移元数据后运行， 所有模式都执行恢复。发布前中断按共享表权威保守回滚，初始失败退避 900 秒；发布后 只能继续正向清理。状态命令展示策略、待执行意图、阶段、错误、退避及预留容量。 临时 CLI 存储不启动阈值扫描，各副本必须使用相同的容量配置。
 
@@ -543,7 +543,7 @@ OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCK
    - `reembed`：在 `core_reembed_only_scope()` 内执行内核 `reembed_schema`（避免将 `pool_*` 成员的局部索引建回原生 `memory_units`），仅对正在迁移的 Bank 及逐个独立分片紧作用域持有 `OWNER` 锁，并在 `BUCKET` 锁下对每个 `pool_NNNN` 桶调用 `reconcile_table_bank_vector_indexes`（切列前在 `embedding_next`、切列后及断点续跑时在 `embedding` 上对齐各成员局部向量索引），而非建全表 HNSW。
    - `rename-bank`：只要 `route.uses_partial_vector_indexes`（`shared` 与 `pooled`）即重建目标池表上的局部向量索引（因局部索引谓词内联了 `bank_id`）。
    - `check-backup`：只要存在 `backend IN ('sharded', 'pooled')` 或非 dropped `pool_*` 桶即拦截不安全的原生 `backup`/`restore`。
-   - `set-bank-policy`：允许对 `'pooled'` Bank 设置 `auto` / `pinned_shared` / `pinned_sharded`（`'pooled'` 下的 `pinned_shared` 表示留在当前共享池、不自动提升为独立分片）。
+   - `set-bank-policy`：允许对 `'pooled'` Bank 设置 `inherit` / `pinned_shared` / `pinned_sharded`（`'pooled'` 下的 `pinned_shared` 表示留在当前共享池、不自动提升为独立分片）。
    - `sharding-status`：输出新增 `buckets` 明细（`table_prefix`、`state`、`live_banks`、`partial_vector_indexes`、版本、`sealed_at`）及 `capacity_used` 分项统计（`dedicated_shards`、`reserved_promotions`、`active_and_sealed_pools`）。
    - `seal-pool --schema <schema>`：在 `BUCKET(schema, 'allocator')` 锁下主动封口当前活跃池并立即开启下一个 `pool_NNNN`。
 
