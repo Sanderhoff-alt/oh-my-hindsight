@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -61,7 +62,7 @@ from hindsight_api.schema_context import _current_schema
 from hindsight_ext_composite.migrations import run_extension_migrations
 
 from pg_bank_sharding._vector_indexes import core_reembed_only_scope, reconcile_table_bank_vector_indexes
-from pg_bank_sharding.coordination import ADMISSION, BUCKET, OWNER, database_identity, session_lock
+from pg_bank_sharding.coordination import ADMISSION, BUCKET, OWNER, session_lock
 from pg_bank_sharding.ddl import (
     SHARD_TABLE_ORDER,
     _advisory_key,
@@ -105,25 +106,9 @@ def _require_db_config(*, pg_only_cmd: str | None = None) -> HindsightConfig:
     return config
 
 
-@asynccontextmanager
-async def _open_route_conn(
-    core_conn: asyncpg.Connection, core_db_url: str
-) -> AsyncIterator[tuple[asyncpg.Connection, bool]]:
-    """Yield ``(route_conn, same_db)`` reusing ``core_conn`` when routing shares the core DB."""
-    route_raw = ShardingConfig.from_env().database_url
-    if not route_raw:
-        yield core_conn, True
-        return
-    resolved_core = to_libpq_url(await resolve_database_url(core_db_url))
-    resolved_route = to_libpq_url(await resolve_database_url(route_raw))
-    if resolved_route == resolved_core:
-        yield core_conn, True
-        return
-    rconn = await asyncpg.connect(resolved_route)
-    try:
-        yield rconn, False
-    finally:
-        await rconn.close()
+async def _resolve_ext_migration_url(resolved_core: str) -> str:
+    ext_mig = os.environ.get("EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL", "").strip()
+    return to_libpq_url(await resolve_database_url(ext_mig)) if ext_mig else resolved_core
 
 
 @asynccontextmanager
@@ -131,7 +116,7 @@ async def _open_reconcile_conns(
     config: HindsightConfig,
     *,
     run_ext_migrations: bool = False,
-) -> AsyncIterator[tuple[asyncpg.Connection, asyncpg.Connection, DefaultExtensionContext, TenantExtension | None]]:
+) -> AsyncIterator[tuple[asyncpg.Connection, DefaultExtensionContext, TenantExtension | None]]:
     core_raw = config.migration_database_url or config.database_url
     assert core_raw is not None
     resolved_core = to_libpq_url(await resolve_database_url(core_raw))
@@ -141,6 +126,7 @@ async def _open_reconcile_conns(
             MANIFEST.id,
             version_locations=MIGRATIONS_VERSIONS_DIR,
             schema=MANIFEST.migration_schema,
+            migration_database_url=await _resolve_ext_migration_url(resolved_core),
             context=ctx,
         )
     try:
@@ -149,8 +135,7 @@ async def _open_reconcile_conns(
         tenant_ext = None
     data_conn = await asyncpg.connect(resolved_core)
     try:
-        async with _open_route_conn(data_conn, resolved_core) as (route_conn, _):
-            yield data_conn, route_conn, ctx, tenant_ext
+        yield data_conn, ctx, tenant_ext
     finally:
         await data_conn.close()
 
@@ -213,10 +198,10 @@ async def _run_cli_migrate(
         embedding_dimension=embedding_dimension,
         ensure_extensions=not skip_extension_reconcile,
     )
-    async with _open_reconcile_conns(config, run_ext_migrations=True) as (data_conn, route_conn, ctx, tenant_ext):
+    async with _open_reconcile_conns(config, run_ext_migrations=True) as (data_conn, ctx, tenant_ext):
         synced = await reconcile_schema_templates_and_shards(
             data_conn,
-            route_conn=route_conn,
+            route_conn=data_conn,
             schemas=[schema] if schema else None,
             embedding_dimension=embedding_dimension,
             vector_extension=config.vector_extension,
@@ -258,10 +243,10 @@ def migrate(
 
 
 async def _run_cli_repair_vector_indexes(config: HindsightConfig, *, schema: str | None) -> int:
-    async with _open_reconcile_conns(config) as (data_conn, route_conn, ctx, tenant_ext):
+    async with _open_reconcile_conns(config) as (data_conn, ctx, tenant_ext):
         return await reconcile_shard_vector_indexes(
             data_conn,
-            route_conn=route_conn,
+            route_conn=data_conn,
             schemas=[schema] if schema else None,
             vector_extension=config.vector_extension,
             tenant_extension=tenant_ext,
@@ -351,9 +336,8 @@ async def _move_scoped_bank_rows(
     route: BankRoute,
     *,
     dry_run: bool,
-    rename_route_in_tx: bool = False,
 ) -> dict[str, int]:
-    """Move control-plane rows + ``route``'s own store tables (and optionally route row) in one transaction."""
+    """Move control-plane rows + ``route``'s own store tables and route row in one transaction."""
     banks = fq_ident(schema, "banks")
     aliases = fq_ident(schema, "bank_aliases")
     ops_tbl = fq_ident(schema, "async_operations")
@@ -399,9 +383,8 @@ async def _move_scoped_bank_rows(
             new_bank_id=new_bank_id,
         )
         await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
-        if rename_route_in_tx:
-            if route_rows := await _rename_route_row(conn, schema, old_bank_id, new_bank_id):
-                moved[ROUTES_TABLE] = route_rows
+        if route_rows := await _rename_route_row(conn, schema, old_bank_id, new_bank_id):
+            moved[ROUTES_TABLE] = route_rows
     except BaseException:
         await tx.rollback()
         raise
@@ -434,15 +417,14 @@ async def run_sharded_rename_bank(
         async with (
             _with_sharded_store(resolved_url) as active_store,
             _with_schema_ctx(schema),
-            _open_route_conn(conn, resolved_url) as (route_conn, same_db),
         ):
             async with active_store.bank_lifecycle([old_bank_id, new_bank_id], schema=schema):
                 for bank in (old_bank_id, new_bank_id):
-                    if await route_conn.fetchval(f"SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND bank_id=$2 AND migration_state<>'idle')", schema, bank):
+                    if await conn.fetchval(f"SELECT EXISTS(SELECT 1 FROM {ROUTES_TABLE} WHERE tenant_schema=$1 AND bank_id=$2 AND migration_state<>'idle')", schema, bank):
                         raise RenameBankError("Rename requires promotion/recovery to finish; retry later")
                 async with _route_store_scope() as route_store:
-                    route = await route_store.get_route(route_conn, schema, old_bank_id)
-                    target_route = await route_store.get_route(route_conn, schema, new_bank_id)
+                    route = await route_store.get_route(conn, schema, old_bank_id)
+                    target_route = await route_store.get_route(conn, schema, new_bank_id)
                 if target_route is not None:
                     raise RenameBankError(
                         f"route for bank '{new_bank_id}' already exists in schema '{schema}' ({target_route.backend})"
@@ -451,7 +433,7 @@ async def run_sharded_rename_bank(
                 if route is None:
                     moved = await _run_rename_bank(resolved_url, schema, old_bank_id, new_bank_id, dry_run=dry_run)
                     if not dry_run:
-                        await _clear_deleted_tombstone(route_conn, schema, new_bank_id)
+                        await _clear_deleted_tombstone(conn, schema, new_bank_id)
                         _invalidate_renamed_routes((active_store, prev_store), schema, old_bank_id, new_bank_id)
                     return moved
 
@@ -476,14 +458,7 @@ async def run_sharded_rename_bank(
                         new_bank_id,
                         route,
                         dry_run=dry_run,
-                        rename_route_in_tx=same_db,
                     )
-                    if not same_db:
-                        if not dry_run:
-                            if route_rows := await _rename_route_row(route_conn, schema, old_bank_id, new_bank_id):
-                                moved[ROUTES_TABLE] = route_rows
-                        else:
-                            moved[ROUTES_TABLE] = 1
                 finally:
                     try:
                         await _set_fks_deferrable(conn, rigid, "NOT DEFERRABLE")
@@ -923,7 +898,7 @@ async def run_sharded_reembed(
     conn = await _admin_connect(resolved_url)
     results: list[SchemaReembed] = []
     try:
-        async with _with_sharded_store(resolved_url), _open_route_conn(conn, resolved_url) as (route_conn, _):
+        async with _with_sharded_store(resolved_url):
             route_store = RouteStore(ShardingConfig.from_env())
             try:
                 for target_schema in schemas:
@@ -933,8 +908,8 @@ async def run_sharded_reembed(
                             # Fence only actively migrating banks (bounded by max_concurrent_migrations)
                             # rather than locking every bank in `banks` upfront (which blows lock tables at scale).
                             migrating_rows = await run_ignoring_missing_table(
-                                route_conn,
-                                lambda ts=target_schema: route_conn.fetch(
+                                conn,
+                                lambda ts=target_schema: conn.fetch(
                                     f"SELECT bank_id FROM {ROUTES_TABLE} "
                                     "WHERE tenant_schema = $1 AND migration_state <> 'idle' ORDER BY bank_id",
                                     ts,
@@ -950,10 +925,10 @@ async def run_sharded_reembed(
                                     session_lock(conn, OWNER, _advisory_key(target_schema, bank_id))
                                 )
 
-                            routes = await route_store.list_sharded_routes(route_conn, tenant_schema=target_schema)
+                            routes = await route_store.list_sharded_routes(conn, tenant_schema=target_schema)
                             if finish:
                                 pool_buckets = await route_store.list_buckets(
-                                    route_conn,
+                                    conn,
                                     tenant_schema=target_schema,
                                     states=("active", "sealed"),
                                     include_native=False,
@@ -969,7 +944,7 @@ async def run_sharded_reembed(
                             results.append(
                                 await _reembed_schema_sharded(
                                     conn,
-                                    route_conn,
+                                    conn,
                                     route_store,
                                     resolved_url,
                                     target_schema,
@@ -1031,12 +1006,12 @@ def reembed(
 async def _has_sharded_routes_for_schema(db_url: str, schema: str) -> bool:
     conn = await _admin_connect(db_url)
     try:
-        async with _open_route_conn(conn, db_url) as (route_conn, _), _route_store_scope() as route_store:
-            if await route_store.list_prefixed_routes(route_conn, tenant_schema=schema):
+        async with _route_store_scope() as route_store:
+            if await route_store.list_prefixed_routes(conn, tenant_schema=schema):
                 return True
             return bool(
                 await route_store.list_buckets(
-                    route_conn,
+                    conn,
                     tenant_schema=schema,
                     states=("active", "sealed", "dropping"),
                     include_native=False,
@@ -1166,7 +1141,8 @@ async def _status(config: HindsightConfig, schema: str | None) -> dict:
     cfg = ShardingConfig.from_env()
     route_store = RouteStore(cfg)
     try:
-        async with _open_reconcile_conns(config) as (data_conn, conn, _, _):
+        async with _open_reconcile_conns(config) as (conn, _, _):
+            data_conn = conn
             rows = await conn.fetch(
                 f"SELECT tenant_schema, bank_id, backend, table_prefix, policy, migration_state, "
                 f"retry_after, last_error, progress, "
@@ -1231,16 +1207,13 @@ async def _run_seal_pool(config: HindsightConfig, schema: str) -> dict[str, Any]
     core_raw = config.migration_database_url or config.database_url
     assert core_raw is not None
     resolved_core = to_libpq_url(await resolve_database_url(core_raw))
-    if cfg.database_url:
-        resolved_route = to_libpq_url(await resolve_database_url(cfg.database_url))
-        if database_identity(resolved_route) != database_identity(resolved_core):
-            raise ValueError("seal-pool requires routing metadata and core data in the same PostgreSQL database")
 
     ctx = DefaultExtensionContext(database_url=resolved_core)
     await run_extension_migrations(
         MANIFEST.id,
         version_locations=MIGRATIONS_VERSIONS_DIR,
         schema=MANIFEST.migration_schema,
+        migration_database_url=await _resolve_ext_migration_url(resolved_core),
         context=ctx,
     )
     conn = await _admin_connect(resolved_core)

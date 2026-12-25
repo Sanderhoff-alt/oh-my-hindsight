@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from _omh_sharding_conftest import (
     FakeEmbeddings,
+    allocate_sharded_route,
+    ensure_sharded_bank,
     managed_engine,
     migrate_core_and_ext,
     native_file_storage,
@@ -38,7 +40,7 @@ WRAPPER_PATH = REPO_ROOT / "docker" / "omh-bin" / "hindsight-admin"
 VENV_BIN = Path(__file__).resolve().parents[1] / ".venv" / "bin"
 
 
-def _base_env(db_url: str, *, enabled: str = "pg_bank_sharding", mode: str = "all_new") -> dict[str, str]:
+def _base_env(db_url: str, *, enabled: str = "pg_bank_sharding", mode: str = "none") -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
@@ -59,7 +61,7 @@ def _run_wrapper(env: dict[str, str], *args: str) -> subprocess.CompletedProcess
 def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
     pg_db_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    env = _base_env(pg_db_url, enabled="pg_bank_sharding", mode="all_new")
+    env = _base_env(pg_db_url, enabled="pg_bank_sharding", mode="auto")
 
     for h_env in (env, _base_env(pg_db_url, enabled="", mode="none")):
         proc = _run_wrapper(h_env, "--help")
@@ -74,16 +76,17 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
 
     async def _seed_banks() -> tuple[str, str]:
         rc = RequestContext(internal=True)
-        async with managed_engine(pg_db_url, mode="none") as mem_shared:
-            await mem_shared.retain_batch_async(
+        async with managed_engine(pg_db_url, mode="none") as mem:
+            await mem.retain_batch_async(
                 "legacy-shared-bank", [{"content": "Legacy shared satellite telemetry in Bern."}], document_id="legacy-doc", request_context=rc
             )
-        async with managed_engine(pg_db_url, mode="all_new") as mem_sharded:
-            await mem_sharded.retain_batch_async(
+            await ensure_sharded_bank(mem, "shard-old-id")
+            await mem.retain_batch_async(
                 "shard-old-id", [{"content": "Sharded rocket nozzle telemetry in Munich."}], document_id="shard-doc", request_context=rc
             )
-            await mem_sharded.ensure_bank_profile("empty-shard-reembed", request_context=rc)
-            async with (await mem_sharded._get_backend()).acquire() as conn:
+            await ensure_sharded_bank(mem, "empty-shard-reembed")
+            await mem.ensure_bank_profile("empty-shard-reembed", request_context=rc)
+            async with (await mem._get_backend()).acquire() as conn:
                 return str(await route_prefix(conn, "shard-old-id")), str(await route_prefix(conn, "empty-shard-reembed"))
 
     shard_prefix, empty_shard_prefix = asyncio.run(_seed_banks())
@@ -169,15 +172,15 @@ def test_wrapper_routing_migrate_rename_reembed_and_backup_guard(
         clear_config_cache()
         await _run_cli_migrate(HindsightConfig.from_env(), schema="tenant_b", embedding_dimension=384, skip_extension_reconcile=False)
         rc = RequestContext(internal=True)
-        async with managed_engine(pg_db_url, mode="none", schema="tenant_b") as mem_tb_shared:
-            await mem_tb_shared.retain_batch_async(
+        async with managed_engine(pg_db_url, mode="none", schema="tenant_b") as mem_tb:
+            await mem_tb.retain_batch_async(
                 "shard-new-id", [{"content": "Tenant B shared bank reusing public sharded id."}], document_id="tb-shared-doc", request_context=rc
             )
-        async with managed_engine(pg_db_url, mode="all_new", schema="tenant_b") as mem_tb_sharded:
-            await mem_tb_sharded.retain_batch_async(
+            await ensure_sharded_bank(mem_tb, "tb-sharded-old", schema="tenant_b")
+            await mem_tb.retain_batch_async(
                 "tb-sharded-old", [{"content": "Tenant B sharded bank fact for rename and reembed."}], document_id="tb-shard-doc", request_context=rc
             )
-            async with (await mem_tb_sharded._get_backend()).acquire() as c:
+            async with (await mem_tb._get_backend()).acquire() as c:
                 tb_prefix = await route_prefix(c, "tb-sharded-old", "tenant_b")
 
         await run_sharded_rename_bank(pg_db_url, "tenant_b", "shard-new-id", "tb-shared-renamed", dry_run=False)
@@ -200,7 +203,6 @@ def test_cli_migrate_supports_pg0_marker(
     external_pg = bool(os.getenv("OMH_TEST_POSTGRES_URL", "").strip())
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", f"pg0://{pg0_instance_name}")
     monkeypatch.delenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", raising=False)
-    monkeypatch.delenv("EXT_PG_BANK_SHARDING_DATABASE_URL", raising=False)
     clear_config_cache()
 
     db_ctx = temp_db(pg_server_url) if external_pg else nullcontext(pg_server_url)
@@ -231,9 +233,9 @@ def test_check_backup_defaults_to_public_even_when_env_schema_differs(
 ) -> None:
     async def _seed() -> None:
         await migrate_core_and_ext(pg_db_url, ["public", "tenant_clean"], dim=384, store_owned=False)
-        with route_store("all_new") as store:
+        with route_store("none") as store:
             async with pg_conn(pg_db_url) as conn:
-                route = await store.ensure_route(conn, "public", "sharded-backup-bank")
+                route = await allocate_sharded_route(conn, store, "public", "sharded-backup-bank")
                 assert isinstance(route, BankRoute) and route.is_sharded
 
     asyncio.run(_seed())
@@ -253,13 +255,14 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", pg_db_url)
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "all_new")
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_MODE", "none")
     monkeypatch.setenv("HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION", "false")
     clear_config_cache()
 
     async def _setup() -> str:
         await migrate_core_and_ext(pg_db_url, ["public"], dim=384)
-        async with managed_engine(pg_db_url, mode="all_new") as mem:
+        async with managed_engine(pg_db_url, mode="none") as mem:
+            await ensure_sharded_bank(mem, "stray-shard-bank")
             await mem.retain_batch_async(
                 "stray-shard-bank", [{"content": "Shard row for stray column and rename index warning tests."}],
                 document_id="doc-1", request_context=RequestContext(internal=True),
@@ -313,7 +316,6 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
 
         asyncio.run(_verify_unrouted_rename_clears_tombstone())
 
-        monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", pg_db_url)
         clear_config_cache()
         live_store = ShardedPostgresMemories()
         live_store._core_dsn = pg_db_url
@@ -328,12 +330,8 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                         f"{bank_storage_prefix('stray-shard-bank', 'public')}spec.pdf", "doc-1", "stray-shard-bank",
                     )
                 assert await live_store._resolve_route("renamed-with-files", schema="public") is None
-                if live_store._route_pool is not None:
-                    await live_store._route_pool.close()
-                    live_store._route_pool = None
+                await live_store.shutdown()
 
-            # Intentionally invoke each rename in a separate asyncio.run() loop to guard against
-            # _route_pool leaking across closed event loops.
             asyncio.run(_seed_file())
             asyncio.run(run_sharded_rename_bank(pg_db_url, "public", "stray-shard-bank", "renamed-with-files", dry_run=False))
             asyncio.run(run_sharded_rename_bank(pg_db_url, "public", "renamed-with-files", "renamed-loop-2", dry_run=False))
@@ -352,6 +350,5 @@ def test_reembed_finish_drops_stray_column_and_rename_warns_on_index_error(
                 asyncio.run(live_store.shutdown())
             finally:
                 set_memories(None)
-                monkeypatch.delenv("EXT_PG_BANK_SHARDING_DATABASE_URL", raising=False)
     finally:
         clear_config_cache()

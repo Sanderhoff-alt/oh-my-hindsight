@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-Per-bank PostgreSQL table sharding extension for **oh-my-hindsight**. It keeps all tables inside the tenant's existing PostgreSQL schema; by default (`EXT_PG_BANK_SHARDING_MODE=none`) new banks stay on native shared tables while durable routes remain authoritative. Enabling `auto` mode scales across three tiers — native shared (`pool 0`), forward-only rollover pools (`pool_0001..N` capped at `pool_max_banks` live banks each), and online-promoted dedicated per-bank `STORE_TABLES` (`bank_<hex>_*`) via `MemoriesExtension`. Explicit static modes (`all_new`, `allowlist`) also remain available.
+Per-bank PostgreSQL table sharding extension for **oh-my-hindsight**. It keeps all tables inside the tenant's existing PostgreSQL schema; by default (`EXT_PG_BANK_SHARDING_MODE=none`) new banks stay on native shared tables while durable routes remain authoritative. Enabling `auto` mode scales across three tiers — native shared (`pool 0`), forward-only rollover pools (`pool_0001..N` capped at `pool_max_banks` live banks each), and online-promoted dedicated per-bank `STORE_TABLES` (`bank_<hex>_*`) via `MemoriesExtension`.
 
 > **Status**: Implemented (`PostgresMemories` per-bank PostgreSQL shard router + `_seams.py` + CLI + Docker wrapper).
 
@@ -12,14 +12,12 @@ Activate the extension through `omh-bootstrap`:
 
 ```sh
 OMH_ENABLED_EXTENSIONS=pg_bank_sharding
-EXT_PG_BANK_SHARDING_MODE=none      # none | auto | all_new | allowlist
+EXT_PG_BANK_SHARDING_MODE=none      # none | auto
 ```
 
 Key environment variables:
-- `EXT_PG_BANK_SHARDING_MODE`: `none` (default), `auto`, `all_new`, or `allowlist`
+- `EXT_PG_BANK_SHARDING_MODE`: `none` (default) or `auto`
 - `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`: max live banks per shared pool in `auto` mode before zero-copy rollover to `pool_NNNN_*` (default `200`; `0` disables pooled rollover)
-- `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated schemas for `allowlist` mode
-- `EXT_PG_BANK_SHARDING_DATABASE_URL`: optional separate PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes` (static routing only; online promotion & pooled rollover require same-DB)
 
 Maintenance CLI (also bridged automatically by `docker/omh-bin/hindsight-admin` when `pg_bank_sharding` is enabled):
 - `pg-bank-sharding-admin migrate` — runs core + extension migrations and template-diff shard & pool sync
@@ -40,7 +38,7 @@ When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, it combines two orthogonal cap
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes; set `auto` for three-tier pooled rollover + online promotion, or `allowlist` / `all_new` |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes; set `auto` for three-tier pooled rollover + online promotion |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Max live memory banks per active shared pool before sealing and opening `pool_NNNN`; `0` disables rollover |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart (in `pool 0` or `pool_NNNN`); `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
@@ -62,6 +60,6 @@ The durable states are `preparing → backfilling → catching_up → cutting_ov
 
 ### Coordination and deployment contract
 
-Upgrade and restart **every API and worker node** with `pooled`-aware, protection-aware code (keeping `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0` during rolling upgrade) before enabling pooled rollover or admitting promotion; direct route lookups alone cannot fence an old binary or route `'pooled'` rows safely. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote or roll over pools. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
+Upgrade and restart **every API and worker node** with `pooled`-aware, protection-aware code (keeping `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0` during rolling upgrade) before enabling pooled rollover or admitting promotion; direct route lookups alone cannot fence an old binary or route `'pooled'` rows safely. Data and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database (routing metadata lives in `_omh_pg_bank_sharding` inside the same database). Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
 
 See the [deployment contract](DEPLOYMENT.md) and [coordination/CDC design](DESIGN.md).

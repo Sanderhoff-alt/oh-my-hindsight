@@ -214,11 +214,11 @@ Without modifying `upstream/hindsight/` (and without copying upstream SQL module
 Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_routes`) and the dynamic per-bank `<prefix>_*` shard tables evolve through a strict 3-stage pipeline (`Core Alembic → Extension Alembic → Shard Evolution`) enforced identically in `hindsight-api` startup (`run_migrations_and_sync`) and CLI (`pg-bank-sharding-admin migrate` / `hindsight-admin run-db-migration`):
 
 1. **Stage 1 — Core Alembic (`"<tenant_schema>".alembic_version`)**: Upgrades the 8 shared template tables inside each tenant schema to the latest upstream head. `_get_core_alembic_revision()` reads all rows ordered by `version_num` (joined by `,` if multiple branches exist) so revision anchors remain deterministic even if a third-party native extension shares core `alembic_version`.
-2. **Stage 2 — Extension Self-Managed Alembic (`_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding`)**: Inside `MANIFEST.migration_hook` (`pg_bank_sharding.upgrade:run_migrations_and_sync`, mutually exclusive with `migration_versions`), first invokes `await run_extension_migrations(...)` against the routing DB (either shared with core or isolated via `EXT_PG_BANK_SHARDING_DATABASE_URL`) using the shared `_alembic_env` and `(0x4F4D48, objid)` advisory lock. This ensures any new route-tracking columns (such as `0002_add_shard_schema_version`) exist before Stage 3 runs.
+2. **Stage 2 — Extension Self-Managed Alembic (`_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding`)**: Inside `MANIFEST.migration_hook` (`pg_bank_sharding.upgrade:run_migrations_and_sync`, mutually exclusive with `migration_versions`), first invokes `await run_extension_migrations(...)` against the core PostgreSQL database (or same-DB `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`) using the shared `_alembic_env` and `(0x4F4D48, objid)` advisory lock. This ensures any new route-tracking columns (such as `0002_add_shard_schema_version`) exist before Stage 3 runs.
 3. **Stage 3 — Per-Bank Shard Evolution (`ShardStep` + Template-Diff)**:
    - Reconciles non-default embedding dimensions on empty core `memory_units` and preserves `mental_models` vector indexes.
-   - Opens `data_conn` (core/shard DB) and `route_conn` (routing DB, reused when identical) and processes each provisioned `'sharded'` route in fixed order:
-     1. **Ordered `ShardStep`s (`shard_steps.py`)**: Executes any step with `step.version > route.shard_schema_version` strictly in `1..N` order, persisting `shard_schema_version` on `route_conn` immediately after each step for per-bank, per-step resumability. Newly created (or tombstone-revived) banks are stamped with `latest_shard_schema_version()` at route allocation time so they never replay historical steps.
+   - Processes each provisioned `'sharded'` route on `data_conn` in fixed order:
+     1. **Ordered `ShardStep`s (`shard_steps.py`)**: Executes any step with `step.version > route.shard_schema_version` strictly in `1..N` order, persisting `shard_schema_version` immediately after each step for per-bank, per-step resumability. Newly created (or tombstone-revived) banks are stamped with `latest_shard_schema_version()` at route allocation time so they never replay historical steps.
      2. **Template-diff DDL sweep**: Skipped in $O(1)$ when `steps_applied == 0`, `synced_core_revision == core_revision`, and vector dimension matches. Otherwise inspects `pg_attribute`, `pg_attrdef`, `pg_constraint`, and `pg_index` comparing `"<schema>"."<table>"` against `"<schema>"."<prefix>_<table>"` to idempotently add new columns (including defaults and `GENERATED` columns), widen `varchar(N) -> text`, and add missing constraints and non-vector indexes (`CREATE INDEX CONCURRENTLY IF NOT EXISTS` on autocommit connections), then stamps `synced_core_revision`.
 4. **Explicit Template-Diff Boundaries (When a `ShardStep` or CLI Migration Is Required)**:
    Template-diff is intentionally an **additive DDL synchronizer**, not a general DML migration runner. It does **not** automatically handle:
@@ -229,7 +229,7 @@ Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_rou
    - **Vector dimension or FTS backend changes on populated shards** (must use online `pg-bank-sharding-admin reembed` / rebuild).
 5. **CI Schema Evolution Gates**:
    - **Upstream audit baseline (`test_shard_evolution_and_parity.py`)**: Pins `VERIFIED_UPSTREAM_ALEMBIC_HEADS` and asserts `set(SHARD_TABLE_ORDER) == set(STORE_TABLES)`. Any new upstream Alembic revision fails CI immediately and prints the newly added migration files for audit before advancing the baseline.
-   - **Full PostgreSQL `pg_catalog` parity & interleaved upgrade matrix (`test_shard_evolution_and_parity.py`)**: Runs all upstream core migrations on real PG, asserts two-way `pg_catalog` parity (columns, constraints, indexes, vector index, non-internal triggers) across all 8 shard tables, and exercises extension-only (`0001 -> 0002` and extension-only `ShardStep`), core+extension combined leapfrog, born-at-latest new banks, mid-way step failure resumption, tombstone recreation, and separate routing DB topologies.
+   - **Full PostgreSQL `pg_catalog` parity & interleaved upgrade matrix (`test_shard_evolution_and_parity.py`)**: Runs all upstream core migrations on real PG, asserts two-way `pg_catalog` parity (columns, constraints, indexes, vector index, non-internal triggers) across all 8 shard tables, and exercises extension-only (`0001 -> 0002` and extension-only `ShardStep`), core+extension combined leapfrog, born-at-latest new banks, mid-way step failure resumption, and tombstone recreation.
    - **Extension Alembic hygiene (`scripts/check_extension_hygiene.py --migration-hygiene`)**: Enforces isolated `alembic_version_ext_*`, zero core FKs, acyclic single-head revision graph, and rolling-safe expand-and-contract `upgrade()`.
 
 ## 8. Auxiliary Hooks & Operational Guidelines
@@ -252,9 +252,8 @@ Both the extension's own metadata table (`_omh_pg_bank_sharding.bank_storage_rou
 4. **Configuration**:
    - Activated via `OMH_ENABLED_EXTENSIONS=pg_bank_sharding` (mutually exclusive `memories` slot).
    - Proposed env vars:
-     - `EXT_PG_BANK_SHARDING_MODE`: `auto` | `none` | `all_new` | `allowlist` (`auto` also promotes growing shared banks)
-     - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`: comma-separated tenant schemas enabled for sharding when mode is `allowlist`
-     - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`: optional override for routing metadata DB (defaults to Hindsight's PG URL)
+     - `EXT_PG_BANK_SHARDING_MODE`: `none` (default) | `auto` (`auto` enables pooled rollover and online promotion)
+     - `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`: optional high-privilege migration URL targeting the same PostgreSQL database
 
 ## 9. `oh-my-hindsight` Packaging & Hygiene Contract
 
@@ -299,7 +298,7 @@ extensions/pg-bank-sharding/
 ## 10. Verification & Acceptance Plan
 
 Tests under `extensions/pg-bank-sharding/tests/` run against real PostgreSQL (`pg0-embedded` or `OMH_TEST_POSTGRES_URL`) using upstream's deterministic `mock` LLM provider (`memory_llm_provider="mock"`) and lightweight deterministic `FakeEmbeddings` / `FakeCrossEncoder` (requiring zero external LLM/embedding API keys or heavy ML downloads in slim CI), and cover:
-1. **Legacy preservation**: Pre-existing bank created before extension activation remains `backend = 'shared'` even under `EXT_PG_BANK_SHARDING_MODE=all_new`, and continues reading/writing shared tables.
+1. **Legacy preservation**: Pre-existing bank created before extension activation remains `backend = 'shared'` even under `EXT_PG_BANK_SHARDING_MODE=auto`, and continues reading/writing shared tables.
 2. **Sharded provisioning & concurrency**: Concurrent `ensure_bank_storage` calls for the same new `bank_id` create the 8 `<prefix>_*` tables cleanly with intra-group `ON DELETE CASCADE` FKs, a full-table vector index, zero FK to `banks`, and zero partial indexes added to shared `memory_units`.
 3. **End-to-end memory lifecycle on sharded banks**: Native SQL retain & delta-retain → 4-arm `recall_unified` (semantic, BM25, graph, temporal) → `count_consolidation_backlog` & consolidation → native PostgreSQL `mental_models` & `reflect` → `apply_edit`, `invalidate_memory`, `restore_memory` → single-unit delete & attachment sweep → `bank_transfer` (`stream_export_bank` / `import_bank_async`) → `delete_bank` (`drop_bank_storage` drops all 8 tables and marks route `'deleted'`).
 4. **Non-default embedding dimensions**: Run provisioning and `migration_hook` with a non-default dimension (e.g. `FakeEmbeddings(dimension=768)`) under `store_owned = False` to verify empty template `memory_units` and `<prefix>_memory_units` align to `vector(768)`, `mental_models` retains its vector index, and populated dimension mismatches return `StoreWriteUnavailable` (HTTP 503).
@@ -323,7 +322,7 @@ When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, small banks start shared. Acti
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks shared while honoring existing routes; set `auto` for pooled rollover + online promotion, or `allowlist` / `all_new` |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks shared while honoring existing routes; set `auto` for pooled rollover + online promotion |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
@@ -343,7 +342,7 @@ The durable states are `preparing → backfilling → catching_up → cutting_ov
 
 ### Coordination and deployment contract
 
-Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; direct route lookups alone cannot fence an old binary. Data, routing and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database. Equivalent ordinary DSNs are accepted conservatively; separate routing DBs remain supported for static routing but cannot promote. Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
+Upgrade and restart **every API and worker node** with protection-aware code before admitting promotion; direct route lookups alone cannot fence an old binary. Data and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database (routing metadata lives in `_omh_pg_bank_sharding` inside the same database). Direct/session-affine PostgreSQL connections are required for advisory session leases. Transaction-only pooling and ambiguous proxy/alias discovery are outside this deployment contract.
 
 A logical operation holds a shared bank lease before route selection through all its connections, transactions, joined parallel branches and final buffer flush. Direct transactional store calls also take a native shared transaction advisory lock that lasts through the real outer commit/rollback. A fresh operation reads the committed route after acquiring protection, bypassing any stale checkout memo. Streams retain a lease until exhaustion/close/cancellation and scope ContextVars only during iteration steps. Direct entity buffers retain their lease until flush/discard. Already-open repeatable-read/serializable snapshots are rejected for routed access; use native READ COMMITTED and retry at a fresh boundary.
 
@@ -408,7 +407,7 @@ Controlled PostgreSQL 17.12 & 18.7 benchmarks ([partial-index scaling report](be
 
 1. **Planning VFD LRU thrashing**: PostgreSQL inspects every index on `memory_units` (`get_relation_info()` -> `RelationGetNumberOfBlocks()` -> `lseek(SEEK_END)`) independently for every table reference (~22–25 RTEs per default 4-arm recall with `statement_cache_size = 0`). Crossing `min(RLIMIT_NOFILE, max_files_per_process)` (~250 indexed banks on Linux default `max_files_per_process = 1000` after ~150–250 fixed FDs) drops VFD LRU hit rate from 100% to 0%, causing a **2.0×** planning cliff on Linux VFS (**14–15×** on macOS APFS).
 2. **Lock-table exhaustion (`#3485`)**: Locking every index on `memory_units` exhausts default 6,400 lock slots past ~2,100 indexed banks, breaking both queries and `DELETE bank`.
-3. **1-to-1 `all_new` ceiling**: Giving every small/medium bank its own 8 tables multiplies `pg_class` entries (~45–50 relations/bank), limiting single-instance deployments to ~1,000–2,000 sharded banks.
+3. **1-to-1 per-bank sharding ceiling**: Giving every small/medium bank its own 8 tables multiplies `pg_class` entries (~45–50 relations/bank), limiting single-instance deployments to ~1,000–2,000 sharded banks.
 
 Therefore, `auto` mode solves high bank-count tenants with **two strictly orthogonal dimensions** and zero cross-coupling:
 
@@ -514,7 +513,6 @@ No holder of `BUCKET` may ever acquire `OWNER`, `FENCE`, or `SLOTS`.
   4. If `live_count >= pool_max_banks`, checks capacity (`dedicated_shards + reserved_promotions + live_pools < max_sharded_banks`):
      - **If capacity cap is reached**: logs a high-severity warning and admits the new bank into the current active pool rather than failing bank creation (preserving write availability while protecting `pg_class` ceiling).
      - **Otherwise**: allocates next `pool_NNNN`, calls `provision_pool_tables()` (clones 8 empty `STORE_TABLES` + intra-group FKs + non-vector indexes, **no full-table vector index**), seals the current bucket (`state = 'sealed'`), inserts `(schema, next_prefix, 'active')`, and commits the new `'pooled'` route atomically.
-- **Separate Routing DB**: When `EXT_PG_BANK_SHARDING_DATABASE_URL` resolves to a different PostgreSQL database than core data, pooled rollover emits a lazy one-time warning on first new-bank admission and stays disabled (matching Online Promotion's same-DB contract).
 
 #### 4.2 Bank Deletion & Empty Sealed Pool GC
 

@@ -97,7 +97,6 @@ async def test_lazy_cold_native_startup_passive_until_backend_and_metadata(monke
         assert len(owners) == 1 and owners[0].name == name
         assert not pool_owners and not validations
         assert store._core_backend is None and store._coord_pool is None
-        assert store._route_pool is None
 
         allow_server.set()
         await asyncio.wait_for(pool_entered.wait(), 45)

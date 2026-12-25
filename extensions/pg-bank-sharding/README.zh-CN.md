@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内管理 8 张核心数据面表（`STORE_TABLES`）；默认 `EXT_PG_BANK_SHARDING_MODE=none` 保持新建 Bank 落在原生共享表（存量持久化路由始终优先），开启 `auto` 模式后采用三层存储模型——原生共享池（`pool 0`）、单向滚动共享池（`pool_0001..N`，每池上限 `pool_max_banks` 个 live Bank）与在线提升的专属分片（`bank_<hex>_*`），同时保留显式静态分流模式（`all_new`、`allowlist`）。
+面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内管理 8 张核心数据面表（`STORE_TABLES`）；默认 `EXT_PG_BANK_SHARDING_MODE=none` 保持新建 Bank 落在原生共享表（存量持久化路由始终优先），开启 `auto` 模式后采用三层存储模型——原生共享池（`pool 0`）、单向滚动共享池（`pool_0001..N`，每池上限 `pool_max_banks` 个 live Bank）与在线提升的专属分片（`bank_<hex>_*`）。
 
 > **当前状态**：已实现（基于 `PostgresMemories` 子类的按 Bank 分表路由 + `_seams.py` + 运维 CLI + Docker wrapper）。
 
@@ -12,14 +12,12 @@
 
 ```sh
 OMH_ENABLED_EXTENSIONS=pg_bank_sharding
-EXT_PG_BANK_SHARDING_MODE=none      # none | auto | all_new | allowlist
+EXT_PG_BANK_SHARDING_MODE=none      # none | auto
 ```
 
 主要环境变量：
-- `EXT_PG_BANK_SHARDING_MODE`：`none`（默认）、`auto`、`all_new` 或 `allowlist`
+- `EXT_PG_BANK_SHARDING_MODE`：`none`（默认）或 `auto`
 - `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`：`auto` 模式下单个共享池准入的 live Bank 上限（默认 `200`，达上限后零拷贝封口并开辟 `pool_NNNN_*`；设为 `0` 关闭）
-- `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下逗号分隔的租户 Schema 列表
-- `EXT_PG_BANK_SHARDING_DATABASE_URL`：可选独立路由元数据数据库 URL（仅支持静态分流；在线提升与池化滚动扩容须同库）
 
 运维 CLI（启用 `pg_bank_sharding` 时 `docker/omh-bin/hindsight-admin` 会自动桥接以下子命令）：
 - `pg-bank-sharding-admin migrate`：执行核心迁移、扩展迁移以及独立分片与滚动池模板增量同步
@@ -40,7 +38,7 @@ EXT_PG_BANK_SHARDING_MODE=none      # none | auto | all_new | allowlist
 
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用三层滚动池化 + 在线提升，或使用 `allowlist`、`all_new` |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用三层滚动池化 + 在线提升 |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | 单个活跃共享池的 live Bank 上限，达上限封口并开辟 `pool_NNNN`；`0` 关闭滚动池化 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样（覆盖 `pool 0` 与 `pool_NNNN`）；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
@@ -62,6 +60,6 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 
 ### 协调与部署契约
 
-启用池化滚动扩容或开始提升前，必须先将**全部 API 和 Worker 节点**升级并重启到支持 `'pooled'` 与保护机制的版本（滚动发版期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`）；仅靠直查路由无法阻止旧版本进程或安全路由 `'pooled'` 行。数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价普通 DSN，独立路由库仍支持静态分流但不支持在线提升或滚动池化。会话租约要求直连或具有会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
+启用池化滚动扩容或开始提升前，必须先将**全部 API 和 Worker 节点**升级并重启到支持 `'pooled'` 与保护机制的版本（滚动发版期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`）；仅靠直查路由无法阻止旧版本进程或安全路由 `'pooled'` 行。数据与迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库（路由元数据固定存放在同一数据库的 `_omh_pg_bank_sharding` Schema 下）。会话租约要求直连或具有会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
 
 详见 [部署契约](DEPLOYMENT.zh-CN.md) 和 [协调/CDC 设计](DESIGN.zh-CN.md)。

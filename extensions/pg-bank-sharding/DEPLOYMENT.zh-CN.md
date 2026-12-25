@@ -30,14 +30,12 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（已持久化路由始终优先）。设为 `auto` 后采用三层存储模型：原生共享池（`pool 0`）、零拷贝滚动共享池（`pool_NNNN`）与在线提升的专属分片（`bank_<hex>`）；显式 `all_new`、`allowlist` 保留原有新建 Bank 分流行为。 |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（已持久化路由始终优先）。设为 `auto` 后采用三层存储模型：原生共享池（`pool 0`）、零拷贝滚动共享池（`pool_NNNN`）与在线提升的专属分片（`bank_<hex>`）。 |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | `auto` 模式下单个活跃共享池的 live Bank 上限，达上限后不可逆封口并开辟 `pool_NNNN`。设为 `0` 关闭滚动池化（滚动升级期间保持 `0`，待全部副本升级重启后再启用）。 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | `auto` 模式下自动触发在线提升的活跃行阈值（需至少间隔 10 分钟的两次限额采样，覆盖 `pool 0` 与 `pool_NNNN`）；设为 `0` 关闭阈值准入。 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群级并发在线提升/恢复任务槽位上限（所有副本保持一致）。 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 统一容量上限，计入已发布独立分片 + 预留提升 + 活跃/封口滚动池；手动提升/`seal-pool` 告警后可超限，自动滚动池满时回退准入当前活跃池（所有副本保持一致）。 |
-| `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | `allowlist` 模式下逗号分隔的租户 PostgreSQL Schema 列表（例如 `tenant_acme,tenant_beta`）。 |
-| `EXT_PG_BANK_SHARDING_DATABASE_URL` | 未配置（复用主库） | 可选：将 `_omh_pg_bank_sharding.bank_storage_routes` 放到单独指定的 PostgreSQL 实例/库中（仅静态分流；在线提升与滚动池化须同库）。 |
-| `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | 未配置 | 可选：执行 `_omh_pg_bank_sharding` 迁移时的高权限/直连 PostgreSQL URL（取值顺序：`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`）。 |
+| `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | 未配置 | 可选：执行 `_omh_pg_bank_sharding` 迁移时的高权限/直连 PostgreSQL URL（须指向同一数据库；取值顺序：`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`）。 |
 
 ### 推荐配套的 Hindsight 原生参数
 
@@ -81,7 +79,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 与 `voice-memory` 不同，**`pg-bank-sharding` 直接掌管了分表 Bank 记忆数据的物理存放表名（`<prefix>_*`）**，因此**不能**直接把 `pg_bank_sharding` 从 `OMH_ENABLED_EXTENSIONS` 删掉了事：
 
 - 若直接停用扩展，原生 `PostgresMemories` 只会去读写核心共享表（`memory_units` 等）：已分表 Bank 的历史数据会留在 `<prefix>_*` 表里查不到；而且停用期间若继续对这些 Bank 写入，日后重新启用 `pg_bank_sharding` 切回分表路由时还会引发**数据脑裂**。
-- **临时暂停分表（日后可能重新恢复）**：请**保持 `pg_bank_sharding` 处于启用状态**，仅将 `EXT_PG_BANK_SHARDING_MODE` 设为 `none`（存量分表继续正常路由，新建 Bank 落共享表），之后随时改回 `all_new` 或 `allowlist` 即可零脑裂恢复。
+- **临时暂停分表（日后可能重新恢复）**：请**保持 `pg_bank_sharding` 处于启用状态**，仅将 `EXT_PG_BANK_SHARDING_MODE` 设为 `none`（存量分表/池化 Bank 继续正常路由，新建 Bank 落共享表），之后随时改回 `auto` 即可零脑裂恢复。
 - **彻底无损停用/回退步骤**：
   1. 在 `SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded';` 列出所有已分表 Bank；
   2. 在扩展仍开启状态下，逐个执行 `hindsight-admin export-bank --bank <bank_id> --output <path>` 导出归档，随后删除这些分表 Bank（自动 `DROP TABLE` 清理 `<prefix>_*`）；
@@ -110,7 +108,7 @@ Dry-run 展示全部 8 张表的行数和源池关系空间估计，不创建任
 ### 协调与部署契约
 
 - **滚动升级顺序**：启用滚动池化（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`）或开始提升前，必须先将**全部 API 和 Worker 节点**升级并重启到支持 `'pooled'` 与保护机制的版本（滚动升级期间保持 `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0`），防止旧节点将 `'pooled'` 行误路由至原生 `memory_units`。
-- **同库与会话亲和要求**：数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库（独立路由库仅支持静态分流，不支持在线提升或滚动池化）；会话级 advisory 租约要求直连或具备会话亲和性的 PostgreSQL（不支持纯事务级连接池）。
+- **同库与会话亲和要求**：数据与迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库（路由元数据固定存放在同一数据库的 `_omh_pg_bank_sharding` Schema 下）；会话级 advisory 租约要求直连或具备会话亲和性的 PostgreSQL（不支持纯事务级连接池）。
 - **并发切流影响**：长请求或只读流会延后切换而不会被强杀，排他锁获取与发布事务各有 5 秒预算且仅影响目标 Bank；已打开的 `REPEATABLE READ` / `SERIALIZABLE` 快照不支持选路，请使用原生 `READ COMMITTED` 并在新事务重试。底层共享/排他租约与锁序细节见 [设计文档](DESIGN.zh-CN.md#在线提升与故障恢复)。
 
 ### 在线提升的 PostgreSQL 调优

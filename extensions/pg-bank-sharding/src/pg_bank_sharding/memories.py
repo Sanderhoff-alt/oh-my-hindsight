@@ -10,6 +10,7 @@ from contextvars import ContextVar
 import functools
 import inspect
 import logging
+import os
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -21,6 +22,7 @@ from hindsight_api.engine.db.ops_postgresql import PostgreSQLOps
 from hindsight_api.engine.db.postgresql import PostgreSQLBackend
 from hindsight_api.engine.db_utils import acquire_with_retry
 from hindsight_api.engine.memories import raise_if_bank_gone
+from hindsight_api.db_url import to_libpq_url
 from hindsight_api.engine.memories.base import (
     BankContentCounts,
     MemoryLocation,
@@ -71,7 +73,7 @@ from pg_bank_sharding.router import (
 
 from pg_bank_sharding.coordination import (
     ADMISSION, BUCKET, FENCE, OWNER, Frame, Lease, SharedFenceMux, active_lease, operation_frame,
-    session_lock, transaction_fence, database_identity,
+    session_lock, transaction_fence,
 )
 from pg_bank_sharding.ddl import _advisory_key
 
@@ -306,10 +308,8 @@ class ShardedPostgresMemories(PostgresMemories):
         self._fence_mux = SharedFenceMux(self._resolve_coord_dsn)
         self._promotion_task: asyncio.Task | None = None
         self._promotion_stopping = False
-        self._route_pool: asyncpg.Pool | None = None
         self._init_lock: asyncio.Lock | None = None
         self._route_schema_ready = False
-        self._warned_separate_route_db_pool = False
         self._route_epoch = 0
         self._conn_route_memo: WeakKeyDictionary[
             DatabaseConnection, tuple[int, dict[tuple[str, str], BankRoute | None]]
@@ -398,30 +398,8 @@ class ShardedPostgresMemories(PostgresMemories):
             self._owns_core_backend = True
             return backend
 
-    async def _ensure_route_pool(self) -> asyncpg.Pool | None:
-        route_url = self._sharding_config.database_url
-        if not route_url:
-            return None
-        core_url = self._resolve_core_db_url()
-        if core_url and not core_url.startswith("pg0") and database_identity(route_url) == database_identity(core_url):
-            return None
-        if _pool_is_live(self._route_pool):
-            return self._route_pool
-        self._route_pool = None
-        async with self._get_lock():
-            if self._route_pool is None:
-                self._route_pool = await asyncpg.create_pool(
-                    await resolve_database_url(route_url), min_size=1, max_size=4
-                )
-            return self._route_pool
-
     @asynccontextmanager
     async def _acquire_route_conn(self, conn_or_pool: Any | None = None, *, unwrap: bool = True) -> AsyncIterator[Any]:
-        route_pool = await self._ensure_route_pool()
-        if route_pool is not None:
-            async with route_pool.acquire() as rconn:
-                yield rconn
-            return
         if conn_or_pool is not None and hasattr(conn_or_pool, "fetchrow"):
             yield _unwrap_conn(conn_or_pool) if unwrap else conn_or_pool
             return
@@ -444,15 +422,21 @@ class ShardedPostgresMemories(PostgresMemories):
     async def _ensure_route_table_ready(self) -> None:
         if self._route_schema_ready:
             return
-        route_db_url = self._sharding_config.database_url or self._resolve_core_db_url()
-        if route_db_url and route_db_url.startswith(("postgres://", "postgresql://")):
-            await run_extension_migrations(
-                MANIFEST.id,
-                version_locations=MIGRATIONS_VERSIONS_DIR,
-                schema=MANIFEST.migration_schema,
-                database_url=route_db_url,
-            )
-            self._route_schema_ready = True
+        mig_url = (
+            os.environ.get("EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL", "").strip()
+            or os.environ.get("HINDSIGHT_API_MIGRATION_DATABASE_URL", "").strip()
+            or self._resolve_core_db_url()
+        )
+        if mig_url:
+            normalized = to_libpq_url(mig_url)
+            if normalized.startswith(("postgres://", "postgresql://")):
+                await run_extension_migrations(
+                    MANIFEST.id,
+                    version_locations=MIGRATIONS_VERSIONS_DIR,
+                    schema=MANIFEST.migration_schema,
+                    migration_database_url=normalized,
+                )
+                self._route_schema_ready = True
 
     async def _resolve_route(
         self,
@@ -728,12 +712,6 @@ class ShardedPostgresMemories(PostgresMemories):
         self._route_epoch += 1
         self._conn_route_memo.clear()
         self._route_store.close()
-        if self._route_pool is not None:
-            try:
-                await self._route_pool.close()
-            except Exception:
-                pass
-            self._route_pool = None
         if self._owns_core_backend and self._core_backend is not None:
             try:
                 await self._core_backend.shutdown()
@@ -871,33 +849,21 @@ class ShardedPostgresMemories(PostgresMemories):
 
         async with acquire_with_retry(backend) as core_conn:
             raw_core = _unwrap_conn(core_conn)
-            async with self._acquire_route_conn(raw_core) as rconn:
-                existing, is_deleted = await self._route_store.get_route_or_tombstone(rconn, tenant_schema, bank_id)
-                if existing is not None:
-                    route = existing
+            existing, is_deleted = await self._route_store.get_route_or_tombstone(raw_core, tenant_schema, bank_id)
+            if existing is not None:
+                route = existing
+            else:
+                in_core = False if is_deleted else await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
+                if not in_core and self._sharding_config.should_use_pooled_rollover():
+                    route = await self._admit_into_active_pool(raw_core, tenant_schema, bank_id)
                 else:
-                    in_core = False if is_deleted else await self._bank_exists_in_core(raw_core, tenant_schema, bank_id)
-                    if not in_core and self._sharding_config.should_use_pooled_rollover():
-                        if rconn is not raw_core:
-                            if not self._warned_separate_route_db_pool:
-                                self._warned_separate_route_db_pool = True
-                                logger.warning(
-                                    "Pooled rollover requires routing metadata in the same PostgreSQL database "
-                                    "as core data; falling back to 'shared' route for new banks."
-                                )
-                            route = await self._route_store._insert_shared_route(rconn, tenant_schema, bank_id)
-                        else:
-                            route = await self._admit_into_active_pool(raw_core, tenant_schema, bank_id)
-                    else:
-                        route = await self._route_store.ensure_route(
-                            rconn, tenant_schema, bank_id, in_core_banks=in_core, core_conn=raw_core
-                        )
-                self._route_epoch += 1
-                frame = operation_frame.get()
-                if frame and frame.store is self and frame.live:
-                    lease = frame.leases.get((tenant_schema,bank_id))
-                    if lease and lease.live:
-                        lease.route = route
+                    route = await self._route_store.ensure_route(raw_core, tenant_schema, bank_id)
+            self._route_epoch += 1
+            frame = operation_frame.get()
+            if frame and frame.store is self and frame.live:
+                lease = frame.leases.get((tenant_schema,bank_id))
+                if lease and lease.live:
+                    lease.route = route
 
             if not route.is_dedicated:
                 return

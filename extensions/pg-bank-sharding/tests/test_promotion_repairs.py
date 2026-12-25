@@ -301,26 +301,20 @@ async def test_concurrent_automatic_capacity_reservation_and_slot_release(pg_db_
                 assert not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname LIKE 'bank_%_memory_units')")
 
 
-async def test_separate_routing_and_migration_urls_reject_before_artifacts(pg_db_url, pg_server_url, monkeypatch):
+async def test_separate_migration_urls_reject_before_artifacts(pg_db_url, pg_server_url, monkeypatch):
     from sqlalchemy.engine import make_url
     from conftest import temp_db
     await setup(pg_db_url, monkeypatch)
     async with managed_engine(pg_db_url, mode='none'):
         store = get_memories()
         await stop_worker(store)
-        original = store._sharding_config
         with temp_db(pg_server_url, prefix='omh26_other') as other:
-            store._sharding_config = replace(original, database_url=other)
-            with pytest.raises(ValueError, match='same database'):
-                await Promotion(store).run('missing')
-            store._sharding_config = original
             for variable in ('EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL', 'HINDSIGHT_API_MIGRATION_DATABASE_URL'):
                 monkeypatch.setenv(variable, other)
                 with pytest.raises(ValueError, match='same database'):
                     await Promotion(store).run('missing')
                 monkeypatch.delenv(variable)
         equivalent = make_url(pg_db_url).update_query_dict({'application_name': 'omh26'}).render_as_string(hide_password=False)
-        store._sharding_config = replace(original, database_url=equivalent)
         monkeypatch.setenv('EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL', equivalent)
         assert await Promotion(store).validate()
         async with pg_conn(pg_db_url) as conn:

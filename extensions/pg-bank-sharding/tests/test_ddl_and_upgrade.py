@@ -8,7 +8,15 @@ from types import SimpleNamespace
 
 import asyncpg
 import pytest
-from _omh_sharding_conftest import SqlSpyConn, col_names, migrate_core_and_ext, pg_conn, route_store, temp_db
+from _omh_sharding_conftest import (
+    SqlSpyConn,
+    allocate_sharded_route,
+    col_names,
+    migrate_core_and_ext,
+    pg_conn,
+    route_store,
+    temp_db,
+)
 from hindsight_api.config import HindsightConfig, clear_config_cache
 from hindsight_api.engine.retain.types import embedding_to_pgvector
 from hindsight_api.migrations import run_migrations_for_schemas
@@ -53,9 +61,9 @@ def test_safe_prefixed_ident_respects_63_byte_limit() -> None:
 
 async def test_provision_concurrency_fks_cascade_and_drop(pg_db_url: str) -> None:
     await migrate_core_and_ext(pg_db_url, dim=384, store_owned=True)
-    with route_store("all_new") as store:
+    with route_store("none") as store:
         async with pg_conn(pg_db_url) as conn1, pg_conn(pg_db_url) as conn2:
-            route = await store.ensure_route(conn1, "public", "bank_ddl_1")
+            route = await allocate_sharded_route(conn1, store, "public", "bank_ddl_1")
             assert route.is_sharded and route.table_prefix is not None
             prefix = route.table_prefix
 
@@ -128,25 +136,27 @@ async def test_provision_concurrency_fks_cascade_and_drop(pg_db_url: str) -> Non
 
 
 async def test_non_default_embedding_dimension_and_template_diff_upgrade(
-    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
+    pg_db_url: str,
 ) -> None:
     await asyncio.to_thread(
         run_migrations_for_schemas, pg_db_url, ["public"], embedding_dimension=768, vector_extension="pgvector", store_owned_memories=True
     )
     assert await _async_dim(pg_db_url, "public", "memory_units") == 384
 
-    ctx = SimpleNamespace(_memory_engine=SimpleNamespace(db_url=pg_db_url, embeddings=SimpleNamespace(dimension=768)))
-    monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", pg_db_url)
+    ctx = SimpleNamespace(
+        database_url=pg_db_url,
+        _memory_engine=SimpleNamespace(db_url=pg_db_url, embeddings=SimpleNamespace(dimension=768)),
+    )
     await run_migrations_and_sync(ctx, MANIFEST)
     assert await _async_dim(pg_db_url, "public", "memory_units") == 768
 
-    with route_store("all_new") as store:
+    with route_store("none") as store:
         async with pg_conn(pg_db_url) as conn:
             assert await conn.fetchval(
                 "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'mental_models' AND indexname LIKE 'idx_mental_models_embedding_%'"
             ) == 1
 
-            route = await store.ensure_route(conn, "public", "bank_768")
+            route = await allocate_sharded_route(conn, store, "public", "bank_768")
             await provision_bank_tables(conn, route, embedding_dimension=768, vector_extension="pgvector")
             assert await get_column_vector_dimension(conn, "public", f"{route.table_prefix}_memory_units") == 768
             assert await reconcile_schema_templates_and_shards(conn, schemas=["public"], embedding_dimension=768, vector_extension="pgvector") == 1
@@ -165,7 +175,7 @@ async def test_non_default_embedding_dimension_and_template_diff_upgrade(
                 shard_doc, idx_name,
             )
 
-            unprovisioned = await store.ensure_route(conn, "public", "unprovisioned_bank")
+            unprovisioned = await allocate_sharded_route(conn, store, "public", "unprovisioned_bank")
             assert await sync_route_tables_and_revision(conn, unprovisioned, "test_rev_next", concurrently=True) is False
             assert await conn.fetchval(
                 f"SELECT synced_core_revision FROM {ROUTES_TABLE} WHERE tenant_schema = 'public' AND bank_id = 'unprovisioned_bank'"
@@ -197,10 +207,10 @@ async def test_non_default_embedding_dimension_and_template_diff_upgrade(
             ) == 1
 
 
-async def test_run_migrations_and_sync_with_separate_routing_db_and_tenant_ext(
+async def test_run_migrations_and_sync_ignores_removed_route_db_env_and_supports_tenant_ext(
     pg_server_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with temp_db(pg_server_url, "omh_core") as core_db_url, temp_db(pg_server_url, "omh_route") as route_db_url:
+    with temp_db(pg_server_url, "omh_core") as core_db_url, temp_db(pg_server_url, "omh_other") as other_db_url:
         await asyncio.to_thread(
             run_migrations_for_schemas, core_db_url, ["tenant_mt"], embedding_dimension=768, vector_extension="pgvector", store_owned_memories=True
         )
@@ -213,12 +223,16 @@ async def test_run_migrations_and_sync_with_separate_routing_db_and_tenant_ext(
                 db_url=core_db_url, embeddings=SimpleNamespace(dimension=768), tenant_extension=SimpleNamespace(list_tenants=_list_tenants)
             )
         )
-        monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", route_db_url)
+        monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", other_db_url)
         await run_migrations_and_sync(ctx, MANIFEST)
 
         assert await _async_dim(core_db_url, "tenant_mt", "memory_units") == 768
-        async with pg_conn(route_db_url) as route_conn:
-            assert await route_conn.fetchval(
+        async with pg_conn(core_db_url) as core_conn, pg_conn(other_db_url) as other_conn:
+            assert await core_conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = '_omh_pg_bank_sharding' AND table_name = 'bank_storage_routes')"
+            )
+            assert not await other_conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
                 "WHERE table_schema = '_omh_pg_bank_sharding' AND table_name = 'bank_storage_routes')"
             )
@@ -249,9 +263,9 @@ async def test_provision_drops_reembed_artifacts_and_reconcile_restores_shared_v
         assert "embedding_next" in await col_names(conn, "bank_reembed1_memory_units")
         await conn.execute('ALTER TABLE "public"."bank_reembed1_memory_units" DROP COLUMN embedding_next')
 
-        with route_store("all_new") as populated_router:
-            pop_route = await populated_router.ensure_route(conn, "public", "populated-384-bank")
-            empty_route = await populated_router.ensure_route(conn, "public", "empty-384-bank")
+        with route_store("none") as populated_router:
+            pop_route = await allocate_sharded_route(conn, populated_router, "public", "populated-384-bank")
+            empty_route = await allocate_sharded_route(conn, populated_router, "public", "empty-384-bank")
         await provision_bank_tables(conn, pop_route, embedding_dimension=384)
         await provision_bank_tables(conn, empty_route, embedding_dimension=384)
         await conn.execute(
@@ -323,10 +337,10 @@ async def test_shard_text_search_extension_reconcile_parity(
         assert _infer_text_search_extension(col, am, is_pg_search=is_pg_search) == expected
 
     await migrate_core_and_ext(pg_db_url, dim=384)
-    with route_store("all_new") as store:
+    with route_store("none") as store:
         async with pg_conn(pg_db_url) as conn:
-            empty_route = await store.ensure_route(conn, "public", "fts-empty-bank")
-            pop_route = await store.ensure_route(conn, "public", "fts-pop-bank")
+            empty_route = await allocate_sharded_route(conn, store, "public", "fts-empty-bank")
+            pop_route = await allocate_sharded_route(conn, store, "public", "fts-pop-bank")
             assert empty_route.table_prefix and pop_route.table_prefix
             await provision_bank_tables(conn, empty_route, embedding_dimension=384)
             await provision_bank_tables(conn, pop_route, embedding_dimension=384)
@@ -370,7 +384,7 @@ async def test_shard_text_search_extension_reconcile_parity(
                 "VALUES ($1, 'fts-pop-bank', 'important memory', 'world')",
                 uuid.uuid4(),
             )
-            sibling_empty = await store.ensure_route(conn, "public", "fts-a-empty-sibling")
+            sibling_empty = await allocate_sharded_route(conn, store, "public", "fts-a-empty-sibling")
             assert sibling_empty.table_prefix is not None
             await provision_bank_tables(conn, sibling_empty, embedding_dimension=384)
             for bad_ext in ("pg_search", "vchord"):
@@ -404,11 +418,11 @@ async def test_scann_deferred_index_stays_off_write_path_and_reconciles_concurre
     pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await migrate_core_and_ext(pg_db_url, dim=384)
-    with route_store("all_new") as store:
+    with route_store("none") as store:
         try:
             async with pg_conn(pg_db_url) as conn:
-                route = await store.ensure_route(conn, "public", "scann-bank-1")
-                route2 = await store.ensure_route(conn, "public", "scann-bank-2")
+                route = await allocate_sharded_route(conn, store, "public", "scann-bank-1")
+                route2 = await allocate_sharded_route(conn, store, "public", "scann-bank-2")
                 assert route.table_prefix and route2.table_prefix
 
                 async def _fake_detect(*_a, **_kw) -> str:
