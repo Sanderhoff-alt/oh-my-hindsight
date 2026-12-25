@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内管理 8 张核心数据面表（`STORE_TABLES`）；默认 `auto` 模式采用三层存储模型——原生共享池（`pool 0`）、单向滚动共享池（`pool_0001..N`，每池上限 `pool_max_banks` 个 live Bank）与在线提升的专属分片（`bank_<hex>_*`），同时保留显式静态分流模式。
+面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内管理 8 张核心数据面表（`STORE_TABLES`）；默认 `EXT_PG_BANK_SHARDING_MODE=none` 保持新建 Bank 落在原生共享表（存量持久化路由始终优先），开启 `auto` 模式后采用三层存储模型——原生共享池（`pool 0`）、单向滚动共享池（`pool_0001..N`，每池上限 `pool_max_banks` 个 live Bank）与在线提升的专属分片（`bank_<hex>_*`），同时保留显式静态分流模式（`all_new`、`allowlist`）。
 
 > **当前状态**：已实现（基于 `PostgresMemories` 子类的按 Bank 分表路由 + `_seams.py` + 运维 CLI + Docker wrapper）。
 
@@ -12,11 +12,11 @@
 
 ```sh
 OMH_ENABLED_EXTENSIONS=pg_bank_sharding
-EXT_PG_BANK_SHARDING_MODE=auto      # auto | none | all_new | allowlist
+EXT_PG_BANK_SHARDING_MODE=none      # none | auto | all_new | allowlist
 ```
 
 主要环境变量：
-- `EXT_PG_BANK_SHARDING_MODE`：`auto`（默认）、`none`、`all_new` 或 `allowlist`
+- `EXT_PG_BANK_SHARDING_MODE`：`none`（默认）、`auto`、`all_new` 或 `allowlist`
 - `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`：`auto` 模式下单个共享池准入的 live Bank 上限（默认 `200`，达上限后零拷贝封口并开辟 `pool_NNNN_*`；设为 `0` 关闭）
 - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下逗号分隔的租户 Schema 列表
 - `EXT_PG_BANK_SHARDING_DATABASE_URL`：可选独立路由元数据数据库 URL（仅支持静态分流；在线提升与池化滚动扩容须同库）
@@ -36,11 +36,11 @@ EXT_PG_BANK_SHARDING_MODE=auto      # auto | none | all_new | allowlist
 
 ## 在线提升与故障恢复
 
-默认 `auto` 同时提供两个正交上限：**宽度上限**（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`，满后零拷贝封口并开辟 `pool_NNNN_*`）与**深度上限**（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`，将 `pool 0` 或 `pool_NNNN` 中的大 Bank 在线提升至专属 `bank_<hex>_*` 分片）。设置 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行在所属池表上使用局部 HNSW，达到 50 万行后提升至专属表和整表 HNSW。
+启用 `EXT_PG_BANK_SHARDING_MODE=auto` 后，同时提供两个正交上限：**宽度上限**（`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`，默认 `200`，满后零拷贝封口并开辟 `pool_NNNN_*`）与**深度上限**（`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`，默认 `500000`，将 `pool 0` 或 `pool_NNNN` 中的大 Bank 在线提升至专属 `bank_<hex>_*` 分片）。设置 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` 后，活跃 `memory_units` 小于 1 万行使用 B-tree 过滤和精确 top-N 距离排序，1 万至 50 万行在所属池表上使用局部 HNSW，达到 50 万行后提升至专属表和整表 HNSW。
 
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | 三层滚动池化 + 在线提升；保留显式 `none`、`allowlist`、`all_new` |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用三层滚动池化 + 在线提升，或使用 `allowlist`、`all_new` |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | 单个活跃共享池的 live Bank 上限，达上限封口并开辟 `pool_NNNN`；`0` 关闭滚动池化 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样（覆盖 `pool 0` 与 `pool_NNNN`）；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |

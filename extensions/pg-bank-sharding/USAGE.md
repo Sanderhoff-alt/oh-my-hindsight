@@ -8,7 +8,7 @@ Guide for application developers, SDK consumers, and Control Plane Web UI users 
 
 - **100% API, SDK, and Web UI Transparent**: `pg-bank-sharding` runs entirely behind Hindsight's `MemoriesExtension` seam (`has_ui = False`). It adds **zero new HTTP routes**, requires **zero SDK or payload changes**, and requires **zero Control Plane UI changes**.
 - **Existing Banks Start Shared**: Banks created before activation start on shared core tables with zero downtime.
-- **Automatic Three-Tier Scaling (Default `auto`)**: Small banks share pools (rolling over zero-copy to `pool_NNNN` when full), and large banks promote online to dedicated `<prefix>_*` shards transparently; under explicit `all_new` or `allowlist`, new banks start directly on dedicated shards.
+- **Automatic Three-Tier Scaling (`EXT_PG_BANK_SHARDING_MODE=auto`; default is `none`)**: By default (`none`), new banks stay on native shared tables while existing routes remain authoritative. Under `auto`, small banks share pools (rolling over zero-copy to `pool_NNNN` when full), and large banks promote online to dedicated `<prefix>_*` shards transparently; under explicit `all_new` or `allowlist`, new banks start directly on dedicated shards.
 
 ## 2. Backend HTTP API & SDK Behavior
 

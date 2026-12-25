@@ -32,7 +32,7 @@ ENV_TENANT_ALLOWLIST = "EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST"
 ENV_DATABASE_URL = "EXT_PG_BANK_SHARDING_DATABASE_URL"
 ENV_POOL_MAX_BANKS = "EXT_PG_BANK_SHARDING_POOL_MAX_BANKS"
 
-DEFAULT_MODE: Literal["auto", "none", "all_new", "allowlist"] = "auto"
+DEFAULT_MODE: Literal["auto", "none", "all_new", "allowlist"] = "none"
 DEFAULT_POOL_MAX_BANKS = 200
 _KNOWN_BACKEND_MAX_ENTRIES = 4096
 _VALID_MODES = frozenset({"auto", "none", "all_new", "allowlist"})

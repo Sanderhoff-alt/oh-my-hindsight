@@ -30,7 +30,7 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `auto` | `auto` scales across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). Explicit `all_new`, `none`, and `allowlist` retain their new-bank routing behavior; durable routes remain authoritative. |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes. `auto` scales across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). Explicit `all_new` and `allowlist` retain their new-bank routing behavior; durable routes remain authoritative. |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Maximum live memory banks per active shared pool in `auto` mode before irreversibly sealing it and opening `pool_NNNN`. Set `0` to disable pooled rollover (keep during rolling upgrades until all replicas run `pooled`-aware binaries). |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Active-row threshold for automatic online promotion in `auto` mode (two capped samples at least 10 minutes apart, covering `pool 0` and `pool_NNNN`); `0` disables threshold admission. |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster-wide concurrency cap for online promotion and recovery slots (keep identical across replicas). |
@@ -90,7 +90,7 @@ Unlike read-side/parser extensions, **`pg-bank-sharding` owns the storage locati
 
 ## 6. Online Promotion & Recovery
 
-Default `auto` combines width capping (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`, default `200`, sealing the active shared pool and rolling over to empty `pool_NNNN_*` tables with zero copy) and depth capping (`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`, default `500000`, promoting elephant banks online from `pool 0` or `pool_NNNN` to dedicated `bank_<hex>_*` shards). Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` is set; 10k–500k use per-bank partial HNSW on their pool table; at 500k the extension promotes to dedicated full-table HNSW (see Section 2 for all variable defaults).
+When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, it combines width capping (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS`, default `200`, sealing the active shared pool and rolling over to empty `pool_NNNN_*` tables with zero copy) and depth capping (`EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS`, default `500000`, promoting elephant banks online from `pool 0` or `pool_NNNN` to dedicated `bank_<hex>_*` shards). Active `memory_units` below 10k use exact B-tree filtering/top-N distance sorting when `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS=10000` is set; 10k–500k use per-bank partial HNSW on their pool table; at 500k the extension promotes to dedicated full-table HNSW (see Section 2 for all variable defaults).
 
 ```sh
 pg-bank-sharding-admin promote-bank customer-a --schema public --dry-run
