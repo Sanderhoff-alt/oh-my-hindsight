@@ -19,7 +19,6 @@ from conftest import (
     migrate_core_and_ext,
     pg_conn,
     setup_sharding_db,
-    temp_db,
 )
 from hindsight_api._vector_index import index_using_clause
 from hindsight_api.config import HindsightConfig, clear_config_cache
@@ -129,12 +128,12 @@ async def _full_vector_index_names_on_table(conn: asyncpg.Connection, schema: st
 
 
 # ---------------------------------------------------------------------------
-# Category 1: Config, 0004 upgrade/downgrade round-trip, pool_max_banks=0, separate DB fallback
+# Category 1: Config, 0004 upgrade/downgrade round-trip, pool_max_banks=0
 # ---------------------------------------------------------------------------
 
 
-async def test_cat1_migration_0004_roundtrip_zero_regression_and_separate_db(
-    pg_db_url: str, pg_server_url: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_cat1_migration_0004_roundtrip_and_zero_regression(
+    pg_db_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 0004 upgrade -> verify constraints/indexes -> downgrade to 0003 -> re-upgrade to head
     await run_extension_migrations(
@@ -190,26 +189,6 @@ async def test_cat1_migration_0004_roundtrip_zero_regression_and_separate_db(
         backends = await conn.fetch(f"SELECT backend, table_prefix FROM {ROUTES_TABLE}")
         assert backends and all(r["backend"] == "shared" and r["table_prefix"] is None for r in backends)
         assert await conn.fetchval(f"SELECT COUNT(*) FROM {BUCKETS_TABLE}") == 0
-
-    # Separate routing DB logs warning once and falls back to 'shared'
-    with temp_db(pg_server_url, prefix="omh_routes_sep") as route_db_url:
-        await run_extension_migrations(
-            MANIFEST.id,
-            version_locations=MIGRATIONS_VERSIONS_DIR,
-            schema=MANIFEST.migration_schema,
-            database_url=route_db_url,
-        )
-        monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
-        monkeypatch.setenv("EXT_PG_BANK_SHARDING_DATABASE_URL", route_db_url)
-        with caplog.at_level("WARNING", logger="pg_bank_sharding.memories"):
-            async with managed_engine(pg_db_url, mode="auto") as mem:
-                rc = RequestContext(internal=True)
-                await mem.retain_batch_async("sep-1", [{"content": "hello 1"}], request_context=rc)
-                await mem.retain_batch_async("sep-2", [{"content": "hello 2"}], request_context=rc)
-        assert any("same PostgreSQL database" in rec.message for rec in caplog.records)
-        async with pg_conn(route_db_url) as rconn:
-            rows = await rconn.fetch(f"SELECT bank_id, backend FROM {ROUTES_TABLE} WHERE bank_id LIKE 'sep-%'")
-            assert {r["bank_id"]: r["backend"] for r in rows} == {"sep-1": "shared", "sep-2": "shared"}
 
 
 # ---------------------------------------------------------------------------

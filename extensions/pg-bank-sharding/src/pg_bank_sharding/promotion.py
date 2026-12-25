@@ -202,10 +202,12 @@ class Promotion:
         if not core:
             raise ValueError('Online promotion requires a resolved PostgreSQL data URL')
         core = await resolve_database_url(core)
-        for route in (self.config.database_url, os.getenv('EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL'),
-                      os.getenv('HINDSIGHT_API_MIGRATION_DATABASE_URL')):
+        for route in (
+            os.getenv('EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL'),
+            os.getenv('HINDSIGHT_API_MIGRATION_DATABASE_URL'),
+        ):
             if route and database_identity(await resolve_database_url(route)) != database_identity(core):
-                raise ValueError('Online promotion requires data, routing and migration connections in the same database')
+                raise ValueError('Online promotion requires data and migration connections in the same database')
         return core
 
     async def state(self, conn: Any) -> Any:

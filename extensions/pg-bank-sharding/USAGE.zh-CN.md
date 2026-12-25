@@ -8,7 +8,7 @@
 
 - **对 API、SDK 和网页端完全透明**：`pg-bank-sharding` 工作在后端存储路由层（`has_ui = False`），**不新增任何 HTTP 接口**，**不需要改任何客户端代码或 SDK**，也**不增加任何前端配置步骤**。
 - **存量 Bank 零影响**：开启扩展前已经存在的 Bank 会保持留在共享表（`backend = 'shared'`），无需迁移也不停服。
-- **自动三层弹性扩展（`EXT_PG_BANK_SHARDING_MODE=auto`，默认为 `none`）**：默认 `none` 保持新建 Bank 落在原生共享表（存量持久化路由继续生效）；开启 `auto` 后，小 Bank 留在共享池（满池后零拷贝滚动开启新池 `pool_NNNN`），大 Bank 跨越阈值后在线无感提升至专属独立分片（`bank_<hex>_*`）；显式 `all_new` / `allowlist` 策略下新建 Bank 直接落专属分片。
+- **自动三层弹性扩展（`EXT_PG_BANK_SHARDING_MODE=auto`，默认为 `none`）**：默认 `none` 保持新建 Bank 落在原生共享表（存量持久化路由继续生效）；开启 `auto` 后，小 Bank 留在共享池（满池后零拷贝滚动开启新池 `pool_NNNN`），大 Bank 跨越阈值后在线无感提升至专属独立分片（`bank_<hex>_*`）。
 
 ## 2. 后端 HTTP API 与 SDK 使用表现
 

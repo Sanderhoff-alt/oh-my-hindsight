@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 import logging
+import os
 from typing import Any
 
 import asyncpg
@@ -20,7 +21,7 @@ from hindsight_api.db_url import to_libpq_url
 from hindsight_api.extensions import TenantExtension, load_extension
 from hindsight_api.pg0 import resolve_database_url
 from hindsight_api.schema_context import _current_schema
-from hindsight_ext_composite.migrations import resolve_extension_database_url, run_extension_migrations
+from hindsight_ext_composite.migrations import run_extension_migrations
 
 from pg_bank_sharding._vector_indexes import reconcile_table_bank_vector_indexes
 from pg_bank_sharding.ddl import (
@@ -727,17 +728,6 @@ async def run_migrations_and_sync(context: Any | None, manifest: Any | None = No
     pkg_id = target_manifest.id
     schema = target_manifest.migration_schema or "_omh_pg_bank_sharding"
 
-    await run_extension_migrations(
-        pkg_id,
-        version_locations=MIGRATIONS_VERSIONS_DIR,
-        schema=schema,
-        context=context,
-    )
-
-    cfg = ShardingConfig.from_env()
-    route_raw_url = cfg.database_url or resolve_extension_database_url(pkg_id, context=context)
-    route_libpq = to_libpq_url(await resolve_database_url(route_raw_url))
-
     engine = getattr(context, "_memory_engine", None) if context is not None else None
     if context is not None:
         from hindsight_api.engine.memories import get_memories
@@ -750,21 +740,31 @@ async def run_migrations_and_sync(context: Any | None, manifest: Any | None = No
             if callable(set_ctx := getattr(active_store, "set_context", None)):
                 set_ctx(context)
 
-    core_raw_url = resolve_core_database_url(context=context, engine=engine, include_migration_url=True) or route_raw_url
-    core_libpq = to_libpq_url(await resolve_database_url(core_raw_url))
+    core_raw_url = resolve_core_database_url(context=context, engine=engine, include_migration_url=True)
+    ext_mig_raw = os.environ.get("EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL", "").strip()
+    mig_raw_url = ext_mig_raw or core_raw_url
+    if not mig_raw_url:
+        raise ValueError("No PostgreSQL database URL resolved for pg_bank_sharding migrations")
+    mig_libpq = to_libpq_url(await resolve_database_url(mig_raw_url))
+    core_libpq = to_libpq_url(await resolve_database_url(core_raw_url)) if core_raw_url else mig_libpq
+
+    await run_extension_migrations(
+        pkg_id,
+        version_locations=MIGRATIONS_VERSIONS_DIR,
+        schema=schema,
+        migration_database_url=mig_libpq,
+        context=context,
+    )
 
     embeddings = getattr(engine, "embeddings", None)
     data_conn = await asyncpg.connect(core_libpq)
-    route_conn = data_conn if route_libpq == core_libpq else await asyncpg.connect(route_libpq)
     try:
         await reconcile_schema_templates_and_shards(
             data_conn,
-            route_conn=route_conn,
+            route_conn=data_conn,
             embedding_dimension=getattr(embeddings, "dimension", None),
             tenant_extension=getattr(engine, "tenant_extension", None),
             context=context,
         )
     finally:
-        if route_conn is not data_conn:
-            await route_conn.close()
         await data_conn.close()

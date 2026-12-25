@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import secrets
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -28,15 +27,12 @@ ROUTES_TABLE = f"{ROUTES_SCHEMA}.bank_storage_routes"
 BUCKETS_TABLE = f"{ROUTES_SCHEMA}.storage_buckets"
 
 ENV_MODE = "EXT_PG_BANK_SHARDING_MODE"
-ENV_TENANT_ALLOWLIST = "EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST"
-ENV_DATABASE_URL = "EXT_PG_BANK_SHARDING_DATABASE_URL"
 ENV_POOL_MAX_BANKS = "EXT_PG_BANK_SHARDING_POOL_MAX_BANKS"
 
-DEFAULT_MODE: Literal["auto", "none", "all_new", "allowlist"] = "none"
+DEFAULT_MODE: Literal["auto", "none"] = "none"
 DEFAULT_POOL_MAX_BANKS = 200
 _KNOWN_BACKEND_MAX_ENTRIES = 4096
-_VALID_MODES = frozenset({"auto", "none", "all_new", "allowlist"})
-_MAX_PREFIX_ATTEMPTS = 32
+_VALID_MODES = frozenset({"auto", "none"})
 BackendKind = Literal["shared", "pooled", "sharded"]
 
 
@@ -119,7 +115,7 @@ def resolve_core_database_url(
     db_env = os.environ.get("HINDSIGHT_API_DATABASE_URL", "").strip()
     ctx_urls = (getattr(context, "database_url", None), getattr(context, "_database_url", None))
     primary = (
-        (db_env, getattr(engine, "db_url", None), *ctx_urls)
+        (db_env, getattr(engine, "db_url", None), *extra_urls, *ctx_urls)
         if include_migration_url
         else (getattr(engine, "db_url", None), *extra_urls, *ctx_urls, db_env)
     )
@@ -174,11 +170,9 @@ def make_table_resolver(tenant_schema: str, table_prefix: str | None) -> Callabl
 
 @dataclass(frozen=True, slots=True)
 class ShardingConfig:
-    """Configuration controlling new-bank shard assignment, pooled rollover, and online promotion."""
+    """Configuration controlling pooled rollover and online promotion."""
 
-    mode: Literal["auto", "none", "all_new", "allowlist"] = DEFAULT_MODE
-    tenant_allowlist: frozenset[str] = frozenset()
-    database_url: str | None = None
+    mode: Literal["auto", "none"] = DEFAULT_MODE
     promote_min_rows: int = 500000
     max_concurrent_migrations: int = 1
     max_sharded_banks: int = 2000
@@ -198,21 +192,13 @@ class ShardingConfig:
         raw_mode = (env.get(ENV_MODE) or DEFAULT_MODE).strip().lower()
         if raw_mode not in _VALID_MODES:
             raise ValueError(f"Invalid {ENV_MODE}={raw_mode!r}; expected one of {sorted(_VALID_MODES)}")
-        allowlist = frozenset(s for item in env.get(ENV_TENANT_ALLOWLIST, "").split(",") if (s := item.strip()))
         return cls(
-            mode=cast(Literal["auto", "none", "all_new", "allowlist"], raw_mode),
-            tenant_allowlist=allowlist,
-            database_url=(env.get(ENV_DATABASE_URL) or "").strip() or None,
+            mode=cast(Literal["auto", "none"], raw_mode),
             promote_min_rows=int(env.get("EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS", "500000")),
             max_concurrent_migrations=int(env.get("EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS", "1")),
             max_sharded_banks=int(env.get("EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS", "2000")),
             pool_max_banks=int(env.get(ENV_POOL_MAX_BANKS, str(DEFAULT_POOL_MAX_BANKS))),
         )
-
-    def should_shard_new_bank(self, tenant_schema: str) -> bool:
-        if self.mode in {"none", "auto"}:
-            return False
-        return True if self.mode == "all_new" else tenant_schema in self.tenant_allowlist
 
     def should_use_pooled_rollover(self) -> bool:
         return self.mode == "auto" and self.pool_max_banks > 0
@@ -663,37 +649,12 @@ class RouteStore:
         conn: Any,
         tenant_schema: str,
         bank_id: str,
-        *,
-        in_core_banks: bool | None = None,
-        core_conn: Any | None = None,
     ) -> BankRoute:
-        """Resolve or atomically persist the immutable route for ``(tenant_schema, bank_id)``."""
-        existing, is_deleted = await self.get_route_or_tombstone(conn, tenant_schema, bank_id)
+        """Resolve or atomically persist a ``'shared'`` route for ``(tenant_schema, bank_id)``."""
+        existing, _ = await self.get_route_or_tombstone(conn, tenant_schema, bank_id)
         if existing is not None:
             return existing
-
-        core_exists = False
-        if not is_deleted:
-            if in_core_banks is not None:
-                core_exists = bool(in_core_banks)
-            else:
-                data_conn = core_conn or conn
-                banks_table = fq_ident(tenant_schema, "banks")
-                core_exists = bool(
-                    await run_ignoring_missing_table(
-                        data_conn,
-                        lambda: data_conn.fetchval(
-                            f"SELECT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = $1)",
-                            bank_id,
-                        ),
-                        False,
-                        regclass_name=banks_table,
-                    )
-                )
-
-        if core_exists or not self.config.should_shard_new_bank(tenant_schema):
-            return await self._insert_shared_route(conn, tenant_schema, bank_id)
-        return await self._allocate_sharded_route(conn, tenant_schema, bank_id, core_conn=core_conn)
+        return await self._insert_shared_route(conn, tenant_schema, bank_id)
 
     async def _insert_shared_route(self, conn: Any, tenant_schema: str, bank_id: str) -> BankRoute:
         return await self._upsert_route(conn, tenant_schema, bank_id, "shared", None)
@@ -703,64 +664,6 @@ class RouteStore:
             return 0
         revs = await fetch_core_alembic_revisions(data_conn, tenant_schema)
         return initial_shard_schema_version_for_revisions(revs)
-
-    async def _allocate_sharded_route(
-        self,
-        conn: Any,
-        tenant_schema: str,
-        bank_id: str,
-        *,
-        core_conn: Any | None = None,
-    ) -> BankRoute:
-        initial_shard_version = await self._resolve_initial_shard_version(core_conn or conn, tenant_schema)
-        raw_conn = _unwrap_conn(conn)
-        for _ in range(_MAX_PREFIX_ATTEMPTS):
-            candidate = f"bank_{secrets.token_hex(4)}"
-            row = await conn.fetchrow(
-                f"INSERT INTO {ROUTES_TABLE} "
-                "(tenant_schema, bank_id, backend, table_prefix, shard_schema_version) "
-                "VALUES ($1, $2, 'sharded', $3, $4) ON CONFLICT DO NOTHING "
-                "RETURNING backend, table_prefix",
-                tenant_schema,
-                bank_id,
-                candidate,
-                initial_shard_version,
-            )
-            self._mark_table_ready(conn, ROUTES_TABLE)
-            if row is not None:
-                return self._publish_row(conn, tenant_schema, bank_id, row)
-
-            existing = await conn.fetchrow(
-                f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
-                tenant_schema,
-                bank_id,
-            )
-            if existing is not None and existing["backend"] != "deleted":
-                return self._publish_row(conn, tenant_schema, bank_id, existing)
-
-            if existing is not None and existing["backend"] == "deleted":
-                try:
-                    async with raw_conn.transaction():
-                        revived = await conn.fetchrow(
-                            f"UPDATE {ROUTES_TABLE} "
-                            "SET backend = 'sharded', table_prefix = $3, "
-                            "    synced_core_revision = NULL, shard_schema_version = $4 "
-                            "WHERE tenant_schema = $1 AND bank_id = $2 AND backend = 'deleted' "
-                            "RETURNING backend, table_prefix",
-                            tenant_schema,
-                            bank_id,
-                            candidate,
-                            initial_shard_version,
-                        )
-                except asyncpg.UniqueViolationError:
-                    continue
-                if revived is not None:
-                    return self._publish_row(conn, tenant_schema, bank_id, revived)
-
-        raise RuntimeError(
-            f"Failed to allocate unique table_prefix for ({tenant_schema}, {bank_id}) "
-            f"after {_MAX_PREFIX_ATTEMPTS} attempts"
-        )
 
     async def delete_route(self, conn: Any, tenant_schema: str, bank_id: str) -> None:
         """Write a ``'deleted'`` tombstone for a sharded or pooled route and invalidate local caches."""

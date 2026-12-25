@@ -206,11 +206,11 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 扩展自身的元数据表（`_omh_pg_bank_sharding.bank_storage_routes`）与按 Bank 动态生成的 `<prefix>_*` 分表遵循严格的三段式升级顺序（**内核 Alembic → 扩展 Alembic → 分表演进**），并在服务启动钩子（`run_migrations_and_sync`）和运维 CLI（`pg-bank-sharding-admin migrate` / `hindsight-admin run-db-migration`）中保持完全一致：
 
 1. **阶段 1 — 内核 Alembic（`"<tenant_schema>".alembic_version`）**：先将各租户 Schema 下的 8 张共享模板表升级到最新上游 head。`_get_core_alembic_revision()` 按 `ORDER BY version_num` 读取并拼接全部行（单行时值不变，多行时保持确定性），避免混入外部原生分支时锚点抖动。
-2. **阶段 2 — 扩展自管 Alembic（`_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding`）**：在 `MANIFEST.migration_hook`（`pg_bank_sharding.upgrade:run_migrations_and_sync`，与 `migration_versions` 互斥）中首先调用 `await run_extension_migrations(...)`，复用共享 `_alembic_env` 与 `(0x4F4D48, objid)` Advisory Lock，对路由库（与内核合库或通过 `EXT_PG_BANK_SHARDING_DATABASE_URL` 独立分库）执行迁移，确保路由表新增追踪列（如 `0002_add_shard_schema_version`）在阶段 3 之前就绪。
+2. **阶段 2 — 扩展自管 Alembic（`_omh_pg_bank_sharding.alembic_version_ext_pg_bank_sharding`）**：在 `MANIFEST.migration_hook`（`pg_bank_sharding.upgrade:run_migrations_and_sync`，与 `migration_versions` 互斥）中首先调用 `await run_extension_migrations(...)`，复用共享 `_alembic_env` 与 `(0x4F4D48, objid)` Advisory Lock，对主库中的 `_omh_pg_bank_sharding`（或同库高权限 `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`）执行迁移，确保路由表新增追踪列（如 `0002_add_shard_schema_version`）在阶段 3 之前就绪。
 3. **阶段 3 — 按 Bank 分表演进（线性 `ShardStep` + 模板 Diff）**：
    - 按需对齐空模板表 `memory_units` 的非默认向量维度并保留 `mental_models` 向量索引；
-   - 分别持有业务库连接 `data_conn` 与路由库连接 `route_conn`（同库自动复用），对每个已建表的 `'sharded'` 路由按固定顺序执行：
-     1. **线性定向步骤（`shard_steps.py`）**：严格按 `1..N` 顺序执行 `step.version > route.shard_schema_version` 的 `ShardStep`，每完一步立刻在 `route_conn` 落盘 `shard_schema_version`，支持按 Bank + 按 Step 精确断点续跑；新建（及墓碑复活重建）的 Bank 在分配路由时直接打上 `latest_shard_schema_version()`，永不误跑历史步骤；
+   - 在 `data_conn` 上对每个已建表的 `'sharded'` 路由按固定顺序执行：
+     1. **线性定向步骤（`shard_steps.py`）**：严格按 `1..N` 顺序执行 `step.version > route.shard_schema_version` 的 `ShardStep`，每完一步立刻落盘 `shard_schema_version`，支持按 Bank + 按 Step 精确断点续跑；新建（及墓碑复活重建）的 Bank 在分配路由时直接打上 `latest_shard_schema_version()`，永不误跑历史步骤；
      2. **模板元数据 Diff 收口**：若 `steps_applied == 0`、`synced_core_revision == core_revision` 且向量维度一致，直接 $O(1)$ 跳过；否则对比模板表与分表的 `pg_attribute`、`pg_attrdef`、`pg_constraint`、`pg_index`，幂等补齐新增列（含默认值与 `GENERATED` 列）、安全的 `varchar(N) -> text` 拓宽、缺失约束与非向量索引（在 autocommit 连接上执行 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`，跳过 `idx_mu_emb_*`），完成后更新 `synced_core_revision`。
 4. **模板 Diff 的明确能力边界（何时必须补 `ShardStep` 或 CLI 迁移）**：
    模板 Diff 本质上是**只增不减的 DDL 结构补齐器**，不覆盖以下 5 类场景：
@@ -221,7 +221,7 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
    - **带数据分表的 Embedding 维度或全文检索后端切换**（须走在线 `pg-bank-sharding-admin reembed` 或重建流程）。
 5. **三道 CI 演进门禁**：
    - **上游审计基线门禁（`test_shard_evolution_and_parity.py`）**：钉死 `VERIFIED_UPSTREAM_ALEMBIC_HEADS` 并校验 `set(SHARD_TABLE_ORDER) == set(STORE_TABLES)`；上游一旦新增迁移文件或漂移 `STORE_TABLES`，CI 立即红灯并列出新增迁移文件倒逼审查。
-   - **真实 PG 全量 `pg_catalog` 对账与混合演进测试（`test_shard_evolution_and_parity.py`）**：在真实 PG 上跑完上游全部迁移后，对 8 张分表与模板表做双向全量目录对账（列、约束、普通索引、向量索引、非内部 Trigger），并覆盖仅升插件（`0001 → 0002` 与仅插件 `ShardStep`）、双线叠加跳升、新建 Bank 跳过历史步骤、中途失败按 Step 断点续跑、墓碑删后重建及路由表独立分库场景。
+   - **真实 PG 全量 `pg_catalog` 对账与混合演进测试（`test_shard_evolution_and_parity.py`）**：在真实 PG 上跑完上游全部迁移后，对 8 张分表与模板表做双向全量目录对账（列、约束、普通索引、向量索引、非内部 Trigger），并覆盖仅升插件（`0001 → 0002` 与仅插件 `ShardStep`）、双线叠加跳升、新建 Bank 跳过历史步骤、中途失败按 Step 断点续跑及墓碑删后重建场景。
    - **扩展 Alembic 静态合规门禁（`scripts/check_extension_hygiene.py --migration-hygiene`）**：强校验独立 `alembic_version_ext_*`、零核心表外键、无环单 head 图结构，以及滚动发布安全的 Expand-and-Contract `upgrade()`。
 
 ## 8. 配套钩子与运维注意事项
@@ -243,9 +243,8 @@ PostgreSQL 标识符（表名、索引名、约束名）上限为 **63 字节**�
 4. **配置方式**：
    - 通过 `OMH_ENABLED_EXTENSIONS=pg_bank_sharding` 启用（占用互斥的 `memories` 扩展点）。
    - 规划环境变量：
-     - `EXT_PG_BANK_SHARDING_MODE`：`auto` | `none` | `all_new` | `allowlist`（`auto` 也提升增长中的共享 Bank）
-     - `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST`：`allowlist` 模式下开启分流的租户 Schema 列表（逗号分隔）
-     - `EXT_PG_BANK_SHARDING_DATABASE_URL` / `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`：可选的路由元信息库覆盖地址（默认回退至 Hindsight 主库连接）
+     - `EXT_PG_BANK_SHARDING_MODE`：`none`（默认）| `auto`（`auto` 启用滚动池化与在线提升）
+     - `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL`：可选同库高权限迁移连接地址（默认回退至 Hindsight 主库连接）
 
 ## 9. `oh-my-hindsight` 工程目录与合规约束
 
@@ -289,7 +288,7 @@ extensions/pg-bank-sharding/
 ## 10. 验收标准与测试矩阵
 
 `extensions/pg-bank-sharding/tests/` 基于真实 PostgreSQL（`pg0-embedded` 或 `OMH_TEST_POSTGRES_URL`），结合上游内置的确定性 `mock` LLM（`memory_llm_provider="mock"`）与确定性 `FakeEmbeddings` / `FakeCrossEncoder`（slim CI 无需真实 API Key 或大模型下载），覆盖以下集成测试：
-1. **存量保护**：扩展启用前已在共享表创建的 Bank，在 `EXT_PG_BANK_SHARDING_MODE=all_new` 下仍保持 `backend = 'shared'` 并正常读写共享表。
+1. **存量保护**：扩展启用前已在共享表创建的 Bank，在 `EXT_PG_BANK_SHARDING_MODE=auto` 下仍保持 `backend = 'shared'` 并正常读写共享表。
 2. **分表创建与并发安全**：针对同一新建 `bank_id` 并发调用 `ensure_bank_storage`，能无报错建出 8 张 `<prefix>_*` 表、组内 `ON DELETE CASCADE` 外键与整表向量索引，且不建指向 `banks` 的外键、不在共享 `memory_units` 上残留空局部索引。
 3. **端到端完整生命周期**：分表 Bank 完成原生 SQL `retain` / 增量 `delta retain` → 4 路 `recall_unified`（语义 / BM25 / 图 / 时序）→ `count_consolidation_backlog` 与合并 → 原生 PostgreSQL `mental_models` 与 `reflect` → `apply_edit`、`invalidate_memory`、`restore_memory` → 删单条记忆与未引用附件回收 → `bank_transfer`（`stream_export_bank` / `import_bank_async`）→ 删 Bank（`drop_bank_storage` 物理删除 8 张分表并写 `'deleted'` 墓碑）。
 4. **非默认 Embedding 维度验证**：在 `store_owned = False` 下配合非默认维度（如 `FakeEmbeddings(dimension=768)`）执行初始化与 `migration_hook`，验证空模板表 `memory_units` 与 `<prefix>_memory_units` 均对齐到 `vector(768)`、`mental_models` 向量索引保留，且带数据分表维度不匹配时返回 `StoreWriteUnavailable`（HTTP 503）。
@@ -313,7 +312,7 @@ extensions/pg-bank-sharding/
 
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用滚动池化与在线提升，或使用 `allowlist`、`all_new` |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用滚动池化与在线提升 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
@@ -333,7 +332,7 @@ Dry-run 展示全部 8 张表的行数和共享关系空间估计，不创建任
 
 ### 协调与部署契约
 
-开始提升前必须升级并重启**全部 API 和 Worker 节点**；仅靠直查路由无法阻止旧版本进程。 数据、路由、迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库；保守接受等价 普通 DSN，独立路由库仍支持静态分流但不支持在线提升。会话租约要求直连或具有 会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
+开始提升前必须升级并重启**全部 API 和 Worker 节点**；仅靠直查路由无法阻止旧版本进程。 数据与迁移 URL 必须解析为同一普通 PostgreSQL 端点和数据库（路由元数据固定存放在同一数据库的 `_omh_pg_bank_sharding` Schema 下）。会话租约要求直连或具有会话亲和性的 PostgreSQL；仅事务池及模糊代理/别名发现不属于此部署契约。
 
 逻辑操作在选路前持有共享 Bank 租约，覆盖全部连接、事务、已 join 的并行分支和 最终缓冲统计刷新。直接调用存储且处于事务时，另取得真实事务级共享 advisory 锁， 直到最外层 commit/rollback 才释放。新操作取得保护后直接读取已提交路由，不信任检出连接 memo。流迭代器在耗尽、关闭或取消前持有租约，只在迭代步骤 内安装 ContextVar；直接实体缓冲在 flush/discard 前保留租约。拒绝已经打开的 REPEATABLE READ/SERIALIZABLE 快照选路，使用原生 READ COMMITTED 并在新事务重试。
 
@@ -398,7 +397,7 @@ PostgreSQL 17.12 与 18.7 对照压测（详见 [partial-index 扩展性报告](
 
 1. **规划期 VFD LRU 抖动**：PostgreSQL planner 在 `get_relation_info()` 中会为 SQL 语句里的每一个表引用（RTE）独立遍历全表索引并调用 `RelationGetNumberOfBlocks()`（`lseek(SEEK_END)`）。Hindsight 默认 4-arm recall 包含约 22–25 个 `memory_units` RTE 且关闭 statement cache；当打开文件数突破 `min(RLIMIT_NOFILE, max_files_per_process)`（Linux 默认 `1000`，扣除固定表/索引/目录约 150–250 个 FD 后对应约 **~250 个已建索引 Bank**）时，VFD LRU 命中率从 100% 骤降至 0%，触发 Linux VFS **2.0×** 阶跃（macOS APFS **14–15×**）。
 2. **锁表耗尽（`#3485`）**：每次查询须为 `memory_units` 的全部索引加 `AccessShareLock`，超过 ~2,100 个已建索引 Bank（`> 6,400` 锁槽）即撞默认锁表上限，导致查询与 `DELETE bank` 同时失效。
-3. **1-to-1 `all_new` 的反向物理上限**：给每个中小 Bank 单独拆 8 张表会新增约 45–50 个 `pg_class` 对象，受 `pg_upgrade`/`pg_dump` 元数据锁、`relcache` 内存和线性维护开销限制，单 PG 实例有效上限约 1,000–2,000 个独立分片。
+3. **1-to-1 独立拆表的反向物理上限**：给每个中小 Bank 单独拆 8 张表会新增约 45–50 个 `pg_class` 对象，受 `pg_upgrade`/`pg_dump` 元数据锁、`relcache` 内存和线性维护开销限制，单 PG 实例有效上限约 1,000–2,000 个独立分片。
 
 因此，`auto` 模式通过**两个严格正交、零耦合的维度**覆盖高 Bank 数租户：
 
@@ -504,7 +503,6 @@ OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCK
   4. 若 `live_count >= pool_max_banks`，校验总容量（`dedicated_shards + reserved_promotions + live_pools < max_sharded_banks`）：
      - **触发容量上限时**：打印高优告警并回退准入当前活跃池，优先保障业务新建 Bank 可用性、同时保护实例 `pg_class` 总对象数上限。
      - **未触顶时**：分配下一个单调 `pool_NNNN`，调用 `provision_pool_tables()` 克隆 8 张空 `STORE_TABLES` + 组内外键 + 非向量索引（**不建整表向量索引**），将旧活跃池置为 `'sealed'`，插入 `(schema, next_prefix, 'active')` 并原子写入新 Bank 的 `'pooled'` 路由。
-- **独立路由库约束**：当 `EXT_PG_BANK_SHARDING_DATABASE_URL` 与核心数据库指向不同数据库时，pooled rollover 在首次新建 Bank 准入时懒触发一次告警并保持禁用（保持与在线提升一致的同库契约）。
 
 #### 4.2 删除 `'pooled'` Bank 与空封口池 GC
 

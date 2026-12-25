@@ -69,7 +69,7 @@ OMH_ENABLED_EXTENSIONS=auth,billing,audit
 | :--- | :--- | :--- | :--- |
 | **1. 内核 Alembic** | 上游 Hindsight 核心表（单租户位于 `public`，多租户按租户隔离于 `"<tenant_schema>"`） | `"<tenant_schema>".alembic_version`（多租户下每租户一张） | 单参数 PG Advisory Lock（`classid=0, objsubid=1`）；旧副本遇到更新版本时捕获 `ResolutionError` 跳过 |
 | **2. 扩展自管 Alembic** | 各扩展包自有的静态控制面/元数据表（如 `_omh_pg_bank_sharding.bank_storage_routes`、`_omh_voice_memory.asr_usage`），支持通过 `EXT_<PKG>_DATABASE_URL` 独立分库 | `_omh_<pkg>.alembic_version_ext_<pkg>` | 双参数 PG Advisory Lock `(0x4F4D48, objid)`（`objsubid=2`）；同样捕获 `ResolutionError` 兼容滚动发布 |
-| **3. 动态数据面演进** | 运行期按 Bank 动态生成表名的存储表（如 `pg-bank-sharding` 的 `<prefix>_*` 8 张分表，不能为每个 Bank 建一张 `alembic_version`） | 扩展路由表行级状态（`synced_core_revision` + 单调递增 `shard_schema_version`） | 在 `data_conn` 上通过双参数 PG Advisory Lock `(0x4F4D4853, bank_key)` 按 Bank 串行化，并在 `route_conn` 单调落盘进度（支持独立路由库） |
+| **3. 动态数据面演进** | 运行期按 Bank 动态生成表名的存储表（如 `pg-bank-sharding` 的 `<prefix>_*` 8 张分表，不能为每个 Bank 建一张 `alembic_version`） | 扩展路由表行级状态（`synced_core_revision` + 单调递增 `shard_schema_version`） | 在 `data_conn` 上通过双参数 PG Advisory Lock `(0x4F4D4853, bank_key)` 按 Bank 串行化，并在同库 `_omh_pg_bank_sharding` 中单调落盘进度 |
 
 **为何支持双线交叉升级与跨版本跳升**：
 - **仅升插件**（内核 `C1` 不变，插件连续推进 `E1 → E2 → E3`）：轨道 1 直接 $O(1)$ 跳过；轨道 2 推进 `alembic_version_ext_<pkg>`；轨道 3 在无新增 `ShardStep` 时直接 $O(1)$ 跳过，对业务分表零扰动。

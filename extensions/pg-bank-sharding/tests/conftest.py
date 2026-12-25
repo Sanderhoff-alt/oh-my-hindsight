@@ -115,12 +115,67 @@ async def route_backend(conn: asyncpg.Connection, bank_id: str, schema: str = "p
 
 
 @contextmanager
-def route_store(mode: str = "all_new", **cfg_kwargs: Any) -> Iterator[RouteStore]:
+def route_store(mode: str = "none", **cfg_kwargs: Any) -> Iterator[RouteStore]:
     store = RouteStore(ShardingConfig(mode=mode, **cfg_kwargs))
     try:
         yield store
     finally:
         store.close()
+
+
+async def allocate_sharded_route(
+    conn: Any,
+    store: RouteStore,
+    tenant_schema: str,
+    bank_id: str,
+    *,
+    prefix: str | None = None,
+    core_conn: Any | None = None,
+) -> Any:
+    """Insert or revive a dedicated ``'sharded'`` route row for tests."""
+    import secrets
+    from pg_bank_sharding.router import BankRoute
+
+    ver = await store._resolve_initial_shard_version(core_conn or conn, tenant_schema)
+    table_prefix = prefix or f"bank_{secrets.token_hex(4)}"
+    row = await conn.fetchrow(
+        f"INSERT INTO {ROUTES_TABLE} (tenant_schema, bank_id, backend, table_prefix, shard_schema_version) "
+        "VALUES ($1, $2, 'sharded', $3, $4) "
+        "ON CONFLICT (tenant_schema, bank_id) DO UPDATE "
+        "SET backend = 'sharded', table_prefix = EXCLUDED.table_prefix, "
+        "    synced_core_revision = NULL, shard_schema_version = EXCLUDED.shard_schema_version "
+        f"WHERE {ROUTES_TABLE}.backend = 'deleted' "
+        "RETURNING backend, table_prefix",
+        tenant_schema,
+        bank_id,
+        table_prefix,
+        ver,
+    )
+    if row is None:
+        row = await conn.fetchrow(
+            f"SELECT backend, table_prefix FROM {ROUTES_TABLE} WHERE tenant_schema = $1 AND bank_id = $2",
+            tenant_schema,
+            bank_id,
+        )
+    store._mark_table_ready(conn, ROUTES_TABLE)
+    return store._publish_row(conn, tenant_schema, bank_id, row) if row is not None else BankRoute(
+        tenant_schema, bank_id, "sharded", table_prefix
+    )
+
+
+async def ensure_sharded_bank(mem: Any, bank_id: str, schema: str | None = None) -> Any:
+    """Allocate a dedicated ``'sharded'`` route and provision its 8 tables via ``ensure_bank_storage``."""
+    store = get_memories()
+    target_schema = schema or store._schema()
+    async with (await mem._get_backend()).acquire() as conn:
+        route = await allocate_sharded_route(conn, store._route_store, target_schema, bank_id)
+    tok = _current_schema.set(target_schema) if schema else None
+    try:
+        await store.ensure_bank_storage(bank_id)
+    finally:
+        if tok is not None:
+            _current_schema.reset(tok)
+    return route
 
 
 @asynccontextmanager
@@ -369,7 +424,7 @@ async def managed_engine(
     db_url: str,
     *,
     dim: int = 384,
-    mode: str = "all_new",
+    mode: str = "none",
     run_migrations: bool = False,
     tenant_extension: Any = None,
     schema: str | None = None,

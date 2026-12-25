@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from _omh_sharding_conftest import (
+    ensure_sharded_bank,
     managed_engine,
     migrate_core_and_ext,
     native_file_storage,
@@ -52,7 +53,8 @@ async def test_e2e_legacy_shared_preservation_and_mixed_list_banks(
             "legacy-bank", [{"content": "Legacy bank uses shared orbital storage in Zurich."}], document_id="legacy-doc-1", request_context=rc
         )
 
-    async with managed_engine(pg_db_url, mode="all_new", bind_context=False) as mem2:
+    async with managed_engine(pg_db_url, mode="none", bind_context=False) as mem2:
+        await ensure_sharded_bank(mem2, "sharded-bank-1")
         await mem2.retain_batch_async(
             "sharded-bank-1", [{"content": "Sharded bank stores Kepler telemetry in Berlin."}], document_id="sharded-doc-1", request_context=rc
         )
@@ -96,10 +98,11 @@ async def test_e2e_sharded_full_lifecycle_delta_retain_consolidation_pages_expor
     await migrate_core_and_ext(pg_db_url, ["public"], dim=384, store_owned=False)
     rc = RequestContext(internal=True)
 
-    async with managed_engine(pg_db_url, mode="all_new") as mem:
+    async with managed_engine(pg_db_url, mode="none") as mem:
         store = get_memories()
         assert isinstance(store, ShardedPostgresMemories)
         bank_id, now = "sharded-lifecycle-bank", datetime.now(UTC)
+        await ensure_sharded_bank(mem, bank_id)
 
         unit_batches = await mem.retain_batch_async(
             bank_id,
@@ -190,6 +193,7 @@ async def test_e2e_sharded_full_lifecycle_delta_retain_consolidation_pages_expor
         chunks_out = bytearray()
         async for chunk in stream_export_bank(backend, bank_id, memories=store):
             chunks_out.extend(chunk)
+        await ensure_sharded_bank(mem, "sharded-imported-bank")
         imported = await mem.import_bank_async(bytes(chunks_out), rc, target_bank_id="sharded-imported-bank")
         assert imported.bank_id == "sharded-imported-bank"
         assert len((await mem.recall_async("sharded-imported-bank", "Munich propulsion", request_context=rc)).results) >= 1
@@ -233,7 +237,7 @@ async def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
         async def list_tenants(self) -> list[Tenant]:
             return [Tenant(schema="public"), Tenant(schema="tenant_b")]
 
-    async with managed_engine(pg_db_url, dim=768, mode="all_new", tenant_extension=_TwoTenantExtension({})) as mem:
+    async with managed_engine(pg_db_url, dim=768, mode="none", tenant_extension=_TwoTenantExtension({})) as mem:
         mem._run_migrations = True
         ext = OmhLifecycleBridgeHttpExtension({}, manifests={"pg-bank-sharding": MANIFEST})
         ext.set_context(DefaultExtensionContext(database_url=pg_db_url, memory_engine=mem))
@@ -249,6 +253,7 @@ async def test_e2e_768_dim_multitenant_dual_instance_and_asgi_startup(
             ):
                 tok = _current_schema.set(schema_name)
                 try:
+                    await ensure_sharded_bank(mem, "acme-bank", schema=schema_name)
                     await mem.retain_batch_async("acme-bank", [{"content": content}], document_id=doc_id, request_context=rc)
                 finally:
                     _current_schema.reset(tok)
@@ -276,10 +281,12 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
     await migrate_core_and_ext(pg_db_url, ["public"], dim=384, store_owned=False)
     rc = RequestContext(internal=True)
 
-    async with managed_engine(pg_db_url, dim=768, mode="all_new") as mem:
+    async with managed_engine(pg_db_url, dim=768, mode="none") as mem:
         store = get_memories()
         assert isinstance(store, ShardedPostgresMemories)
         bank_id, unwritten_bank = "reg-bank-written", "reg-bank-unwritten"
+        await ensure_sharded_bank(mem, bank_id)
+        await ensure_sharded_bank(mem, unwritten_bank)
         await mem.ensure_bank_profile(bank_id, request_context=rc)
         await mem.ensure_bank_profile(unwritten_bank, request_context=rc)
 
@@ -332,6 +339,7 @@ async def test_e2e_dim_precedence_ensure_cache_list_banks_by_write_and_consolida
             assert (await store.count_memories(conn=conn, fq_table=None, bank_id=bank_id)).get("observation", 0) >= 1
 
         gone_bank = "gone-shard-bank"
+        await ensure_sharded_bank(mem, gone_bank)
         await mem.retain_batch_async(
             gone_bank, [{"content": "Ephemeral sharded fact deleted by peer replica."}], document_id="doc-gone", request_context=rc
         )
@@ -397,37 +405,47 @@ async def test_e2e_deleted_shared_reuse_tombstone_attachments_and_dim_mismatch_5
         await mem_none.ensure_bank_profile("recreate-shared-bank", request_context=rc)
         await mem_none.delete_bank("recreate-shared-bank", request_context=rc)
 
-    async with managed_engine(pg_db_url, mode="all_new", dim=384) as mem:
+    monkeypatch.setenv("EXT_PG_BANK_SHARDING_POOL_MAX_BANKS", "1")
+    async with managed_engine(pg_db_url, mode="auto", dim=384) as mem:
         store = get_memories()
         assert isinstance(store, ShardedPostgresMemories)
-        await mem.retain_batch_async("recreate-shared-bank", [{"content": "Deleted shared bank re-shards cleanly on recreate."}], document_id="doc-recreate", request_context=rc)
+        # Seed pool 0 to cap=1 so subsequent new/revived banks roll over into pool_0001
+        await mem.retain_batch_async("pool0-seed-bank", [{"content": "Occupies native pool 0."}], document_id="doc-seed", request_context=rc)
+
+        # Deleted shared bank is admitted cleanly into rollover pool_0001 on recreate
+        await mem.retain_batch_async("recreate-shared-bank", [{"content": "Deleted shared bank re-admits cleanly on recreate."}], document_id="doc-recreate", request_context=rc)
         backend = await mem._get_backend()
         async with backend.acquire() as conn:
-            assert await store.is_sharded_on_conn(conn, "public", "recreate-shared-bank") is True
+            assert await route_backend(conn, "recreate-shared-bank") == "pooled"
 
+        # Dedicated shard deleted -> tombstone 'deleted' -> pre-existing banks row still revives into active pool
+        await ensure_sharded_bank(mem, "tombstone-bank")
         await mem.retain_batch_async("tombstone-bank", [{"content": "Initial sharded bank before deletion."}], document_id="doc-before-del", request_context=rc)
         await mem.delete_bank("tombstone-bank", request_context=rc)
         async with pg_conn(pg_db_url) as conn:
             assert await route_backend(conn, "tombstone-bank") == "deleted"
             await conn.execute('INSERT INTO "public"."banks" (bank_id) VALUES ($1) ON CONFLICT DO NOTHING', "tombstone-bank")
 
-        await mem.retain_batch_async("tombstone-bank", [{"content": "Recreated sharded bank stays sharded despite pre-existing banks row."}], document_id="doc-recreated", request_context=rc)
+        await mem.retain_batch_async("tombstone-bank", [{"content": "Recreated bank revives past tombstone despite pre-existing banks row."}], document_id="doc-recreated", request_context=rc)
         async with backend.acquire() as conn:
-            assert await store.is_sharded_on_conn(conn, "public", "tombstone-bank") is True
+            assert await route_backend(conn, "tombstone-bank") == "pooled"
 
+        # Dedicated shard attachment reclaim & 503 dimension mismatch
+        await ensure_sharded_bank(mem, "mismatch-shard-bank")
+        await mem.retain_batch_async("mismatch-shard-bank", [{"content": "Dedicated shard for attachment reclaim and 503 check."}], document_id="doc-mismatch", request_context=rc)
         async with native_file_storage(pg_db_url) as file_storage:
-            await file_storage.store(file_data=b"orphan-bytes", key="public/tombstone-bank/orphan.png")
+            await file_storage.store(file_data=b"orphan-bytes", key="public/mismatch-shard-bank/orphan.png")
             async with backend.acquire() as conn:
                 await conn.execute(
                     "INSERT INTO public.attachments (bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind, filename, created_at) "
-                    "VALUES ('tombstone-bank', 'doc-recreated', 'sha256-orph1', 'orph1', 'image/png', 12, 'public/tombstone-bank/orphan.png', 'image', 'orphan.png', '2020-01-01T00:00:00Z'::timestamptz)"
+                    "VALUES ('mismatch-shard-bank', 'doc-mismatch', 'sha256-orph1', 'orph1', 'image/png', 12, 'public/mismatch-shard-bank/orphan.png', 'image', 'orphan.png', '2020-01-01T00:00:00Z'::timestamptz)"
                 )
                 assert await reclaim_unreferenced_attachments(
-                    conn, file_storage, store, "tombstone-bank", created_after=datetime(1970, 1, 1, tzinfo=UTC), created_before=datetime(2025, 1, 1, tzinfo=UTC)
+                    conn, file_storage, store, "mismatch-shard-bank", created_after=datetime(1970, 1, 1, tzinfo=UTC), created_before=datetime(2025, 1, 1, tzinfo=UTC)
                 ) == 1
 
-    async with managed_engine(pg_db_url, mode="all_new", dim=768) as mem_768:
+    async with managed_engine(pg_db_url, mode="none", dim=768) as mem_768:
         with pytest.raises(StoreWriteUnavailable) as exc_info:
-            await mem_768.retain_batch_async("tombstone-bank", [{"content": "Mismatched dimension write must fail cleanly with 503."}], document_id="doc-503", request_context=rc)
+            await mem_768.retain_batch_async("mismatch-shard-bank", [{"content": "Mismatched dimension write must fail cleanly with 503."}], document_id="doc-503", request_context=rc)
         assert exc_info.value.retry_after == 30 and "Cannot resize" in str(exc_info.value)
         assert is_embedding_model_mismatch(exc_info.value)

@@ -30,14 +30,12 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes. `auto` scales across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). Explicit `all_new` and `allowlist` retain their new-bank routing behavior; durable routes remain authoritative. |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes. `auto` scales across three tiers: native shared (`pool 0`), zero-copy rollover pools (`pool_NNNN`), and online-promoted dedicated shards (`bank_<hex>`). |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Maximum live memory banks per active shared pool in `auto` mode before irreversibly sealing it and opening `pool_NNNN`. Set `0` to disable pooled rollover (keep during rolling upgrades until all replicas run `pooled`-aware binaries). |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Active-row threshold for automatic online promotion in `auto` mode (two capped samples at least 10 minutes apart, covering `pool 0` and `pool_NNNN`); `0` disables threshold admission. |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster-wide concurrency cap for online promotion and recovery slots (keep identical across replicas). |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Unified capacity cap across dedicated shards + reserved promotions + active/sealed rollover pools; manual promotion/`seal-pool` warns and may exceed it, rollover falls back to current active pool (keep identical across replicas). |
-| `EXT_PG_BANK_SHARDING_TENANT_ALLOWLIST` | `""` | Comma-separated PostgreSQL tenant schema names enabled for sharding when `EXT_PG_BANK_SHARDING_MODE=allowlist` (for example, `tenant_acme,tenant_beta`). |
-| `EXT_PG_BANK_SHARDING_DATABASE_URL` | Unset (uses primary PG) | Optional PostgreSQL URL for `_omh_pg_bank_sharding.bank_storage_routes` (static routing only; online promotion and pooled rollover require same-DB). |
-| `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | Unset | Optional high-privilege/direct PostgreSQL URL used when running `_omh_pg_bank_sharding` Alembic migrations (`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `EXT_PG_BANK_SHARDING_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`). |
+| `EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` | Unset | Optional high-privilege/direct PostgreSQL URL (targeting the same database) used when running `_omh_pg_bank_sharding` Alembic migrations (`EXT_PG_BANK_SHARDING_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_MIGRATION_DATABASE_URL` → `HINDSIGHT_API_DATABASE_URL`). |
 
 ### Recommended Companion Hindsight Settings
 
@@ -81,7 +79,7 @@ When bumping `upstream/hindsight` to a newer release:
 Unlike read-side/parser extensions, **`pg-bank-sharding` owns the storage location of sharded banks**.
 
 1. If any banks already have `backend = 'sharded'` (`SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded'`), simply removing `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS` makes native `PostgresMemories` read and write the shared tables for those `bank_id`s—making their existing sharded memories invisible and causing **split-brain** if `pg_bank_sharding` is later re-enabled.
-2. **To pause sharding temporarily and resume later**: keep `pg_bank_sharding` in `OMH_ENABLED_EXTENSIONS` and set `EXT_PG_BANK_SHARDING_MODE=none` (existing sharded banks continue routing cleanly without split-brain while new banks use shared tables; switch back to `all_new` or `allowlist` whenever you want to resume).
+2. **To pause sharding temporarily and resume later**: keep `pg_bank_sharding` in `OMH_ENABLED_EXTENSIONS` and set `EXT_PG_BANK_SHARDING_MODE=none` (existing sharded/pooled banks continue routing cleanly without split-brain while new banks use native shared tables; switch back to `auto` whenever you want to resume).
 3. To decommission permanently without data loss:
    - While `pg_bank_sharding` is still enabled, export every `sharded` bank (`hindsight-admin export-bank --bank <bank_id> --output <path>`), **delete** those sharded banks so their `<prefix>_*` tables are dropped cleanly, or consolidate them externally;
    - Remove `pg_bank_sharding` from `OMH_ENABLED_EXTENSIONS`;
@@ -109,7 +107,7 @@ The durable states are `preparing → backfilling → catching_up → cutting_ov
 ### Coordination & Deployment Contract
 
 - **Rolling upgrade order**: Upgrade and restart **every API and worker node** with `pooled`-aware, protection-aware binaries (keeping `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=0` during rollout) before enabling pooled rollover (`EXT_PG_BANK_SHARDING_POOL_MAX_BANKS=200`) or admitting promotion, so legacy nodes never misroute `'pooled'` rows to native `memory_units`.
-- **Same-DB & session-affinity requirement**: Data, routing, and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database (separate routing DBs support static routing only, not online promotion or pooled rollover). Session advisory leases require direct or session-affine PostgreSQL connections (transaction-only pooling is unsupported).
+- **Same-DB & session-affinity requirement**: Data and migration URLs must resolve to the same ordinary PostgreSQL endpoint/database (routing metadata lives in `_omh_pg_bank_sharding` inside the same database). Session advisory leases require direct or session-affine PostgreSQL connections (transaction-only pooling is unsupported).
 - **Cutover behavior**: Long requests/readers defer cutover instead of being killed; exclusive acquisition and publication each have a 5-second budget and affect only the target bank. Already-open `REPEATABLE READ`/`SERIALIZABLE` snapshots are rejected for routed access; use native `READ COMMITTED` and retry on a fresh transaction. For internal lease and lock-order details, see the [Design Document](DESIGN.md#online-promotion-and-recovery).
 
 ### PostgreSQL tuning for online promotion

@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-from _omh_sharding_conftest import migrate_core_and_ext, pg_conn, route_store
+from _omh_sharding_conftest import allocate_sharded_route, migrate_core_and_ext, pg_conn, route_store
 from hindsight_api.engine import schema as schema_mod
 from hindsight_api.engine.db.postgresql import PostgreSQLBackend
 from hindsight_api.engine.memories import get_memories, pg as pg_pkg, postgres as postgres_mod, set_memories, sql_memories
@@ -84,14 +84,14 @@ def test_seams_contracts_pkgutil_binding_and_sql_memories_identity() -> None:
 async def test_seams_concurrent_gather_asyncgen_bm25_and_entity_resolver_isolation(pg_db_url: str) -> None:
     await migrate_core_and_ext(pg_db_url, ["public"], dim=384, store_owned=False)
 
-    with route_store("none") as rstore_none, route_store("all_new") as rstore_all:
+    with route_store("none") as rstore:
         async with pg_conn(pg_db_url) as raw_conn:
             await raw_conn.execute(
                 'INSERT INTO "public"."banks" (bank_id) VALUES ($1), ($2), ($3)', "bank-shared", "bank-alpha", "bank-beta"
             )
-            route_shared = await rstore_none.ensure_route(raw_conn, "public", "bank-shared", in_core_banks=True)
-            route_a = await rstore_all.ensure_route(raw_conn, "public", "bank-alpha", in_core_banks=False)
-            route_b = await rstore_all.ensure_route(raw_conn, "public", "bank-beta", in_core_banks=False)
+            route_shared = await rstore.ensure_route(raw_conn, "public", "bank-shared")
+            route_a = await allocate_sharded_route(raw_conn, rstore, "public", "bank-alpha")
+            route_b = await allocate_sharded_route(raw_conn, rstore, "public", "bank-beta")
             assert not route_shared.is_sharded and route_a.is_sharded and route_b.is_sharded
             await provision_bank_tables(raw_conn, route_a, embedding_dimension=384)
             await provision_bank_tables(raw_conn, route_b, embedding_dimension=384)
