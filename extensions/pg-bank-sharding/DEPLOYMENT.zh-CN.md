@@ -76,16 +76,17 @@ OMH_ENABLED_EXTENSIONS=pg_bank_sharding
 
 ## 5. 安全停用与下线注意事项
 
-与 `voice-memory` 不同，**`pg-bank-sharding` 直接掌管了分表 Bank 记忆数据的物理存放表名（`<prefix>_*`）**，因此**不能**直接把 `pg_bank_sharding` 从 `OMH_ENABLED_EXTENSIONS` 删掉了事：
+与 `voice-memory` 不同，**`pg-bank-sharding` 直接掌管了分片与滚动池 Bank 记忆数据的物理存放表名（`<prefix>_*`）**，因此一旦产生过 `sharded` 分片或 `pooled` 滚动池，**不能**直接把 `pg_bank_sharding` 从 `OMH_ENABLED_EXTENSIONS` 删掉了事（若一直停留在默认 `none` 且从未执行过 `seal-pool` 或 `promote-bank`，所有数据仍在原生默认表中，直接停用是无损的）：
 
-- 若直接停用扩展，原生 `PostgresMemories` 只会去读写核心共享表（`memory_units` 等）：已分表 Bank 的历史数据会留在 `<prefix>_*` 表里查不到；而且停用期间若继续对这些 Bank 写入，日后重新启用 `pg_bank_sharding` 切回分表路由时还会引发**数据脑裂**。
+- 若直接停用扩展，原生 `PostgresMemories` 只会去读写核心默认共享表（`memory_units` 等）：已分片与已入滚动池 Bank 的历史数据会留在 `<prefix>_*` 表里查不到；而且停用期间若继续对这些 Bank 写入，日后重新启用 `pg_bank_sharding` 切回路由时还会引发**数据脑裂**。
 - **临时暂停自动分表（日后可能重新恢复）**：请**保持 `pg_bank_sharding` 处于启用状态**，仅将 `EXT_PG_BANK_SHARDING_MODE` 设为 `none`（存量分表/池化 Bank 继续正常路由，新建 Bank 落入租户当前活跃共享池——默认原生 `pool 0` 或已开辟的活跃 `pool_NNNN`——但不触发自动滚动切池或自动在线提升），之后随时改回 `auto` 即可零脑裂恢复。
 - **彻底无损停用/回退步骤**：
-  1. 在 `SELECT tenant_schema, bank_id, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend = 'sharded';` 列出所有已分表 Bank；
-  2. 在扩展仍开启状态下，逐个执行 `hindsight-admin export-bank --bank <bank_id> --output <path>` 导出归档，随后删除这些分表 Bank（自动 `DROP TABLE` 清理 `<prefix>_*`）；
-  3. 从 `OMH_ENABLED_EXTENSIONS` 移除 `pg_bank_sharding` 并重启服务；
-  4. 通过 `hindsight-admin import-bank` 将归档重新导回核心共享表；
-  5. 确认不再存在任何 `<prefix>_*` 分表后，再清理路由元数据（`DROP SCHEMA _omh_pg_bank_sharding CASCADE;`）。
+  1. **先切入维护窗口并禁止写入**：停止受影响租户的 API 与 Worker 写入流量，并保持停写直至第 5 步重新导入完成（否则导出到删除之间的增量写入会丢失，停用扩展到导入完成之间也会产生并发写入冲突或脑裂）；
+  2. 在扩展仍开启状态下，通过 `SELECT tenant_schema, bank_id, backend, table_prefix FROM _omh_pg_bank_sharding.bank_storage_routes WHERE backend IN ('sharded', 'pooled');` 列出所有非原生默认表 Bank；
+  3. 逐个执行 `hindsight-admin export-bank --bank <bank_id> --output <path>` 导出归档，随后删除这些 Bank（自动 `DROP TABLE` 清理独立 `<prefix>_*` 分表与已清空的封口 `pool_NNNN_*` 池表）；
+  4. 确认库中不再残留任何 `<prefix>_*` 表（已清空但仍处于 `active` 状态的 `pool_NNNN` 不会自动 GC，确认空表后可手动清理）；
+  5. 从 `OMH_ENABLED_EXTENSIONS` 移除 `pg_bank_sharding`，通过 `hindsight-admin import-bank` 将归档重新导回核心原生共享表，完成后再恢复业务流量；
+  6. 确认不再存在任何分片/池表后，再按需清理路由元数据（`DROP SCHEMA _omh_pg_bank_sharding CASCADE;`）。
 
 ## 6. 在线提升与故障恢复
 
