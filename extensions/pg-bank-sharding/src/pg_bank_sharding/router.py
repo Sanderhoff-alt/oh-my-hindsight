@@ -454,6 +454,18 @@ class RouteStore:
         )
         return [self._row_to_bucket(r) for r in rows]
 
+    async def get_active_bucket(self, conn: Any, tenant_schema: str) -> StorageBucket | None:
+        """Return the active bucket for ``tenant_schema`` without seeding native ``pool 0``."""
+        row = await self._query_buckets_table(
+            conn,
+            lambda: conn.fetchrow(
+                f"SELECT {_BUCKET_COLS} FROM {BUCKETS_TABLE} WHERE tenant_schema = $1 AND state = 'active'",
+                tenant_schema,
+            ),
+            None,
+        )
+        return self._row_to_bucket(row) if row is not None else None
+
     async def ensure_active_bucket(self, conn: Any, tenant_schema: str) -> StorageBucket:
         """Return the active bucket for ``tenant_schema``, seeding native ``pool 0`` (``''``) on first use."""
         select_sql = f"SELECT {_BUCKET_COLS} FROM {BUCKETS_TABLE} WHERE tenant_schema = $1 AND state = 'active'"

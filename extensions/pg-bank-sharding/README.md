@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-Per-bank PostgreSQL table sharding extension for **oh-my-hindsight**. It keeps all tables inside the tenant's existing PostgreSQL schema; by default (`EXT_PG_BANK_SHARDING_MODE=none`) new banks stay on native shared tables while durable routes remain authoritative. Enabling `auto` mode scales across three tiers — native shared (`pool 0`), forward-only rollover pools (`pool_0001..N` capped at `pool_max_banks` live banks each), and online-promoted dedicated per-bank `STORE_TABLES` (`bank_<hex>_*`) via `MemoriesExtension`.
+Per-bank PostgreSQL table sharding extension for **oh-my-hindsight**. It keeps all tables inside the tenant's existing PostgreSQL schema; by default (`EXT_PG_BANK_SHARDING_MODE=none`) automatic rollover and online promotion are disabled while durable routes and the tenant's current active shared pool remain authoritative (native `pool 0` by default, or an active `pool_NNNN` opened via `auto` or manual `seal-pool`). Enabling `auto` mode scales automatically across three tiers — native shared (`pool 0`), forward-only rollover pools (`pool_0001..N` capped at `pool_max_banks` live banks each), and online-promoted dedicated per-bank `STORE_TABLES` (`bank_<hex>_*`) via `MemoriesExtension`.
 
 > **Status**: Implemented (`PostgresMemories` per-bank PostgreSQL shard router + `_seams.py` + CLI + Docker wrapper).
 
@@ -38,7 +38,7 @@ When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, it combines two orthogonal cap
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks on native shared tables while honoring existing routes; set `auto` for three-tier pooled rollover + online promotion |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` disables automatic rollover and online promotion while honoring existing routes and the current active shared pool (native `pool 0` by default, or an active `pool_NNNN` opened via `auto` or `seal-pool`); set `auto` for automatic three-tier pooled rollover + online promotion |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | Max live memory banks per active shared pool before sealing and opening `pool_NNNN`; `0` disables rollover |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart (in `pool 0` or `pool_NNNN`); `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |

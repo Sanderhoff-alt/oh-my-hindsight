@@ -312,7 +312,7 @@ extensions/pg-bank-sharding/
 
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用滚动池化与在线提升 |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 关闭自动滚动切池与自动在线提升，同时遵守既有路由与当前活跃共享池（原生 `pool 0` 或已开辟的 `pool_NNNN`）；设为 `auto` 启用自动滚动池化与在线提升 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | 自动熔断统计已发布分片和暂存预留；手动提升可警告后超出 |
@@ -496,6 +496,7 @@ OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCK
 任何 `BUCKET` 持锁方严禁再获取 `OWNER`、`FENCE` 或 `SLOTS`。
 
 - **常规单 Bank 读写**：继续只拿共享 `FENCE(schema, bank_id)`，热路径零 `BUCKET` 锁开销（只要池内还剩至少 1 个 live Bank 或活跃 `promotion_source_prefix`，池绝不会进入 `dropping`，而删掉最后一个 Bank 必先拿 `OWNER` + 排他 `FENCE`）。
+- **非自动切池准入**（`mode=none` 或 `mode=auto` 且 `pool_max_banks = 0` 新建 Bank 时）同样先获取 `BUCKET(schema, 'allocator')` 并只读查询 `get_active_bucket(conn, schema)`（不会向 `storage_buckets` 写入种子行）：若已存在由 `auto` 或手动 `seal-pool` 开出的活跃 `pool_NNNN`，则直接准入该 `'pooled'` 池；否则落入原生 `'shared'`（`pool 0`），绝不自动触发切池。
 - **Rollover 准入**（`auto` 且 `pool_max_banks > 0` 新建 Bank 时）获取 `BUCKET(schema, 'allocator')`：
   1. 确保 `storage_buckets` 中存在 1 条 `state = 'active'` 记录（首次初始化时插入 `table_prefix = ''` 代表原生 `pool 0`）。
   2. 统计当前活跃池中的 `kind = 'memory'` 活跃 Bank 数（对 `pool 0` 合并统计 `banks WHERE kind = 'memory'` 中未建路由的存量老 Bank 与 `'shared'` 路由行；对 `pool_NNNN` 直接查 `bank_storage_routes WHERE backend = 'pooled' AND table_prefix = $2`）。

@@ -322,7 +322,7 @@ When `EXT_PG_BANK_SHARDING_MODE=auto` is enabled, small banks start shared. Acti
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` keeps new banks shared while honoring existing routes; set `auto` for pooled rollover + online promotion |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | Default `none` disables automatic rollover and online promotion while honoring existing routes and the current active shared pool (native `pool 0` or an active `pool_NNNN`); set `auto` for automatic pooled rollover + online promotion |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | Two capped active-row samples at least 10 minutes apart; `0` disables threshold admission |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | Cluster session advisory slots held for all expensive manual/automatic/recovery work |
 | `EXT_PG_BANK_SHARDING_MAX_SHARDED_BANKS` | `2000` | Automatic circuit cap counts published shards plus staging reservations; manual promotion warns and may exceed it |
@@ -506,6 +506,7 @@ OWNER(schema, bank_id)  -->  FENCE(schema, bank_id)  -->  SLOTS(slot)  -->  BUCK
 No holder of `BUCKET` may ever acquire `OWNER`, `FENCE`, or `SLOTS`.
 
 - **Normal per-bank reads/writes** take only shared `FENCE(schema, bank_id)` (zero `BUCKET` lock overhead on the hot path): a pool cannot enter `dropping` while any live bank or active `promotion_source_prefix` references it, and deleting the final bank requires `OWNER` + exclusive `FENCE`.
+- **Non-rollover admission** (`mode=none`, or `mode=auto` with `pool_max_banks = 0`, for a brand-new bank) also acquires `BUCKET(schema, 'allocator')` and calls read-only `get_active_bucket(conn, schema)` without seeding `storage_buckets`: if an active `pool_NNNN` exists (opened earlier via `auto` or manual `seal-pool`), the bank is admitted into that `'pooled'` bucket; otherwise it lands in native `'shared'` (`pool 0`). Automatic rollover is never triggered.
 - **Rollover admission** (`auto` mode with `pool_max_banks > 0` for a brand-new bank) acquires `BUCKET(schema, 'allocator')`:
   1. Ensures an `active` row exists in `storage_buckets` (seeding `table_prefix = ''` for native `pool 0` on first use).
   2. Counts live `kind = 'memory'` banks in the active bucket (for `pool 0`, counts the union of unrouted `banks WHERE kind = 'memory'` and `'shared'` route rows so legacy pre-sharding banks are respected; for `pool_NNNN`, counts `bank_storage_routes WHERE backend = 'pooled' AND table_prefix = $2`).

@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内管理 8 张核心数据面表（`STORE_TABLES`）；默认 `EXT_PG_BANK_SHARDING_MODE=none` 保持新建 Bank 落在原生共享表（存量持久化路由始终优先），开启 `auto` 模式后采用三层存储模型——原生共享池（`pool 0`）、单向滚动共享池（`pool_0001..N`，每池上限 `pool_max_banks` 个 live Bank）与在线提升的专属分片（`bank_<hex>_*`）。
+面向 **oh-my-hindsight** 的 PostgreSQL 按 Bank 分表扩展。该扩展在同一租户 Schema 内管理 8 张核心数据面表（`STORE_TABLES`）；默认 `EXT_PG_BANK_SHARDING_MODE=none` 关闭自动滚动切池与自动在线提升，同时遵守存量持久化路由与租户当前活跃共享池（默认为原生 `pool 0`，若已由 `auto` 或手动 `seal-pool` 开出活跃 `pool_NNNN` 则落入该活跃池）；开启 `auto` 模式后自动采用三层存储模型——原生共享池（`pool 0`）、单向滚动共享池（`pool_0001..N`，每池上限 `pool_max_banks` 个 live Bank）与在线提升的专属分片（`bank_<hex>_*`）。
 
 > **当前状态**：已实现（基于 `PostgresMemories` 子类的按 Bank 分表路由 + `_seams.py` + 运维 CLI + Docker wrapper）。
 
@@ -38,7 +38,7 @@ EXT_PG_BANK_SHARDING_MODE=none      # none | auto
 
 | 配置 | 默认值 | 行为 |
 | --- | --- | --- |
-| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 将新建 Bank 保留在原生共享表（既有路由不受影响）；设为 `auto` 启用三层滚动池化 + 在线提升 |
+| `EXT_PG_BANK_SHARDING_MODE` | `none` | 默认 `none` 关闭自动滚动切池与自动在线提升，同时遵守既有路由与当前活跃共享池（默认为原生 `pool 0`，若已由 `auto` 或 `seal-pool` 开出 `pool_NNNN` 则落入该活跃池）；设为 `auto` 启用自动三层滚动池化 + 在线提升 |
 | `EXT_PG_BANK_SHARDING_POOL_MAX_BANKS` | `200` | 单个活跃共享池的 live Bank 上限，达上限封口并开辟 `pool_NNNN`；`0` 关闭滚动池化 |
 | `EXT_PG_BANK_SHARDING_PROMOTE_MIN_ROWS` | `500000` | 至少间隔 10 分钟的两次限额活跃行采样（覆盖 `pool 0` 与 `pool_NNNN`）；`0` 关闭阈值准入 |
 | `EXT_PG_BANK_SHARDING_MAX_CONCURRENT_MIGRATIONS` | `1` | 集群会话 advisory 槽位覆盖手动、自动及恢复的全部重工作 |
