@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memland"
+version = "0.1.0"
+description = "Hindsight MemoriesExtension & KnowledgeStore adapter for the Memland S3 retrieval engine (placeholder)"
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memland"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
